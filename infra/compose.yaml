@@ -1,0 +1,96 @@
+# Local media stack and database. Start it with scripts/up.sh, which creates .env first.
+name: ai-meet-dev
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ai_meet
+      # Only used when the volume is new. Without a value the container refuses to start.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    ports:
+      # Not 5432, where a PostgreSQL of this Mac would be.
+      - "127.0.0.1:7883:5432/tcp"
+    healthcheck:
+      # Over TCP, because the server that prepares a new volume answers on its socket only.
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "ai_meet"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  redis:
+    image: redis:8.12.2-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  livekit:
+    image: livekit/livekit-server:v1.14.1
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        redis:
+          address: redis:6379
+        keys:
+          ${LIVEKIT_API_KEY:?run scripts/up.sh}: ${LIVEKIT_API_SECRET:?run scripts/up.sh}
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: false
+          # Clients get two addresses: 127.0.0.1, where Docker publishes the ports for
+          # programs on the Mac, and this container's own address, which egress uses.
+          # Do not add enable_loopback_candidate: it takes over the 127.0.0.1 entry and
+          # media from the Mac is then ignored.
+          node_ip: 127.0.0.1
+          advertise_internal_ip: true
+          # Without an entry LiveKit tells every client to use Google's STUN servers.
+          # Nothing listens here, and nothing needs to while all clients are on this machine.
+          stun_servers: ["127.0.0.1:3478"]
+        webhook:
+          api_key: ${LIVEKIT_API_KEY}
+          urls: ["http://host.docker.internal:8787/api/livekit/webhook"]
+    ports:
+      - "127.0.0.1:7880:7880/tcp"
+      - "127.0.0.1:7881:7881/tcp"
+      - "127.0.0.1:7882:7882/udp"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:7880/"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  egress:
+    image: livekit/egress:v1.15.0
+    # Chrome needs more shared memory than Docker's 64 MB default.
+    shm_size: 1gb
+    environment:
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      LIVEKIT_WS_URL: ws://livekit:7880
+      # insecure lets the recording Chrome open a ws:// address that is not localhost.
+      EGRESS_CONFIG_BODY: |
+        redis:
+          address: redis:6379
+        insecure: true
+        health_port: 7981
+    volumes:
+      - ../recordings:/recordings
+    depends_on:
+      livekit:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7981/"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+volumes:
+  postgres:

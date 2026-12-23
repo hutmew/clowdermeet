@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/protocol", "crates/recorder", "crates/server", "apps/desktop", "tools/echo-check"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+ai-meet-protocol = { path = "crates/protocol" }
+ai-meet-recorder = { path = "crates/recorder" }
+
+# LiveKit releases often and breaks between minor versions. Move these three together.
+livekit = "0.15.0"
+livekit-api = "0.12.3"
+livekit-protocol = "0.13.0"
+
+# Re-exports gpui and gpui_platform, both pinned to 0.3.0. It turns on gpui's runtime_shaders, which
+# compiles the shaders when the app starts, so building does not need Xcode's metal compiler.
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+
+anyhow = "1.0.105"
+axum = "0.8.9"
+dotenvy = "0.15.7"
+futures-util = "0.3.34"
+hound = "3.5.1"
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["fs", "macros", "rt-multi-thread", "signal", "sync", "time"] }
+tower-http = { version = "0.7.1", features = ["fs", "set-header", "trace"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+ts-rs = "12.0.1"
+
+[profile.dev]
+# Full debug info for libwebrtc and gpui costs gigabytes per target folder.
+debug = "line-tables-only"
+
+# What finishing a video computes with. Without optimization it takes ten times as long.
+[profile.dev.package]
+fdk-aac-sys.opt-level = 3
+rust_h264.opt-level = 3
+symphonia-codec-aac.opt-level = 3
+symphonia-core.opt-level = 3

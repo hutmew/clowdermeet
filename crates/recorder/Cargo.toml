@@ -1,0 +1,26 @@
+[package]
+name = "ai-meet-recorder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ai-meet-protocol.workspace = true
+# C++ code of Fraunhofer with a licence of its own, see NOTICE in fdk-aac-sys.
+fdk-aac = "0.8.0"
+livekit.workspace = true
+mp4-atom = "0.18.0"
+rust_h264 = "0.6.1"
+serde_json.workspace = true
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream = "0.1.19"
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+hound.workspace = true
+livekit-api.workspace = true
+tempfile.workspace = true

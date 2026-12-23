@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Tests the whole system: real server, LiveKit, Egress, web client and desktop client, with synthetic
+# sound and pictures. Everything runs in a private copy that is removed at the end, so the stack of
+# scripts/up.sh does not have to run and is not touched. Needs macOS, Docker and `pnpm install`.
+#
+#   scripts/e2e.sh quick     about 3 minutes
+#   scripts/e2e.sh long      about 33 minutes. MINUTES=5 makes it shorter
+#   scripts/e2e.sh failure   about 3.5 minutes. LiveKit and Egress break during a recording
+#
+# KEEP=1 keeps the recordings, logs and pictures and prints where they are.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+part="${1:-}"
+if [[ ! "$part" =~ ^(quick|long|failure)$ ]]; then
+  sed -n '2,/^set /s/^# \{0,1\}//p' "$0"
+  exit 2
+fi
+
+CARGO_TARGET_DIR="$PWD/target/server" cargo build --locked -p ai-meet-server
+CARGO_TARGET_DIR="$PWD/target/desktop" cargo build --locked -p ai-meet-desktop --features driver
+apps/web/node_modules/.bin/tsc -p e2e
+exec node --test --test-reporter=spec e2e/lib/*.test.ts "e2e/$part.test.ts"

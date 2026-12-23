@@ -1,0 +1,40 @@
+[package]
+name = "ai-meet-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Lets a script click, type and take pictures inside the running app. See gpui_kit::driver.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+ai-meet-protocol.workspace = true
+anyhow.workspace = true
+block2 = "0.6.2"
+futures-util.workspace = true
+gpui-kit.workspace = true
+httpdate = "1.0.3"
+livekit.workspace = true
+# Only to tell errors apart. Has to be the version that livekit uses.
+livekit-signaling = { version = "0.4.3", default-features = false }
+objc2 = "0.6.4"
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
+# The same version and buffer types that gpui draws from.
+objc2-core-foundation = "0.3.2"
+objc2-core-video = "0.3.2"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }
+hound.workspace = true
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"

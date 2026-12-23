@@ -1,0 +1,9 @@
+//! The desktop client. `call` talks to the media server, `api` to our own server, `ui` draws.
+//! Network, audio and video conversion run on tokio threads; the UI thread only receives results.
+
+pub mod api;
+pub mod backend;
+pub mod call;
+pub mod options;
+pub mod permission;
+pub mod ui;

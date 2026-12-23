@@ -1,0 +1,264 @@
+// A private copy of the whole system: the containers of infra/compose.yaml under another name and on
+// other ports, and the real server with the built web client. ai-meet-dev is never touched, and several
+// copies can run at the same time.
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createWriteStream, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+export const root = fileURLToPath(new URL("../..", import.meta.url));
+export const run = promisify(execFile);
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Asks again until `probe` returns something, and says what was waited for if it never does. */
+export async function until<T>(
+  what: string,
+  probe: () => Promise<T | null | undefined | false> | T | null | undefined | false,
+  seconds = 20,
+): Promise<T> {
+  const end = Date.now() + seconds * 1000;
+  let last: unknown = "";
+  for (;;) {
+    try {
+      const found = await probe();
+      if (found) return found;
+    } catch (error) {
+      last = error;
+    }
+    if (Date.now() > end) throw new Error(`waited ${seconds} s for: ${what} ${last}`);
+    await sleep(100);
+  }
+}
+
+/** Another build can be tested, for example one that is broken on purpose. */
+const serverProgram = process.env.E2E_SERVER ?? join(root, "target/server/debug/ai-meet-server");
+export const desktopProgram = process.env.E2E_DESKTOP ?? join(root, "target/desktop/debug/ai-meet-desktop");
+const webFolder = process.env.E2E_WEB ?? join(root, "apps/web");
+
+const composeArguments = ["compose", "--project-directory", join(root, "infra"), "--file", "-"];
+
+export type Service = "postgres" | "redis" | "livekit" | "egress";
+
+/** Null if somebody else has the port. */
+function listen(port: number): Promise<Server | null> {
+  return new Promise((resolve) => {
+    const server = createServer().once("error", () => resolve(null));
+    server.listen(port, "127.0.0.1", () => resolve(server.unref()));
+  });
+}
+
+/**
+ * Finds a port that is free together with the next four. The tenth is held as long as this process
+ * lives, which keeps other copies away from all ten.
+ */
+async function claimPorts(first: number): Promise<{ port: number; claim: Server }> {
+  for (let port = first; port < first + 100; port += 10) {
+    const claim = await listen(port + 9);
+    if (!claim) continue;
+    const probes = await Promise.all([0, 1, 2, 3, 4].map((n) => listen(port + n)));
+    for (const probe of probes) probe?.close();
+    if (probes.every(Boolean)) return { port, claim };
+    claim.close();
+  }
+  throw new Error(`no five free ports from ${first} on`);
+}
+
+/** Removes what is left of copies that were killed. The name of a copy ends with its process id. */
+async function removeAbandoned() {
+  const project = "com.docker.compose.project";
+  const format = `{{.Label "${project}"}}`;
+  const { stdout } = await run("docker", ["ps", "--all", "--filter", `label=${project}`, "--format", format]);
+  for (const [name, id] of stdout.matchAll(/^ai-meet-e2e-.*-(\d+)$/gm)) {
+    try {
+      process.kill(Number(id), 0);
+    } catch {
+      await run("docker", ["compose", "--project-name", name, "down", "--timeout", "2"]);
+      // Without the file, compose does not know of the volume.
+      await run("docker", ["volume", "rm", "--force", `${name}_postgres`]);
+    }
+  }
+}
+
+export class Stack {
+  /** Everything that a run writes. Removed at the end unless KEEP is set. */
+  readonly folder: string;
+  readonly recordings: string;
+  server: ChildProcess | null = null;
+  private port: number;
+  private claim: Server | null = null;
+  private readonly project: string;
+  private readonly secrets = {
+    LIVEKIT_API_KEY: `e2e${randomBytes(8).toString("hex")}`,
+    LIVEKIT_API_SECRET: randomBytes(32).toString("hex"),
+    POSTGRES_PASSWORD: randomBytes(32).toString("hex"),
+  };
+  private readonly children = new Set<ChildProcess>();
+  private readonly guests: (() => Promise<unknown>)[] = [];
+  private readonly atExit = () => this.stopNow();
+
+  /** Uses five ports from `port` on, or others a little higher if those are taken. */
+  constructor(name: string, port: number) {
+    this.port = port;
+    this.project = `ai-meet-e2e-${name}-${process.pid}`;
+    this.folder = mkdtempSync(join(tmpdir(), `${this.project}-`));
+    this.recordings = join(this.folder, "recordings");
+    mkdirSync(this.recordings);
+  }
+
+  /** Where the server is. Its addresses are known once the stack has been started. */
+  get api() {
+    return `http://127.0.0.1:${this.port + 3}`;
+  }
+
+  /** Where people open the web client, which the server serves too. */
+  get origin() {
+    return this.api;
+  }
+
+  /** Everything that .env has for the normal stack. */
+  get env(): NodeJS.ProcessEnv {
+    return {
+      ...process.env,
+      ...this.secrets,
+      LIVEKIT_URL: `ws://127.0.0.1:${this.port}`,
+      DATABASE_URL: `postgres://ai_meet:${this.secrets.POSTGRES_PASSWORD}@127.0.0.1:${this.port + 4}/ai_meet`,
+      SERVER_ADDR: `127.0.0.1:${this.port + 3}`,
+      WEB_ORIGIN: this.origin,
+      WEB_DIR: join(this.folder, "web"),
+      EGRESS_PAGE_URL: `http://host.docker.internal:${this.port + 3}/egress/`,
+      RECORDINGS_DIR: this.recordings,
+      EGRESS_RECORDINGS_DIR: "/recordings",
+      NO_COLOR: "1",
+    };
+  }
+
+  private get compose(): string {
+    let compose = readFileSync(join(root, "infra/compose.yaml"), "utf8");
+    const changes: [string, string][] = [
+      ["name: ai-meet-dev", `name: ${this.project}`],
+      ["7880", `${this.port}`],
+      ["7881", `${this.port + 1}`],
+      ["7882", `${this.port + 2}`],
+      ["8787", `${this.port + 3}`],
+      ["7883", `${this.port + 4}`],
+      ["../recordings:", `${this.recordings}:`],
+    ];
+    for (const [from, to] of changes) {
+      if (!compose.includes(from)) throw new Error(`infra/compose.yaml no longer has ${from}`);
+      compose = compose.replaceAll(from, to);
+    }
+    return compose;
+  }
+
+  async start() {
+    await this.startMedia();
+    await this.startServer();
+  }
+
+  /** Everything but the server. */
+  async startMedia() {
+    await removeAbandoned();
+    ({ port: this.port, claim: this.claim } = await claimPorts(this.port));
+    // Also covers Ctrl-C and a test that takes too long. SIGKILL is covered by the next start.
+    process.once("exit", this.atExit);
+    for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => process.exit(1));
+    const vite = join(root, "apps/web/node_modules/.bin/vite");
+    // Vite allows one build of a project at a time. Ours has a folder of its own, so it need not wait for
+    // others, nor others for it.
+    const build = ["build", "--bypass-lock", "--outDir", this.env.WEB_DIR!, "--emptyOutDir", "--logLevel", "error"];
+    await Promise.all([this.composeUp(), run(vite, build, { cwd: webFolder })]);
+  }
+
+  async startServer() {
+    // In a folder without .env, so that it can only use what we give to it.
+    this.server = this.spawn("server", serverProgram, [], { cwd: this.folder });
+    await this.answers(this.server, `${this.api}/api/invites/none`);
+  }
+
+  private answers(child: ChildProcess, url: string) {
+    const ended = once(child, "exit").then(([code]) => {
+      throw new Error(`the program behind ${url} ended with ${code}. KEEP=1 keeps its log`);
+    });
+    return Promise.race([ended, until(`${url} to answer`, async () => (await fetch(url)).status < 500)]);
+  }
+
+  /** Starts a program whose error output goes to a file in `folder`. */
+  spawn(name: string, program: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) {
+    const child = spawn(program, args, {
+      cwd: options.cwd,
+      env: { ...this.env, ...options.env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const log = createWriteStream(join(this.folder, `${name}.log`), { flags: "a" });
+    child.stderr.pipe(log, { end: false });
+    if (name === "server") child.stdout.pipe(log, { end: false });
+    this.children.add(child);
+    child.once("exit", () => this.children.delete(child));
+    return child;
+  }
+
+  private async composeUp() {
+    const up = run("docker", [...composeArguments, "up", "--detach", "--wait", "--wait-timeout", "120"], {
+      env: this.env,
+    });
+    up.child.stdin!.end(this.compose);
+    await up;
+  }
+
+  private composeDown() {
+    execFileSync("docker", [...composeArguments, "down", "--volumes", "--timeout", "2"], {
+      input: this.compose,
+      env: this.env,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+  }
+
+  /** The id of one of our own containers. */
+  async container(service: Service): Promise<string> {
+    const labels = [`com.docker.compose.project=${this.project}`, `com.docker.compose.service=${service}`];
+    const filters = labels.flatMap((label) => ["--filter", `label=${label}`]);
+    const { stdout } = await run("docker", ["ps", "--all", "--quiet", ...filters]);
+    const id = stdout.trim();
+    if (!/^[0-9a-f]+$/.test(id)) throw new Error(`no single container of ${service}: ${stdout}`);
+    return id;
+  }
+
+  async healthy(service: Service) {
+    const id = await this.container(service);
+    const format = "{{.State.Health.Status}}";
+    await until(`${service} to be healthy`, async () => {
+      const { stdout } = await run("docker", ["inspect", "--format", format, id]);
+      return stdout.trim() === "healthy";
+    }, 60);
+  }
+
+  /** Whatever joins has to say how it goes away, also if the test fails halfway. */
+  beforeStop(leave: () => Promise<unknown>) {
+    this.guests.push(leave);
+  }
+
+  async stop() {
+    await Promise.allSettled(this.guests.map((leave) => leave()));
+    if (this.server?.exitCode === null) {
+      // It finishes running recordings first.
+      const ended = once(this.server, "exit");
+      this.server.kill("SIGTERM");
+      await Promise.race([ended, sleep(20_000)]);
+    }
+    this.stopNow();
+  }
+
+  private stopNow() {
+    process.off("exit", this.atExit);
+    for (const child of this.children) child.kill("SIGKILL");
+    if (this.claim) this.composeDown();
+    this.claim?.close();
+    if (process.env.KEEP) console.log(`kept ${this.folder}`);
+    else rmSync(this.folder, { recursive: true, force: true });
+  }
+}

@@ -1,0 +1,5 @@
+[env]
+# Build with the Command Line Tools even when Xcode is the selected developer directory. Until
+# somebody accepts Xcode's license, its clang and linker refuse to run and every build fails.
+# A DEVELOPER_DIR that is already set in the shell wins over this one.
+DEVELOPER_DIR = "/Library/Developer/CommandLineTools"

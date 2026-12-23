@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Runs a command next to a private copy of the media stack and the database, and removes the copy
+# afterwards. Several can run at the same time. The stack of scripts/up.sh and .env are not used.
+#
+#   scripts/with-stack.sh cargo test -p ai-meet-recorder -- --ignored
+#   scripts/with-stack.sh cargo test -p ai-meet-server --test live -- --ignored
+#   scripts/with-stack.sh --server cargo test -p ai-meet-desktop --test live -- --ignored
+#   scripts/with-stack.sh pnpm --filter @ai-meet/web e2e
+#   scripts/with-stack.sh --server pnpm --filter @ai-meet/web e2e
+#
+# The command finds the copy in the variables of .env.example. With --server our own server runs too, with
+# the built web client, and its address is in AI_MEET_SERVER. KEEP=1 keeps the recordings and logs.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+if (($# == 0)); then
+  sed -n '2,/^set /s/^# \{0,1\}//p' "$0"
+  exit 2
+fi
+if [[ "$1" == --server ]]; then
+  CARGO_TARGET_DIR="$root/target/server" cargo build --locked --manifest-path "$root/Cargo.toml" -p ai-meet-server
+fi
+exec node "$root/e2e/with-stack.ts" "$@"
