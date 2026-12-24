@@ -64,11 +64,13 @@ pub struct RecorderHandle {
     task: JoinHandle<io::Result<RecordingManifest>>,
 }
 
-/// Joins the room and returns once recording has begun.
+/// Joins the room and returns once recording has begun and everybody who is there can be heard, so that
+/// whoever is told of it now is recorded from the first word.
 pub async fn start(config: RecorderConfig) -> Result<RecorderHandle, RecorderError> {
     // Before joining, so that a folder that cannot be written is found out first.
     std::fs::create_dir_all(&config.output_dir)?;
-    let (room, events) = room::join(&config.livekit_url, &config.livekit_token).await?;
+    let (room, mut events) = room::join(&config.livekit_url, &config.livekit_token).await?;
+    let tracks = room::hear(&room, &mut events).await?;
 
     let zero = Instant::now();
     let started_at = UnixMillis::from(SystemTime::now());
@@ -83,7 +85,9 @@ pub async fn start(config: RecorderConfig) -> Result<RecorderHandle, RecorderErr
     let runtime = Handle::current();
     // A thread of its own, because it writes to disk and must not hold up the caller's tasks.
     let task = spawn_blocking(move || {
-        runtime.block_on(room::record(&room, events, recording, zero, stopped))
+        runtime.block_on(room::record(
+            &room, events, tracks, recording, zero, stopped,
+        ))
     });
     Ok(RecorderHandle {
         started_at,

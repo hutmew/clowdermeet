@@ -125,13 +125,11 @@ async fn only_signed_webhooks_are_accepted() {
     let forged = "some-other-secret-that-is-long-enough";
     let status = somebody_joined(&server, &room.id, forged).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(server.media.told.lock().unwrap().len(), told);
 
     let status = somebody_joined(&server, &room.id, SECRET).await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    // Somebody joined: the room is told the state again.
+    server.wait_until_told_after(told).await;
+    // Somebody joined: the room is told the state again. The forged one would have come first.
     assert_eq!(server.media.told.lock().unwrap().len(), told + 1);
 }
 
@@ -257,8 +255,17 @@ async fn a_silent_media_server_does_not_keep_the_setting_from_working() {
     server.allow(&room.host, RecordingAccess::Everyone).await;
     server.media.down.store(true, SeqCst);
     let (status, _) = server.allow(&room.host, RecordingAccess::Hosts).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(server.list(&room.guest).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        server.metadata().recording_access,
+        RecordingAccess::Everyone
+    );
+
+    let told = server.media.told.lock().unwrap().len();
+    server.media.down.store(false, SeqCst);
+    server.wait_until_told_after(told).await;
+    assert_eq!(server.metadata().recording_access, RecordingAccess::Hosts);
 }
 
 #[tokio::test]
@@ -421,6 +428,19 @@ async fn every_route_for_every_caller() {
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{caller}");
     }
+}
+
+#[tokio::test]
+async fn coming_back_makes_the_session_last_longer() {
+    let hour = Duration::from_secs(3600);
+    let server = server_with(hour, Duration::from_secs(3)).await;
+    let room = server.room().await;
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (status, value) = rejoin(&server, &room.host, &room.id).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    assert_eq!(server.list(&room.host).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -645,12 +665,7 @@ async fn without_the_database_requests_are_refused_and_the_recording_goes_on() {
             somebody_joined(&server, &room.id, SECRET).await,
             StatusCode::OK
         );
-        for _ in 0..1000 {
-            if server.media.told.lock().unwrap().len() > told {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        server.wait_until_told_after(told).await;
         assert_eq!(server.media.told.lock().unwrap().len(), told + 1);
         assert!(server.last_told().is_active());
         relay.set(Way::Open);

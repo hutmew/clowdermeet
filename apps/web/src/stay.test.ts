@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { claim, forgetStay, readStay, remember, saveStay, type Stay } from "./stay";
+import { claim, forgetStay, readStay, remember, saveStay, wasAwayTooLong, type Stay } from "./stay";
 
 const stay: Stay = {
   invite: "one",
@@ -19,7 +19,10 @@ beforeEach(() => {
     removeItem: (key: string) => void items.delete(key),
   });
 });
-afterEach(() => void vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 test("a stay is found again for the link it was made with, and no other", () => {
   saveStay(stay);
@@ -37,6 +40,27 @@ test("what is switched is remembered, and nothing once the person has left", () 
   forgetStay();
   remember({ microphone: false });
   expect(readStay("one")).toBeNull();
+});
+
+test("a tab that is opened again after a long time does not come back", () => {
+  vi.useFakeTimers();
+  saveStay(stay);
+  // As long as the page is there, it says so.
+  for (let minute = 0; minute < 60; minute++) {
+    vi.advanceTimersByTime(60_000);
+    remember({});
+  }
+  vi.advanceTimersByTime(4 * 60_000);
+  expect(readStay("one")).toEqual(stay);
+  expect(wasAwayTooLong()).toBe(false);
+  vi.advanceTimersByTime(2 * 60_000);
+  expect(readStay("one")).toBeNull();
+  // Nor does a computer that slept with the page open.
+  remember({ camera: true });
+  expect(readStay("one")).toBeNull();
+  expect(wasAwayTooLong()).toBe(true);
+  forgetStay();
+  expect(wasAwayTooLong()).toBe(false);
 });
 
 test("a participant that another page holds is not claimed, and one's own stays claimed", async () => {

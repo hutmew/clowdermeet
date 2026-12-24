@@ -14,7 +14,7 @@ const started = { status: "recording", started_at: 1000, video_started_at: null,
 const audio: RecordingState = { ...started, mode: "audio" };
 const video: RecordingState = { ...started, mode: "video" };
 const reasons: FailureReason[] = ["could_not_start", "audio_incomplete", "interrupted", "video_lost"];
-const failed = (reason: FailureReason) => recordingNotice({ status: "failed", reason });
+const failed = (reason: FailureReason, mayList = true) => recordingNotice({ status: "failed", reason }, mayList);
 
 describe("room metadata", () => {
   test("never set means idle", () => expect(parseRecordingMetadata("")).toEqual({ status: "idle" }));
@@ -68,16 +68,16 @@ describe("controls", () => {
 });
 
 describe("notice", () => {
-  test("nothing while idle", () => expect(recordingNotice({ status: "idle" })).toBeNull());
+  test("nothing while idle", () => expect(recordingNotice({ status: "idle" }, true)).toBeNull());
   test("says so while video is still being prepared", () => {
-    expect(recordingNotice(video)?.text).toContain("準備");
-    expect(recordingNotice({ ...video, video_started_at: 2000 })?.text).toContain("録画中");
+    expect(recordingNotice(video, true)?.text).toContain("準備");
+    expect(recordingNotice({ ...video, video_started_at: 2000 }, true)?.text).toContain("録画中");
   });
-  test("an unreadable state is reported as a problem", () => expect(recordingNotice(null)?.tone).toBe("problem"));
+  test("an unreadable state is reported as a problem", () => expect(recordingNotice(null, true)?.tone).toBe("problem"));
   test("lost video is told while the audio goes on, also after video was added again", () => {
     for (const state of [audio, video]) {
-      expect(recordingNotice(state)?.text).not.toContain("失われた");
-      const notice = recordingNotice({ ...state, video_lost: true });
+      expect(recordingNotice(state, true)?.text).not.toContain("失われた");
+      const notice = recordingNotice({ ...state, video_lost: true }, true);
       expect(notice?.text).toContain("失われた映像があります。音声の録音は続いています");
       expect(notice?.startedAt).toBe(1000);
     }
@@ -90,6 +90,9 @@ describe("notice", () => {
   test("only a failure to start says that nothing was recorded", () => {
     expect(failed("could_not_start")?.text).toContain("何も記録されていません");
     for (const reason of reasons.slice(1)) expect(failed(reason)?.text).toContain("録画一覧");
+  });
+  test("who may not see the list is not sent there", () => {
+    for (const reason of reasons) expect(failed(reason, false)?.text).not.toContain("録画一覧");
   });
 });
 

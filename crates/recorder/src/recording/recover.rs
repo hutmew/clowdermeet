@@ -82,6 +82,7 @@ pub fn recover(
         participants: (tracks.into_iter())
             .map(|(track, file)| reopened(track, file, begin))
             .collect(),
+        unnamed: false,
         mixed,
     };
     while recording.committed < end {

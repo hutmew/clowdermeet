@@ -1,12 +1,10 @@
 //! Desktop clients in one process against the real server and media stack, without a window and
 //! without any audio device.
 //!
-//!     scripts/with-stack.sh --server cargo test -p ai-meet-desktop --test live -- --ignored
+//!     scripts/with-stack.sh --server cargo test -p ai-meet-desktop -- --ignored
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use ai_meet_desktop::api::Api;
@@ -15,7 +13,7 @@ use ai_meet_desktop::backend::{
 };
 use ai_meet_desktop::call::synthetic::Tone;
 use ai_meet_desktop::call::{
-    self, AudioMode, CallError, CallState, Command, Connection, EndReason, Microphone, Voice,
+    self, AudioMode, Call, CallError, CallState, Command, Connection, EndReason, Microphone, Voice,
 };
 use ai_meet_desktop::permission::Permission;
 use ai_meet_desktop::ui::GOODBYE;
@@ -25,7 +23,7 @@ use ai_meet_protocol::{
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -97,6 +95,15 @@ impl Recorded {
     }
 }
 
+/// Everybody who joins makes all the others in this process look for ways to the media server again.
+/// With all tests at once somebody ends up with hundreds, more than the server takes, and is not heard.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    // A test that failed has no say in the next one.
+    let turn = ONE_AT_A_TIME.lock();
+    turn.unwrap_or_else(PoisonError::into_inner)
+}
+
 fn server() -> String {
     std::env::var("AI_MEET_SERVER").expect("run this with scripts/with-stack.sh --server")
 }
@@ -126,9 +133,11 @@ async fn until_state(
     what: &str,
     reached: impl FnMut(&CallState) -> bool,
 ) {
-    let waiting = state.wait_for(reached);
-    let reached = timeout(Duration::from_secs(5), waiting).await;
-    assert!(matches!(reached, Ok(Ok(_))), "{what}");
+    let reached = matches!(
+        timeout(Duration::from_secs(5), state.wait_for(reached)).await,
+        Ok(Ok(_))
+    );
+    assert!(reached, "{what}: {:?}", state.borrow());
 }
 
 /// The other one is there and sends audio.
@@ -139,6 +148,7 @@ fn hears_somebody(state: &CallState) -> bool {
 #[test]
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn the_others_see_that_we_left_even_if_the_process_ends_right_after() {
+    let _alone = alone();
     let (host, guest) = (Client::new(), Client::new());
     let mut hosts_view = host.runtime.block_on(async {
         let room = create_room().await;
@@ -162,6 +172,7 @@ fn the_others_see_that_we_left_even_if_the_process_ends_right_after() {
 #[test]
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn coming_and_going_leaves_nothing_running() {
+    let _alone = alone();
     let (host, guest) = (Client::new(), Client::new());
     host.runtime.block_on(async {
         let room = create_room().await;
@@ -260,78 +271,10 @@ async fn carry_slowly(mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
     }
 }
 
-/// How much longer our sound takes than everything else on `way_with_late_sound_to`.
-const LATE: Duration = Duration::from_millis(150);
-
-/// As on a poor network, where the news that we are gone can overtake what we said last.
-async fn way_with_late_sound_to(url: &str) -> String {
-    let server = url.strip_prefix("ws://").unwrap().to_owned();
-    // These ports follow each other, see infra/compose.yaml.
-    let port: u16 = server.rsplit(':').next().unwrap().parse().unwrap();
-    let [tcp, udp] = [port + 1, port + 2];
-    let sound = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    // The media server tells the client where to send the sound. No way over TCP, which would be faster.
-    let changes = [(tcp, 9), (udp, sound.local_addr().unwrap().port())]
-        .map(|(from, to)| (format!(" {from:05} "), format!(" {to:05} ")));
-    tokio::spawn(carry_sound_late(sound, udp));
-
-    let entrance = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = entrance.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((client, _)) = entrance.accept().await {
-            let server = TcpStream::connect(&server).await.unwrap();
-            let (mut from_client, mut to_client) = client.into_split();
-            let (mut from_server, mut to_server) = server.into_split();
-            tokio::spawn(async move { copy(&mut from_client, &mut to_server).await });
-            let changes = changes.clone();
-            tokio::spawn(async move {
-                let mut buffer = vec![0; 64 * 1024];
-                while let Ok(length @ 1..) = from_server.read(&mut buffer).await {
-                    let bytes = &mut buffer[..length];
-                    for (from, to) in &changes {
-                        while let Some(at) = bytes.windows(7).position(|b| b == from.as_bytes()) {
-                            bytes[at..at + 7].copy_from_slice(to.as_bytes());
-                        }
-                    }
-                    if to_client.write_all(bytes).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    format!("ws://{address}")
-}
-
-async fn carry_sound_late(entrance: UdpSocket, server: u16) {
-    let entrance = Arc::new(entrance);
-    // The client tries it from each of its network addresses.
-    let mut ways: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
-    let mut packet = [0; 2048];
-    while let Ok((length, client)) = entrance.recv_from(&mut packet).await {
-        if !ways.contains_key(&client) {
-            let way = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-            way.connect(("127.0.0.1", server)).await.unwrap();
-            ways.insert(client, way.clone());
-            let entrance = entrance.clone();
-            tokio::spawn(async move {
-                let mut packet = [0; 2048];
-                while let Ok(length) = way.recv(&mut packet).await {
-                    let _ = entrance.send_to(&packet[..length], client).await;
-                }
-            });
-        }
-        let (way, packet) = (ways[&client].clone(), packet[..length].to_vec());
-        tokio::spawn(async move {
-            sleep(LATE).await;
-            let _ = way.send(&packet).await;
-        });
-    }
-}
-
 #[test]
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn quitting_during_a_slow_join_leaves_nobody_behind() {
+    let _alone = alone();
     let host = Client::new();
     host.runtime.block_on(async {
         let invites = create_room().await.invites;
@@ -371,6 +314,7 @@ fn quitting_during_a_slow_join_leaves_nobody_behind() {
 #[test]
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn everybody_sees_the_roles_of_the_others() {
+    let _alone = alone();
     let client = Client::new();
     client.runtime.block_on(async {
         let invites = create_room().await.invites;
@@ -400,6 +344,7 @@ fn everybody_sees_the_roles_of_the_others() {
 #[test]
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn whoever_comes_in_during_a_recording_is_told() {
+    let _alone = alone();
     let client = Client::new();
     client.runtime.block_on(async {
         let invites = create_room().await.invites;
@@ -420,6 +365,7 @@ fn whoever_comes_in_during_a_recording_is_told() {
 #[test]
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn a_lost_connection_does_not_make_somebody_another_participant() {
+    let _alone = alone();
     let client = Client::new();
     client.runtime.block_on(async {
         let invites = create_room().await.invites;
@@ -499,45 +445,57 @@ fn a_lost_connection_does_not_make_somebody_another_participant() {
     });
 }
 
+/// On a poor network they arrive later than the news that we are gone. So we stay for a moment.
 #[test]
 #[ignore = "needs scripts/with-stack.sh --server"]
-fn the_last_words_before_leaving_are_recorded() {
-    let client = Client::new();
-    client.runtime.block_on(async {
+fn the_last_words_before_leaving_have_time_to_arrive() {
+    let _alone = alone();
+    let [host, leaver, quitter] = [Client::new(), Client::new(), Client::new()];
+    host.runtime.block_on(async {
         let invites = create_room().await.invites;
-        let hosts_view = client.join(&invites.host.token, "花子").await;
-        let api = Api::new(server().parse().unwrap()).unwrap();
-        let guest = api.join(&invites.guest.token, "太郎".into()).await;
-        let (mut joined, _) = guest.unwrap();
-        joined.livekit_url = way_with_late_sound_to(&joined.livekit_url).await;
-        let granted = watch::Sender::new(Permission::Granted).subscribe();
-        let leave = watch::Sender::new(());
-        let leaving = leave.subscribe();
-        let guest = call::connect(&joined, AudioMode::Synthetic, false, granted, leaving).await;
-        let guest = guest.unwrap();
+        let hosts_view = host.join(&invites.host.token, "花子").await;
+        let mut leavers_view = leaver.join(&invites.guest.token, "太郎").await;
+        let _quitters_view = quitter.join(&invites.guest.token, "三郎").await;
         let access = &hosts_view.access;
         let start = RecordingRequest::Start(RecordingMode::Audio);
-        client.record(access, start).await;
+        host.record(access, start).await;
         sleep(Duration::from_secs(4)).await;
 
-        let left = UnixMillis::from(SystemTime::now());
-        guest.control.send(Command::Leave);
-        leave.closed().await;
+        let now = || UnixMillis::from(SystemTime::now());
+        let pressed = now();
+        leavers_view.call.control.send(Command::Leave);
+        until(&mut leavers_view, "it is over", |state| {
+            state.connection == Connection::Ended(EndReason::WeLeft)
+        })
+        .await;
+        let left = now();
+        quitter.backend.leave().await;
+        let quit = now();
         sleep(Duration::from_secs(1)).await;
-        client.record(access, RecordingRequest::Stop).await;
+        host.record(access, RecordingRequest::Stop).await;
 
-        let last = Recorded::of(&access.room).last_heard("太郎");
-        // The recorder cannot know how long the sound was under way.
-        let missing = (left.0 + LATE.as_millis() as u64) as i64 - last.0 as i64;
-        println!("the last {missing} ms are missing");
-        assert!((-50..=50).contains(&missing), "{missing} ms");
-        client.backend.leave().await;
+        let recorded = Recorded::of(&access.room);
+        for (name, asked, gone) in [("太郎", pressed, left), ("三郎", left, quit)] {
+            assert!(
+                gone.0 - asked.0 >= 300,
+                "gone after {} ms",
+                gone.0 - asked.0
+            );
+            // Nothing that is said after the click may be sent.
+            let after = recorded.last_heard(name).0 as i64 - asked.0 as i64;
+            assert!(
+                (-100..=100).contains(&after),
+                "heard until {after} ms after the click"
+            );
+        }
+        host.backend.leave().await;
     });
 }
 
 #[test]
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn nothing_is_sent_until_macos_allows_the_microphone() {
+    let _alone = alone();
     let client = Client::new();
     client.runtime.block_on(async {
         let invites = create_room().await.invites;
@@ -584,9 +542,109 @@ fn nothing_is_sent_until_macos_allows_the_microphone() {
     });
 }
 
+/// A way to the media server that can hold back everything we say to it. What it says still arrives.
+async fn way_with_a_brake_to(url: &str) -> (String, watch::Sender<bool>) {
+    let server = url.strip_prefix("ws://").unwrap().to_owned();
+    let entrance = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = entrance.local_addr().unwrap();
+    let (brake, held) = watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = entrance.accept().await {
+            let server = TcpStream::connect(&server).await.unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move { copy(&mut from_server, &mut to_client).await });
+            let mut held = held.clone();
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 64 * 1024];
+                while let Ok(length @ 1..) = from_client.read(&mut buffer).await {
+                    let free = held.wait_for(|held| !held).await.is_ok();
+                    if !free || to_server.write_all(&buffer[..length]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (format!("ws://{address}"), brake)
+}
+
+/// A guest whose microphone the media server does not take, because it does not hear of it.
+async fn guest_who_is_not_taken(
+    invite: &InviteToken,
+    leave: &watch::Sender<()>,
+) -> (Call, watch::Sender<bool>) {
+    let api = Api::new(server().parse().unwrap()).unwrap();
+    let (mut joined, _) = api.join(invite, "太郎".into()).await.unwrap();
+    let (url, brake) = way_with_a_brake_to(&joined.livekit_url).await;
+    joined.livekit_url = url;
+    let macos = watch::Sender::new(Permission::Undecided);
+    let (allowed, leaving) = (macos.subscribe(), leave.subscribe());
+    let guest = call::connect(&joined, AudioMode::Synthetic, false, allowed, leaving).await;
+    let mut guest = guest.unwrap();
+    brake.send_replace(true);
+    macos.send_replace(Permission::Granted);
+    microphone_is(&mut guest, Microphone::Unsent { muted: false }).await;
+    (guest, brake)
+}
+
+async fn microphone_is(call: &mut Call, microphone: Microphone) {
+    until_state(&mut call.state, &format!("{microphone:?}"), |state| {
+        state.microphone == microphone
+    })
+    .await;
+}
+
+#[test]
+#[ignore = "needs scripts/with-stack.sh --server"]
+fn a_microphone_that_is_not_taken_is_sent_again() {
+    let _alone = alone();
+    let client = Client::new();
+    client.runtime.block_on(async {
+        let invites = create_room().await.invites;
+        let mut hosts_view = client.join(&invites.host.token, "花子").await;
+        let leave = watch::Sender::new(());
+        let (mut guest, brake) = guest_who_is_not_taken(&invites.guest.token, &leave).await;
+        // The call goes on meanwhile.
+        for muted in [true, false] {
+            guest.control.send(Command::SetMuted(muted));
+            microphone_is(&mut guest, Microphone::Unsent { muted }).await;
+        }
+        // livekit gives up after 10 s.
+        sleep(Duration::from_secs(11)).await;
+        assert!(!hears_somebody(&hosts_view.call.state.borrow()));
+
+        brake.send_replace(false);
+        microphone_is(&mut guest, Microphone::On).await;
+        until(&mut hosts_view, "the guest is heard", |state| {
+            matches!(state.members.as_slice(), [_, guest] if guest.voice == Voice::Speaking)
+        })
+        .await;
+        leave.send_replace(());
+        leave.closed().await;
+        client.backend.leave().await;
+    });
+}
+
+#[test]
+#[ignore = "needs scripts/with-stack.sh --server"]
+fn leaving_does_not_wait_for_a_microphone_that_is_not_taken() {
+    let _alone = alone();
+    let client = Client::new();
+    client.runtime.block_on(async {
+        let invites = create_room().await.invites;
+        let leave = watch::Sender::new(());
+        let (guest, _brake) = guest_who_is_not_taken(&invites.guest.token, &leave).await;
+        leave.send_replace(());
+        let left = timeout(GOODBYE, leave.closed()).await;
+        assert!(left.is_ok(), "{:?}", guest.state.borrow());
+    });
+}
+
 #[test]
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn a_wrong_token_and_a_missing_media_server_are_told_apart() {
+    let _alone = alone();
     let client = Client::new();
     client.runtime.block_on(async {
         let invites = create_room().await.invites;

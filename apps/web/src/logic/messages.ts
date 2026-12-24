@@ -13,13 +13,21 @@ export const accessName: Record<RecordingAccess, string> = {
   everyone: "参加者全員",
 };
 
-export const failureMessage: Record<FailureReason, string> = {
-  could_not_start: "録画を開始できませんでした。何も記録されていません。",
-  audio_incomplete:
-    "音声の一部が保存できませんでした。今は録画されていません。保存できた分は録画一覧で確認できます。",
-  interrupted: "録画が途中で終了しました。今は録画されていません。そこまでの音声は録画一覧で確認できます。",
-  video_lost:
-    "映像の一部または全部が保存できませんでした。音声はすべて保存されています。今は録画されていません。録画一覧で確認できます。",
+/** `inList` points to the list of recordings, so it is only for those who may see that. */
+export const failureMessage: Record<FailureReason, { text: string; inList: string }> = {
+  could_not_start: { text: "録画を開始できませんでした。何も記録されていません。", inList: "" },
+  audio_incomplete: {
+    text: "音声の一部が保存できませんでした。今は録画されていません。",
+    inList: "保存できた分は録画一覧で確認できます。",
+  },
+  interrupted: {
+    text: "録画が途中で終了しました。今は録画されていません。",
+    inList: "そこまでの音声は録画一覧で確認できます。",
+  },
+  video_lost: {
+    text: "映像の一部または全部が保存できませんでした。音声はすべて保存されています。今は録画されていません。",
+    inList: "録画一覧で確認できます。",
+  },
 };
 
 const unreachable = "サーバーに接続できません。サーバーが起動しているか確認して、もう一度お試しください。";

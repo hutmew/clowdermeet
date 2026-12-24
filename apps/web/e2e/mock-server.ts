@@ -20,11 +20,8 @@ import type {
 } from "../src/generated/protocol";
 // @ts-expect-error untyped script shared with the rest of the repository
 import { signToken } from "../../../scripts/livekit-token.mjs";
+import { API_PORT, SIGNAL_PROXY_PORT, WEB_ORIGIN } from "./ports";
 
-// The same as in playwright.config.ts.
-export const API_PORT = 24501;
-export const SIGNAL_PROXY_PORT = 24502;
-export const WEB_ORIGIN = "http://127.0.0.1:24500";
 export const LIVEKIT_URL = process.env.LIVEKIT_URL ?? "";
 if (!LIVEKIT_URL) throw new Error("run this with scripts/with-stack.sh");
 
@@ -202,9 +199,10 @@ export class MockServer {
     const path = new URL(request.url ?? "/", "http://mock").pathname.split("/").slice(2).map(decodeURIComponent);
     const token = request.headers.authorization?.replace("Bearer ", "") ?? "";
     const session = this.sessions.get(token);
-    const route = `${request.method} ${path[0]}`;
 
-    if (route === "POST rooms") return this.createRoom(response, body as CreateRoomRequest);
+    if (request.method === "POST" && path.join() === "rooms") {
+      return this.createRoom(response, body as CreateRoomRequest);
+    }
 
     if (path[0] === "invites") {
       const invite = this.invites.get(path[1]!);

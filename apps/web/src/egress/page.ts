@@ -23,10 +23,42 @@ const standstillMs = 1000;
 const pictureMs = 1000 / 30;
 /** Without a new picture for so long, a camera is said to stand still. */
 const stillMs = 200;
+/** A packet that was lost on the way has come again after so long, unless the camera is far away. A request that
+ * comes earlier can also be lost: the media server passes on one in 300 ms (infra/compose.yaml), and the last one
+ * may have been its own, for the picture that it cut. */
+const repairMs = 250;
+/** A whole picture has come so long after the first one that cannot be shown. */
+const wholeMs = 700;
+/** Whole pictures cost everybody in the call some quality, and a camera that is far away and loses packets seems to
+ * need one again and again. */
+const askAgainMs = 30_000;
+const subscribeAgainMs = 10_000;
 
 const parameters = new URLSearchParams(window.location.search);
 const token = parameters.get("token") ?? "";
 const clock = new AudioClock(token);
+const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+const ports = new WeakMap<RTCRtpReceiver, MessagePort>();
+
+/** Leads to the worker, which passes on all pictures of this receiver. */
+function portOf(receiver: RTCRtpReceiver): MessagePort {
+  const known = ports.get(receiver);
+  if (known) return known;
+  const { port1, port2 } = new MessageChannel();
+  receiver.transform = new RTCRtpScriptTransform(worker, port2, [port2]);
+  port1.start();
+  ports.set(receiver, port1);
+  return port1;
+}
+
+// Chrome 154, which Egress has, gives the worker no pictures at all unless a receiver gets its transform in the same
+// moment in which it is made. livekit-client makes some before it has tracks for them.
+const { addTransceiver } = RTCPeerConnection.prototype;
+RTCPeerConnection.prototype.addTransceiver = function (...options) {
+  const transceiver = addTransceiver.apply(this, options);
+  if (options[0] === "video") portOf(transceiver.receiver);
+  return transceiver;
+};
 /** `show` says which size it wants. adaptiveStream would ask for another one whenever a tile moves. */
 const room = new Room({ adaptiveStream: false, dynacast: false });
 
@@ -46,17 +78,28 @@ function place(element: HTMLElement, { x, y, width, height }: Box) {
 }
 
 /** What one track shows. The page draws every picture itself, so that it comes to the screen together with
- * the strip. A video element would show it up to three pictures earlier. */
+ * the strip. A video element would show it up to three pictures earlier.
+ *
+ * Sometimes pictures come and none can be shown. Both reasons are faults of the media server (1.14.1) when it
+ * changes to another layer, which it does at the start of every track:
+ * - It leaves out packets of the first picture and never sends them. Chromium waits 3 s before it asks for a
+ *   whole picture, one that needs none of those before it. The page asks much sooner.
+ * - It sends two pictures with the same time, one after the other. Chromium concludes that the clock of the
+ *   camera hardly moves, and holds back all others for up to 3 s because they seem to be far too early. */
 class Picture {
   readonly element = document.createElement("canvas");
   readonly track: RemoteTrack;
   private readonly video = document.createElement("video");
+  private readonly removed = new AbortController();
   private last = -Infinity;
   private movingSince = 0;
+  /** When the pictures came that are newer than what is shown. */
+  private waiting: number[] = [];
+  private askedAt = -Infinity;
   /** How long ago what is shown has arrived, in ms, for the pictures of about the last second. */
   private readonly delays: number[] = [];
 
-  constructor(track: RemoteTrack, onFirst: () => void) {
+  constructor(track: RemoteTrack, onFirst: () => void, onHeldBack: () => void) {
     this.track = track;
     this.video.muted = true;
     const drawing = this.element.getContext("2d", { alpha: false })!;
@@ -71,9 +114,23 @@ class Picture {
       if (this.last === -Infinity) onFirst();
       if (now - this.last > stillMs) this.movingSince = now;
       this.last = now;
+      this.waiting = [];
       this.video.requestVideoFrameCallback(next);
     };
     this.video.requestVideoFrameCallback(next);
+    const port = portOf(track.receiver!);
+    const onCome = () => {
+      const now = performance.now();
+      this.waiting.push(now);
+      // Word of a picture can come after it is shown, and the next one of a screen much later.
+      if (this.waiting.length < 4) return;
+      const waited = now - this.waiting[0]!;
+      if (waited > repairMs && now - this.askedAt > askAgainMs) {
+        this.askedAt = now;
+        port.postMessage(null);
+      } else if (waited > wholeMs) onHeldBack();
+    };
+    port.addEventListener("message", onCome, { signal: this.removed.signal });
     track.attach(this.video);
   }
 
@@ -87,6 +144,7 @@ class Picture {
   }
 
   remove() {
+    this.removed.abort();
     this.track.detach(this.video);
     this.element.remove();
   }
@@ -100,6 +158,8 @@ class Tile {
   private picture: Picture | null = null;
   /** A new track takes over with its first picture, so that nothing flickers. */
   private next: Picture | null = null;
+  private publication: RemoteTrackPublication | null = null;
+  private subscribedAgainAt = -Infinity;
   leftAt: number | null = null;
 
   constructor() {
@@ -132,7 +192,10 @@ class Tile {
     // The smallest layer that fills the tile. A camera whose connection gets worse stops sending its
     // largest layer first, and until the server has noticed and changed to another one, which takes
     // one or two seconds, the picture stands still.
-    publication?.setVideoDimensions({ width: Math.round(box.width), height: Math.round(box.height) });
+    if (publication?.isEnabled) {
+      publication.setVideoDimensions({ width: Math.round(box.width), height: Math.round(box.height) });
+    }
+    this.publication = publication;
     this.use(publication?.track ?? null);
   }
 
@@ -147,11 +210,16 @@ class Tile {
       this.element.classList.remove("live");
       return;
     }
-    const next = new Picture(track, () => {
+    const onFirst = () => {
       this.picture?.remove();
       this.picture = next;
       this.next = null;
       this.element.classList.add("live");
+    };
+    const next = new Picture(track, onFirst, () => {
+      if (!this.publication || performance.now() - this.subscribedAgainAt < subscribeAgainMs) return;
+      this.subscribedAgainAt = performance.now();
+      subscribeAgain(this.publication);
     });
     this.next = next;
     this.element.prepend(next.element);
@@ -219,25 +287,26 @@ function waiting(): boolean {
   return missing || [...people.values()].some((tile) => tile.waits);
 }
 
-/** Chromium takes a standstill for a slow network. For many seconds after it, pictures come one or two
- * seconds late, which new tracks do not. */
-function subscribeAgain() {
-  for (const participant of room.remoteParticipants.values()) {
-    for (const publication of participant.videoTrackPublications.values()) {
-      if (!publication.track) continue;
-      // The media server forgets the size that `show` has asked for, so make that ask again.
-      publication.setVideoDimensions({ width: 1, height: 1 });
-      publication.once(TrackEvent.Unsubscribed, () => publication.setSubscribed(true));
-      publication.setSubscribed(false);
-    }
-  }
+/** What Chromium has learnt about the time of a track it does not know of the next one. */
+function subscribeAgain(publication: RemoteTrackPublication) {
+  // The media server forgets the size that `show` has asked for, so make that ask again.
+  publication.setVideoDimensions({ width: 1, height: 1 });
+  publication.once(TrackEvent.Unsubscribed, () => publication.setSubscribed(true));
+  publication.setSubscribed(false);
 }
 
 let drawnAt = performance.now();
 
 /** The pictures are older than the sound in the files, where such delays are already taken out. */
 function drawTime(now: number) {
-  if (now - drawnAt > standstillMs) subscribeAgain();
+  // Chromium takes this for a slow network, and pictures would come one or two seconds late for a long time.
+  if (now - drawnAt > standstillMs) {
+    for (const participant of room.remoteParticipants.values()) {
+      for (const publication of participant.videoTrackPublications.values()) {
+        if (publication.track) subscribeAgain(publication);
+      }
+    }
+  }
   drawnAt = now;
   const delays = [...people.values(), ...(screen ? [screen] : [])].map((tile) => tile.delay).filter((delay) => delay !== null);
   const delay = delays.reduce((sum, delay) => sum + delay, 0) / (delays.length || 1);

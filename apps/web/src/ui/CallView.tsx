@@ -86,7 +86,7 @@ export function CallView({ join, session, joinProblems, onEnded }: Props) {
       </header>
 
       <section aria-label="お知らせ">
-        <RecordingBanner recording={recording} />
+        <RecordingBanner recording={recording} mayList={mayList} />
         <p role="status" className="connection">
           {call.status.kind === "reconnecting" ? "接続が不安定です。再接続しています。" : ""}
         </p>
@@ -168,8 +168,14 @@ export function CallView({ join, session, joinProblems, onEnded }: Props) {
   );
 }
 
-function RecordingBanner({ recording }: { recording: ReturnType<typeof parseRecordingMetadata> }) {
-  const notice = recordingNotice(recording);
+function RecordingBanner({
+  recording,
+  mayList,
+}: {
+  recording: ReturnType<typeof parseRecordingMetadata>;
+  mayList: boolean;
+}) {
+  const notice = recordingNotice(recording, mayList);
   const now = useNow(notice?.startedAt != null);
   return (
     <div className={notice ? `banner ${notice.tone}` : undefined}>

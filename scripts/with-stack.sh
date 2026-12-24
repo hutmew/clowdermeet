@@ -10,6 +10,7 @@
 #
 # The command finds the copy in the variables of .env.example. With --server our own server runs too, with
 # the built web client, and its address is in AI_MEET_SERVER. KEEP=1 keeps the recordings and logs.
+# E2E_PORT=29000 uses the ports from 29000 on, and WEB_E2E_PORT=29500 does so for the web client's tests.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 

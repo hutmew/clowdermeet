@@ -64,7 +64,7 @@ export function recordingControls(state: RecordingState | null, role: Role): Rec
 /** What everyone in the room is told. `startedAt` is set while a clock should run. */
 export type RecordingNotice = { tone: "on" | "problem"; text: string; startedAt: number | null };
 
-export function recordingNotice(state: RecordingState | null): RecordingNotice | null {
+export function recordingNotice(state: RecordingState | null, mayList: boolean): RecordingNotice | null {
   if (state === null) {
     return { tone: "problem", text: "録画の状態を確認できません", startedAt: null };
   }
@@ -86,8 +86,10 @@ export function recordingNotice(state: RecordingState | null): RecordingNotice |
     }
     case "stopping":
       return { tone: "on", text: "録画を停止しています", startedAt: null };
-    case "failed":
-      return { tone: "problem", text: failureMessage[state.reason], startedAt: null };
+    case "failed": {
+      const { text, inList } = failureMessage[state.reason];
+      return { tone: "problem", text: mayList ? text + inList : text, startedAt: null };
+    }
   }
 }
 

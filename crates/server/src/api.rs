@@ -221,13 +221,7 @@ async fn set_recording_access(
     app.store
         .set_recording_access(&room_id, setting.recording_access)
         .await?;
-    // The server obeys it already. Asking again tells the room again.
-    app.control.announce(&room_id).await.map_err(|_| {
-        Failure::new(
-            ErrorCode::Unavailable,
-            "saved, but the media server does not answer, so the room was not told",
-        )
-    })?;
+    app.control.announce_in_any_case(&room_id).await;
     Ok(Json(setting))
 }
 

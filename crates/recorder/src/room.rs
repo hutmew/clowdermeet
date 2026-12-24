@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 
 use ai_meet_protocol::{LivekitToken, ParticipantId, RecordingManifest};
 use livekit::prelude::*;
+use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions};
 use livekit::webrtc::stats::RtcStats;
 use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
-use tokio_stream::{StreamExt, StreamMap};
+use tokio_stream::StreamMap;
 use tracing::{info, warn};
 
 use crate::RecorderError;
@@ -23,6 +24,10 @@ use crate::timeline::{BufferReading, Clock, Cursor, Latency, QUEUE_SLOTS, SAMPLE
 const COMMIT_DELAY_SLOTS: u64 = QUEUE_SLOTS + Latency::MAX_SLOTS;
 const COMMIT_INTERVAL: Duration = Duration::from_millis(100);
 const READING_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the start waits for audio that does not arrive, for example because somebody has just lost the
+/// network. It is recorded as soon as it does.
+const HEAR_LIMIT: Duration = Duration::from_secs(2);
+const HEAR_INTERVAL: Duration = Duration::from_millis(20);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 /// What was said right before the end is still on its way.
 const IN_FLIGHT: Duration = Duration::from_millis(300);
@@ -43,15 +48,38 @@ pub async fn join(url: &str, token: &LivekitToken) -> Result<(Room, Events), Rec
         .map_err(|error| RecorderError::Join(error.to_string()))
 }
 
+/// Asks for the audio of everybody who is there and waits until it arrives, normally about 0.3 s.
+pub async fn hear(room: &Room, events: &mut Events) -> Result<Tracks, RecorderError> {
+    let mut tracks = Tracks::default();
+    let begun = Instant::now();
+    loop {
+        while let Ok(event) = events.try_recv() {
+            if let RoomEvent::Disconnected { reason } = event {
+                return Err(RecorderError::Join(format!("the room closed: {reason:?}")));
+            }
+            tracks.on_event(event, room);
+        }
+        if tracks.hear_everybody(room).await {
+            return Ok(tracks);
+        }
+        if begun.elapsed() >= HEAR_LIMIT {
+            warn!("the recording begins although not everybody can be heard");
+            return Ok(tracks);
+        }
+        tokio::time::sleep(HEAR_INTERVAL).await;
+    }
+}
+
 /// Records until `stop` is used or dropped, or until the room closes. `zero` is sample 0.
 pub async fn record(
     room: &Room,
     mut events: Events,
+    mut tracks: Tracks,
     mut recording: Recording,
     zero: Instant,
     stop: oneshot::Receiver<()>,
 ) -> io::Result<RecordingManifest> {
-    let result = record_until(room, &mut events, &mut recording, zero, stop).await;
+    let result = record_until(room, &mut events, &mut tracks, &mut recording, zero, stop).await;
     if let Err(error) = room.close().await {
         // Not an error of the recording. The files are finished.
         warn!("cannot leave the room properly: {error}");
@@ -62,11 +90,12 @@ pub async fn record(
 async fn record_until(
     room: &Room,
     events: &mut Events,
+    tracks: &mut Tracks,
     recording: &mut Recording,
     zero: Instant,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<RecordingManifest> {
-    let mut tracks = Tracks::default();
+    let mut frames = Vec::new();
     let mut commit = tokio::time::interval(COMMIT_INTERVAL);
     commit.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut take_readings = tokio::time::interval(READING_INTERVAL);
@@ -85,10 +114,11 @@ async fn record_until(
                     info!("the room closed");
                     break;
                 }
-                Some(event) => tracks.on_event(event, room, recording)?,
+                Some(event) => tracks.on_event(event, room),
             },
-            Some((track, frame)) = tracks.streams.next(), if !tracks.streams.is_empty() => {
-                tracks.on_frame(&track, &frame.data, zero.elapsed(), recording);
+            _ = tracks.streams.next_many(&mut frames, usize::MAX), if !tracks.streams.is_empty() => {
+                tracks.on_frames(&frames, zero.elapsed(), recording)?;
+                frames.clear();
             }
             Some(Ok((track, reading))) = tracks.readings.join_next(), if !tracks.readings.is_empty() => {
                 tracks.on_reading(&track, reading);
@@ -116,7 +146,7 @@ async fn record_until(
 
 /// The audio tracks being received.
 #[derive(Default)]
-struct Tracks {
+pub struct Tracks {
     clock: Clock,
     streams: StreamMap<TrackSid, NativeAudioStream>,
     places: HashMap<TrackSid, Place>,
@@ -125,22 +155,17 @@ struct Tracks {
 
 struct Place {
     track: RemoteAudioTrack,
-    /// Index in the recording.
-    participant: usize,
-    /// Set by the first frame.
-    cursor: Option<Cursor>,
+    id: ParticipantId,
+    name: String,
+    /// Set by the first frame: the index of the participant in the recording, and where the frames belong.
+    recorded: Option<(usize, Cursor)>,
     latency: Latency,
     /// Set when the track has ended, but what was said last is still in the jitter buffer.
     until: Option<Instant>,
 }
 
 impl Tracks {
-    fn on_event(
-        &mut self,
-        event: RoomEvent,
-        room: &Room,
-        recording: &mut Recording,
-    ) -> io::Result<()> {
+    fn on_event(&mut self, event: RoomEvent, room: &Room) {
         match event {
             RoomEvent::Connected {
                 participants_with_tracks,
@@ -167,8 +192,9 @@ impl Tracks {
                 );
                 self.streams.insert(track.sid(), stream);
                 let place = Place {
-                    participant: recording.participant(id, participant.name())?,
-                    cursor: None,
+                    id,
+                    name: participant.name(),
+                    recorded: None,
                     latency: Latency::new(),
                     until: None,
                     track,
@@ -198,7 +224,30 @@ impl Tracks {
             }
             _ => {}
         }
-        Ok(())
+    }
+
+    /// Whether audio arrives from everybody whose microphone is on.
+    async fn hear_everybody(&self, room: &Room) -> bool {
+        let people = room.remote_participants();
+        for publication in people
+            .values()
+            .flat_map(|person| person.track_publications())
+        {
+            let (sid, publication) = publication;
+            if publication.kind() != TrackKind::Audio {
+                continue;
+            }
+            let Some(place) = self.places.get(&sid) else {
+                return false;
+            };
+            // Nothing has to arrive from somebody who is muted.
+            let arrives =
+                async |track| matches!(read_buffer(track).await, Some(r) if r.samples > 0);
+            if !publication.is_muted() && !arrives(&place.track).await {
+                return false;
+            }
+        }
+        true
     }
 
     /// The streams do not end by themselves.
@@ -213,25 +262,38 @@ impl Tracks {
         }
     }
 
-    fn on_frame(
+    /// `frames` are all that were waiting when they were read, at `at`.
+    fn on_frames(
         &mut self,
-        track: &TrackSid,
-        samples: &[i16],
+        frames: &[(TrackSid, AudioFrame<'_>)],
         at: Duration,
         recording: &mut Recording,
-    ) {
-        let Some(place) = self.places.get_mut(track) else {
-            return;
-        };
+    ) -> io::Result<()> {
         let clock = &mut self.clock;
-        let cursor = place.cursor.get_or_insert_with(|| Cursor::new(clock, at));
-        let Some(heard) = cursor.place(clock, at) else {
-            return;
-        };
-        let quiet = samples.iter().all(|sample| sample.unsigned_abs() < QUIET);
-        for slot in place.latency.compensate(heard, quiet) {
-            recording.add(place.participant, slot, samples);
+        for (sid, frame) in frames {
+            let Some(place) = self.places.get_mut(sid) else {
+                continue;
+            };
+            let (participant, cursor) = match &mut place.recorded {
+                Some(recorded) => recorded,
+                None => {
+                    let participant =
+                        recording.participant(place.id.clone(), place.name.clone())?;
+                    let waiting = frames.iter().filter(|(other, _)| other == sid).count();
+                    let cursor = Cursor::new(clock, at, waiting);
+                    place.recorded.insert((participant, cursor))
+                }
+            };
+            let Some(heard) = cursor.place(clock, at) else {
+                continue;
+            };
+            let samples = &frame.data;
+            let quiet = samples.iter().all(|sample| sample.unsigned_abs() < QUIET);
+            for slot in place.latency.compensate(heard, quiet) {
+                recording.add(*participant, slot, samples);
+            }
         }
+        Ok(())
     }
 
     fn take_readings(&mut self) {
@@ -285,7 +347,8 @@ mod tests {
         microphone.publish(&host, TrackSource::Microphone).await;
 
         let dir = tempfile::tempdir().unwrap();
-        let (room, events) = join(&stage.url, &stage.recorder_token()).await.unwrap();
+        let (room, mut events) = join(&stage.url, &stage.recorder_token()).await.unwrap();
+        let tracks = hear(&room, &mut events).await.unwrap();
         let (rec, meeting) = (RecordingId("rec".into()), RoomId(stage.room.clone()));
         let recording = Recording::create(dir.path().into(), rec, meeting, UnixMillis(0)).unwrap();
         let (stop, stopped) = oneshot::channel();
@@ -301,7 +364,7 @@ mod tests {
             stop.send(()).unwrap();
         };
         let (manifest, ()) = tokio::join!(
-            record(&room, events, recording, Instant::now(), stopped),
+            record(&room, events, tracks, recording, Instant::now(), stopped),
             break_connection
         );
         let manifest = manifest.unwrap();
@@ -337,7 +400,8 @@ mod tests {
         microphone.publish(&host, TrackSource::Microphone).await;
 
         let dir = tempfile::tempdir().unwrap();
-        let (room, events) = join(&stage.url, &stage.recorder_token()).await.unwrap();
+        let (room, mut events) = join(&stage.url, &stage.recorder_token()).await.unwrap();
+        let tracks = hear(&room, &mut events).await.unwrap();
         let (rec, meeting) = (RecordingId("rec".into()), RoomId(stage.room.clone()));
         let recording = Recording::create(dir.path().into(), rec, meeting, UnixMillis(0)).unwrap();
         let (stop, stopped) = oneshot::channel();
@@ -349,8 +413,10 @@ mod tests {
             until(9).await;
             stop.send(()).unwrap();
         };
-        let (manifest, ()) =
-            tokio::join!(record(&room, events, recording, zero, stopped), stand_still);
+        let (manifest, ()) = tokio::join!(
+            record(&room, events, tracks, recording, zero, stopped),
+            stand_still
+        );
         let manifest = manifest.unwrap();
 
         let samples = read_wav(&dir.path().join(&manifest.participants[0].file));

@@ -73,9 +73,19 @@ pub enum Microphone {
     Refused,
     /// macOS is waiting for the person to allow it.
     Undecided,
-    /// The server did not take it, or no audio device could be opened. Only in the first case do we
-    /// still hear the others.
+    /// Nobody hears us, because the media server has not taken our track. We go on trying.
+    Unsent {
+        muted: bool,
+    },
+    /// No audio device could be opened, so we do not hear the others either.
     Unavailable,
+}
+
+impl Microphone {
+    /// By the person, who must not be on air again without wanting it.
+    pub fn is_muted(self) -> bool {
+        matches!(self, Self::Muted | Self::Unsent { muted: true })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

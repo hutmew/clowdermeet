@@ -2,7 +2,7 @@
 //! `scripts/with-stack.sh cargo test -p ai-meet-server --test live -- --ignored --nocapture`
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ai_meet_protocol::*;
@@ -15,7 +15,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 mod support;
-use support::live::sound::{hears, read_wav, tone};
+use support::live::sound::{hears, level, read_wav, tone};
 use support::live::{Client, Stack, running_egress, var, video_running};
 
 /// The real media server, noting which webhooks arrive.
@@ -161,6 +161,82 @@ async fn nobody_can_hide_from_the_recording() {
 
     host_client.leave().await;
     guest_client.leave().await;
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Everybody says one word as soon as they see that the recording runs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/with-stack.sh"]
+async fn the_first_word_after_the_red_sign_is_recorded() {
+    const WORD: f64 = 0.3;
+    let stack = Stack::new();
+    let server = stack.serve("127.0.0.1:0", stack.livekit.clone()).await;
+    let body = json!({
+        "title": "First word", "host_name": "Hana", "co_host_names": [], "recording_access": "hosts",
+    });
+    let created: CreateRoomResponse = server
+        .json(Method::POST, "/api/rooms", None, Some(body))
+        .await;
+    let zero = Instant::now();
+    let host = server.join(&created.invites.host.token, "Hana").await;
+    let mut people = vec![(host.clone(), 440.0)];
+    for n in 1..4 {
+        let guest = server.join(&created.invites.guest.token, "Gus").await;
+        people.push((guest, 440.0 + 300.0 * f64::from(n)));
+    }
+    let mut speakers = Vec::new();
+    for (joined, hertz) in people {
+        let told = Arc::new(OnceLock::new());
+        let (speaks, voice) = (told.clone(), tone(hertz));
+        let sound = move |t| match speaks.get() {
+            Some(told) if (*told..told + WORD).contains(&t) => voice(t),
+            _ => 0.0,
+        };
+        let client = Client::connect(&joined, zero, sound, 60).await;
+        speakers.push((joined.participant_id, hertz, told, client));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let recording = server.record(&host, "audio");
+    let speaking = async {
+        while speakers.iter().any(|(_, _, told, _)| told.get().is_none()) {
+            for (_, _, told, client) in &speakers {
+                let state = RoomMetadata::from_json(&client.room.metadata()).unwrap();
+                if mode_of(&state.recording).is_some() {
+                    let _ = told.set(zero.elapsed().as_secs_f64());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::join!(recording, speaking);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    server.stop(&host).await;
+
+    let recording = server.recordings(&host).await.remove(0);
+    let folder = stack.recordings_dir.join(&recording.id.0);
+    let manifest = std::fs::read(folder.join("manifest.json")).unwrap();
+    let manifest: RecordingManifest = serde_json::from_slice(&manifest).unwrap();
+    for (id, hertz, ..) in &speakers {
+        let mut tracks = manifest.participants.iter();
+        let track = tracks.find(|track| track.participant_id == *id).unwrap();
+        let samples = read_wav(&folder.join(&track.file));
+        let steps = samples.as_chunks::<480>().0.iter();
+        let word: Vec<usize> = (0..)
+            .zip(steps)
+            .filter(|(_, step)| level(&step[..], *hertz) > 4000.0)
+            .map(|(n, _)| n)
+            .collect();
+        let [first, .., last] = word[..] else {
+            panic!("{hertz} Hz is not heard");
+        };
+        println!("{hertz} Hz is heard from step {first} to {last} of 10 ms");
+        assert_eq!(word.len(), last - first + 1, "the word has holes: {word:?}");
+        assert!(word.len() >= 27, "a part of the word is missing: {word:?}");
+    }
+    for (.., client) in speakers {
+        client.leave().await;
+    }
     std::fs::remove_dir_all(folder).unwrap();
 }
 

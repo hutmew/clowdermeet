@@ -134,7 +134,11 @@ impl AudioRecorder for FakeAudio {
     async fn start(&self, config: RecorderConfig) -> anyhow::Result<Box<dyn AudioRecording>> {
         let delay = self.0.start_delay_ms.load(SeqCst) as u64;
         tokio::time::sleep(Duration::from_millis(delay)).await;
-        anyhow::ensure!(!self.0.fail_start.load(SeqCst), "no recorder");
+        if self.0.fail_start.load(SeqCst) {
+            // The real one opens its files first.
+            std::fs::write(config.output_dir.join("mixed.wav"), b"RIFF")?;
+            anyhow::bail!("no recorder");
+        }
         self.0.starts.fetch_add(1, SeqCst);
         let manifest = RecordingManifest {
             recording_id: config.recording_id,
@@ -563,6 +567,17 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("still {last:?}");
+    }
+
+    /// Waits until a room has been told something more than those `told` times.
+    pub async fn wait_until_told_after(&self, told: usize) {
+        for _ in 0..1000 {
+            if self.media.told.lock().unwrap().len() > told {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the room was not told");
     }
 
     /// The metadata that everybody in the room has now.

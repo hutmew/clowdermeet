@@ -529,6 +529,28 @@ fn a_microphone_that_macos_holds_back_is_explained(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_microphone_that_is_not_sent_is_explained_and_can_be_muted(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    let (window, _meeting) = open_room(cx, &server);
+    for (muted, button) in [(false, "mute"), (true, "unmute")] {
+        server
+            .call
+            .send_modify(|call| call.microphone = Microphone::Unsent { muted });
+        let notice = label(cx, window, "microphone-notice").unwrap();
+        assert!(
+            notice.contains("あなたの声は誰にも届いていません"),
+            "{notice}"
+        );
+        click(cx, window, button);
+        assert_eq!(server.next_command(), Some(Command::SetMuted(!muted)));
+    }
+    server
+        .call
+        .send_modify(|call| call.microphone = Microphone::On);
+    assert_eq!(label(cx, window, "microphone-notice"), None);
+}
+
+#[gpui_kit::test]
 fn the_mute_button_follows_the_call(cx: &mut TestAppContext) {
     let server = FakeServer::new(Role::Guest);
     let (window, _meeting) = open_room(cx, &server);

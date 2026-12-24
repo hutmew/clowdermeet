@@ -45,10 +45,13 @@ test("only the host decides whether guests see the recordings, and it shows at o
   await list(guest).getByRole("button", { name: "全員の音声（ミックス）を再生" }).click();
   await expect(list(guest).locator("audio")).toHaveCount(1);
 
+  // The refused list would close itself. Without an answer to the guest only the room's word can do it.
+  await guest.route("**/recordings", () => {});
   await hostsOnly(host).check();
   await expect(listButton(guest)).toHaveCount(0, { timeout: 2000 });
   await expect(list(guest)).toHaveCount(0);
   await expect(guest.locator("audio[controls]")).toHaveCount(0);
+  await guest.unroute("**/recordings");
 
   await everyone(host).check();
   await expect(listButton(guest)).toBeVisible({ timeout: 2000 });
@@ -114,6 +117,9 @@ test("files are played and saved from their own address, with seeking", async ({
   const download = host.waitForEvent("download");
   await host.keyboard.press("Enter");
   expect((await download).suggestedFilename()).toBe("host.wav");
+  // Saving is not leaving the page, which would end the call.
+  await expect(host.getByRole("button", { name: "退出" })).toBeVisible();
+  await expect(host.getByRole("region", { name: "参加者（1人）" })).toBeVisible();
 });
 
 test("a recording that broke off says so, and a file that cannot be played is explained", async ({ person, mock }) => {

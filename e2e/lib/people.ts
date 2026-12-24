@@ -1,14 +1,27 @@
 // People who use the real clients: the web client in a headless Chromium of their own, and the desktop
 // client with its synthetic tone and a window that is never shown.
 import { createRequire } from "node:module";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createInterface, type Interface } from "node:readline";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
 import type * as Playwright from "@playwright/test";
 import type { JoinResponse } from "../../apps/web/src/generated/protocol.ts";
-import { drawClock, fullTime, phrase, pretendDevices, readClocks, type Colour, type Look } from "./signal.ts";
+import {
+  chordHertz,
+  countCorners,
+  drawClock,
+  drawCorners,
+  fullTime,
+  phrase,
+  pretendDevices,
+  readClocks,
+  type Act,
+  type Colour,
+  type Look,
+  type Signal,
+} from "./signal.ts";
 import { desktopProgram, root, run, sleep, type Stack } from "./stack.ts";
 
 const web = createRequire(new URL("../../apps/web/package.json", import.meta.url));
@@ -37,33 +50,65 @@ export function loudnessOf(hertz: number, samples: ArrayLike<number>, rate: numb
   return (2 * Math.hypot(re, im)) / samples.length;
 }
 
-export class WebPerson {
+export class WebPerson implements Signal {
   readonly name: string;
   readonly look: Look;
-  readonly page: Playwright.Page;
+  page!: Playwright.Page;
   /** The last answer to joining, with what a dishonest person could take out of their browser. */
   joined: JoinResponse | null = null;
+  readonly said: Signal["said"] = [];
+  readonly drawn: number[] = [];
+  private readonly folder: string;
 
-  private constructor(name: string, look: Look, page: Playwright.Page) {
-    [this.name, this.look, this.page] = [name, look, page];
-    page.on("response", async (response) => {
-      if (/\/api\/.*\/join$/.test(response.url()) && response.ok()) this.joined = await response.json();
-    });
+  private constructor(name: string, look: Look, folder: string) {
+    [this.name, this.look, this.folder] = [name, look, folder];
   }
 
   static async open(stack: Stack, name: string, look: Look): Promise<WebPerson> {
     const browser = await chromium.launch({ channel: "chromium", args: quiet });
-    stack.beforeStop(() => browser.close());
+    const person = new WebPerson(name, look, stack.folder);
+    stack.beforeStop(async () => {
+      // For whoever has kept the recordings and wants to compare.
+      writeFileSync(join(stack.folder, `${name}-${process.hrtime.bigint()}.json`), JSON.stringify(person));
+      await browser.close();
+    });
     const context = await browser.newContext({ baseURL: stack.origin, locale: "ja-JP" });
-    const shared = Object.entries({ phrase, drawClock, readClocks, loudnessOf })
+    const shared = Object.entries({ chordHertz, phrase, drawClock, drawCorners, readClocks, countCorners, loudnessOf })
       .map(([name, body]) => `globalThis.${name} = ${body};`)
       .join("\n");
     await context.addInitScript({ content: `${shared}\n(${pretendDevices})(${JSON.stringify(look)});` });
-    const page = await context.newPage();
-    const log = join(stack.folder, `browser-${look.colour}.log`);
+    await context.exposeFunction("tell", ({ said, drawn }: Signal) => {
+      person.said.push(...said);
+      person.drawn.push(...drawn);
+    });
+    person.use(await context.newPage());
+    return person;
+  }
+
+  private use(page: Playwright.Page) {
+    this.page = page;
+    page.on("response", async (response) => {
+      if (/\/api\/.*\/(re)?join$/.test(response.url()) && response.ok()) this.joined = await response.json();
+    });
+    const log = join(this.folder, `${this.name}.log`);
     page.on("console", (message) => appendFileSync(log, `${message.type()} ${message.text()}\n`));
     page.on("pageerror", (error) => appendFileSync(log, `${error.stack}\n`));
-    return new WebPerson(name, look, page);
+  }
+
+  get hertz() {
+    return this.look.hertz;
+  }
+
+  toJSON() {
+    return { name: this.name, ...this.look, said: this.said, drawn: this.drawn };
+  }
+
+  /** Goes on in a tab that `opened` makes, or else in a new one, which knows nothing of the old one. */
+  async newTab(opened?: () => Promise<unknown>) {
+    const context = this.page.context();
+    if (!opened) return this.use(await context.newPage());
+    const [page] = await Promise.all([context.waitForEvent("page"), opened()]);
+    this.use(page);
   }
 
   async join(link: string) {
@@ -79,9 +124,14 @@ export class WebPerson {
     await this.page.getByRole("button", { name: "退出" }).waitFor();
   }
 
-  async leave() {
-    await this.page.getByRole("button", { name: "退出" }).click();
+  /** Returns when the button was pressed. */
+  async leave(): Promise<number> {
+    const pressed = await this.page.getByRole("button", { name: "退出" }).evaluate((button: HTMLButtonElement) => {
+      button.click();
+      return Date.now();
+    });
     await this.page.getByRole("heading", { name: "ミーティングから退出しました。" }).waitFor();
+    return pressed;
   }
 
   /** Like closing the tab. The browser stays. */
@@ -125,16 +175,18 @@ export class WebPerson {
     return Object.fromEntries(rows);
   }
 
-  /** Listens for two seconds to what the page plays. Returns how loud each tone gets. */
+  /** Listens for two seconds to what the page plays, people as well as files. Returns how loud each tone gets. */
   hears(tones: number[]): Promise<Record<number, number>> {
     return this.page.evaluate(async (tones) => {
       const audio = new AudioContext();
       await audio.resume();
-      const ears = [...document.querySelectorAll("audio")]
+      const ears = [...document.querySelectorAll<HTMLMediaElement & { captureStream(): MediaStream }>("audio, video")]
         .filter((element) => !element.paused && !element.muted && element.volume > 0)
-        .map((element) => {
+        .map((element) => (element.srcObject as MediaStream | null) ?? element.captureStream())
+        .filter((stream) => stream.getAudioTracks().length > 0)
+        .map((mediaStream) => {
           const ear = new AnalyserNode(audio, { fftSize: 2048 });
-          new MediaStreamAudioSourceNode(audio, { mediaStream: element.srcObject as MediaStream }).connect(ear);
+          new MediaStreamAudioSourceNode(audio, { mediaStream }).connect(ear);
           return ear;
         });
       const loudest = Object.fromEntries(tones.map((hertz) => [hertz, 0]));
@@ -169,9 +221,47 @@ export class WebPerson {
     return colour && value != null ? { colour, ageMs: now - fullTime(value, now) } : null;
   }
 
-  /** The times at which this page made its pictures. */
-  drawn(): Promise<number[]> {
-    return this.page.evaluate(() => (window as unknown as { drawn: number[] }).drawn);
+  perform(act: Act) {
+    return this.page.evaluate((act) => (window as unknown as { perform(act: Act): void }).perform(act), act);
+  }
+
+  /** The next pictures of the camera never leave the browser. Nobody can have them sent again. */
+  losePictures(count: number) {
+    return this.page.evaluate(
+      (count) => (window as unknown as { losePictures(count: number): void }).losePictures(count),
+      count,
+    );
+  }
+
+  /**
+   * Moves the player of a video and returns what it shows then: the exact second of that picture, how late the
+   * clocks in it are if second 0 is `zeroMs` of the clock, how many corners of cameras there are, and the text.
+   */
+  async still(player: Playwright.Locator, second: number, zeroMs: number) {
+    const { png, clocks, ...seen } = await player.evaluate(async (video: HTMLVideoElement, second) => {
+      video.pause();
+      const asked = performance.now();
+      const shown = new Promise<number>((resolve) =>
+        video.requestVideoFrameCallback((_, { mediaTime }) => resolve(mediaTime)),
+      );
+      video.currentTime = second;
+      const at = await shown;
+      const tookMs = performance.now() - asked;
+      const [width, height] = [video.videoWidth, video.videoHeight];
+      const canvas = Object.assign(document.createElement("canvas"), { width, height });
+      const draw = canvas.getContext("2d")!;
+      draw.drawImage(video, 0, 0);
+      const picture = draw.getImageData(0, 0, width, height);
+      return { at, tookMs, clocks: readClocks(picture), corners: countCorners(picture), png: canvas.toDataURL() };
+    }, second);
+    const now = zeroMs + seen.at * 1000;
+    const late: Partial<Record<Colour, number>> = {};
+    for (const [colour, value] of Object.entries(clocks) as [Colour, number | null][]) {
+      late[colour] = value === null ? NaN : Math.round(now - fullTime(value, now));
+    }
+    const path = join(this.folder, `${this.name}-${Math.round(second * 1000)}.png`);
+    writeFileSync(path, png.slice(png.indexOf(",") + 1), "base64");
+    return { ...seen, late, text: await readText(path) };
   }
 }
 
@@ -239,9 +329,9 @@ export class DesktopPerson {
   /** All text in the window, as Apple's text recognition reads it. */
   async text(): Promise<string[]> {
     const picture = await this.picture();
-    const { stdout } = await run(await textReader(), [picture]);
+    const text = await readText(picture);
     rmSync(picture);
-    return stdout.trim().split("\n");
+    return text;
   }
 
   /** Name and role of everybody in the list of participants. */
@@ -258,8 +348,9 @@ export class DesktopPerson {
 
   /** The clocks that can be read in the window: when the pictures were made, and how old they are. */
   async clocks(): Promise<Partial<Record<Colour, { made: number; ageMs: number }>>> {
-    const picture = await this.picture();
+    // Before the screenshot, which can take a second itself on a busy Mac.
     const now = Date.now();
+    const picture = await this.picture();
     const png = `data:image/png;base64,${readFileSync(picture).toString("base64")}`;
     const browser = await chromium.launch({ channel: "chromium", args: quiet });
     try {
@@ -304,12 +395,24 @@ export class DesktopPerson {
     return this.log.slice(mark).filter((line) => pattern.test(line));
   }
 
+  /** Presses the button with this id. Returns when that was done. */
+  async press(id: string): Promise<number> {
+    const { ok, error } = await this.ask(`click id:${id}`);
+    if (!ok) throw new Error(`${id}: ${error}`);
+    return Date.now();
+  }
+
   async quit() {
     if (this.process.exitCode !== null) return;
     const gone = once(this.process, "exit");
     this.process.stdin!.end();
     await Promise.race([gone, sleep(5000)]);
   }
+}
+
+async function readText(picture: string): Promise<string[]> {
+  const { stdout } = await run(await textReader(), [picture]);
+  return stdout.trim().split("\n");
 }
 
 /** Builds the small text recognition program once. */

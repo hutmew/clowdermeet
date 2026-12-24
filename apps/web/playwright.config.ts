@@ -1,4 +1,5 @@
 import { defineConfig } from "@playwright/test";
+import { API_PORT, WEB_ORIGIN, WEB_PORT } from "./e2e/ports";
 
 // scripts/with-stack.sh --server sets it. The test then goes there instead of to the mock.
 const realServer = process.env.AI_MEET_SERVER;
@@ -11,7 +12,7 @@ export default defineConfig({
   timeout: 90_000,
   expect: { timeout: 10_000 },
   use: {
-    baseURL: realServer ?? "http://127.0.0.1:24500",
+    baseURL: realServer ?? WEB_ORIGIN,
     locale: "ja-JP",
     trace: "off",
     // The full browser in its new headless mode. The headless shell reports a refused permission
@@ -22,9 +23,9 @@ export default defineConfig({
     },
   },
   webServer: realServer ? undefined : {
-    command: "pnpm exec vite --port 24500 --strictPort",
-    url: "http://127.0.0.1:24500",
-    env: { API_PROXY_TARGET: "http://127.0.0.1:24501" },
+    command: `pnpm exec vite --port ${WEB_PORT} --strictPort`,
+    url: WEB_ORIGIN,
+    env: { API_PROXY_TARGET: `http://127.0.0.1:${API_PORT}` },
     reuseExistingServer: false,
   },
 });

@@ -1,4 +1,5 @@
 import { expect, createRoom, expectPlaying, join, test } from "./fixtures";
+import { DEAD_PORT, SIGNAL_PROXY_PORT } from "./ports";
 
 test("creating a room gives one link per role and they can be copied", async ({ person }) => {
   const page = await person();
@@ -103,7 +104,7 @@ test("devices chosen before joining are the ones used", async ({ person }) => {
 test("signalling loss shows a reconnect message, and being removed is explained", async ({ person, mock }) => {
   const host = await person();
   const links = await createRoom(host);
-  mock.livekitUrl = "ws://127.0.0.1:24502";
+  mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
   await join(host, links.host, "司会");
 
   mock.setSignal(false);
@@ -119,7 +120,7 @@ test("signalling loss shows a reconnect message, and being removed is explained"
 test("a call server that is down is explained", async ({ person, mock }) => {
   const host = await person();
   const links = await createRoom(host);
-  mock.livekitUrl = "ws://127.0.0.1:24503";
+  mock.livekitUrl = `ws://127.0.0.1:${DEAD_PORT}`;
   await host.goto(links.host);
   await host.getByLabel("表示名").fill("司会");
   await host.getByRole("button", { name: "参加する" }).click();

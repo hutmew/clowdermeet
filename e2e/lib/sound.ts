@@ -2,7 +2,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { phrase, phraseMs } from "./signal.ts";
+import type { Syllable } from "./signal.ts";
 import { run } from "./stack.ts";
 
 /** Loudness is measured every 5 ms, over 20 ms each time. */
@@ -94,16 +94,11 @@ export class Sound {
   }
 }
 
-/** The syllables that somebody with this tone says from one time of day to another, or a little more. */
-function syllables(hertz: number, fromMs: number, toMs: number) {
-  const [first, last] = [fromMs, toMs].map((ms) => Math.floor(ms / phraseMs)) as [number, number];
-  return Array.from({ length: last - first + 1 }, (_, n) => phrase(hertz, first + n)).flat();
-}
-
-/** The loudness that they make in that time, measured like that of a recording. */
-export function said(hertz: number, fromMs: number, toMs: number): Float64Array {
+/** The loudness of these words from one time of day to another, measured like that of a recording. */
+function loudnessOf(words: Syllable[], fromMs: number, toMs: number): Float64Array {
   const loudness = new Float64Array(Math.round((toMs - fromMs) / stepMs));
-  for (const { from, to, gain } of syllables(hertz, fromMs - windowMs, toMs + windowMs)) {
+  for (const { from, to, gain } of words) {
+    if (to < fromMs - windowMs || from > toMs + windowMs) continue;
     const first = Math.max(0, Math.floor((from - fromMs - windowMs) / stepMs));
     for (let step = first; step < Math.min(loudness.length, (to - fromMs + windowMs) / stepMs); step++) {
       for (let part = 0.5; part < windowMs; part++) {
@@ -114,17 +109,6 @@ export function said(hertz: number, fromMs: number, toMs: number): Float64Array 
     }
   }
   return loudness;
-}
-
-/** When somebody with this tone was last heard before a time of day. They may have been in a pause. */
-export function lastSaid(hertz: number, beforeMs: number): number {
-  const before = syllables(hertz, beforeMs - phraseMs, beforeMs).filter(({ from }) => from < beforeMs);
-  return Math.min(beforeMs, before.at(-1)!.to);
-}
-
-/** When the last syllable ended that somebody with this tone had finished before a time of day. */
-export function lastFinished(hertz: number, beforeMs: number): number {
-  return syllables(hertz, beforeMs - phraseMs, beforeMs).filter(({ to }) => to < beforeMs).at(-1)!.to;
 }
 
 /**
@@ -158,10 +142,33 @@ export function shift(a: Float64Array, b: Float64Array, reachMs: number): { ms: 
   return { ms: (best.by + tip) * stepMs, likeness: best.likeness };
 }
 
+/** Somebody with a tone of their own, and everything that they have said. */
+export type Voice = { hertz: number; said: Syllable[] };
+
 /** How much later than it was said a tone is in a file whose second 0 is `zeroMs` of the clock. */
-export function lateness(sound: Sound, zeroMs: number, hertz: number, from: number, to: number) {
-  const spoken = said(hertz, zeroMs + from * 1000, zeroMs + to * 1000);
-  return shift(spoken, sound.loudness(hertz, from, to), 1000);
+export function lateness(sound: Sound, zeroMs: number, { hertz, said }: Voice, from: number, to: number) {
+  const words = loudnessOf(said, zeroMs + from * 1000, zeroMs + to * 1000);
+  return shift(words, sound.loudness(hertz, from, to), 1000);
+}
+
+/**
+ * How well each second of `copy` is what `original` has `later` seconds later: 1 for the same, less if it is
+ * another sound, moved by a fraction of a millisecond, or louder or softer. Silence is the same as silence.
+ */
+export function sameness(copy: Sound, original: Sound, later: number): number[] {
+  return Array.from({ length: Math.ceil(copy.end) }, (_, second) => {
+    const a = copy.samples.subarray(second * copy.rate, (second + 1) * copy.rate);
+    const first = Math.round((second + later) * copy.rate);
+    // What cannot be heard, about -70 dB.
+    let [aa, bb, ab] = [a.length * 100, a.length * 100, a.length * 100];
+    for (let n = 0; n < a.length; n++) {
+      const [p, q] = [a[n]!, original.samples[first + n] ?? 0];
+      aa += p * p;
+      bb += q * q;
+      ab += p * q;
+    }
+    return (2 * ab) / (aa + bb);
+  });
 }
 
 export function median(values: number[]): number {

@@ -3,11 +3,13 @@
 # sound and pictures. Everything runs in a private copy that is removed at the end, so the stack of
 # scripts/up.sh does not have to run and is not touched. Needs macOS, Docker and `pnpm install`.
 #
-#   scripts/e2e.sh quick     about 3 minutes
+#   scripts/e2e.sh quick     about 4 minutes. Everything that a meeting needs, and who may see recordings
 #   scripts/e2e.sh long      about 33 minutes. MINUTES=5 makes it shorter
-#   scripts/e2e.sh failure   about 3.5 minutes. LiveKit and Egress break during a recording
+#   scripts/e2e.sh failure   about 5 minutes. LiveKit, Egress, the network and the pictures of one person and our
+#                            own server break during a recording
 #
-# KEEP=1 keeps the recordings, logs and pictures and prints where they are.
+# KEEP=1 keeps the recordings, logs and pictures and prints where they are. E2E_PORT=29000 takes ports from
+# there on.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

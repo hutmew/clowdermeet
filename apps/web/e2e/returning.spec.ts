@@ -1,6 +1,7 @@
 // Coming back after a reload or a lost connection, and leaving on purpose.
 import type { Page } from "@playwright/test";
 import { expect, createRoom, expectPlaying, join, test } from "./fixtures";
+import { SIGNAL_PROXY_PORT } from "./ports";
 
 const people = (page: Page, count: number) => page.getByRole("region", { name: `参加者（${count}人）` });
 const returning = (page: Page) => page.getByRole("heading", { name: "ミーティングに戻っています" });
@@ -128,7 +129,7 @@ test("a connection that is lost for good is taken up again by itself", async ({ 
   const guest = await person();
   const links = await createRoom(host);
   await join(host, links.host, "司会");
-  mock.livekitUrl = "ws://127.0.0.1:24502";
+  mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
   await join(guest, links.guest, "ゲスト太郎");
   const before = await mock.participants(mock.lastRoomId);
 
@@ -166,6 +167,71 @@ test("coming back waits for a server that is down, and can be given up", async (
   }
   await expect(nameField(host)).toBeVisible();
   await host.reload();
+  await expect(nameField(host)).toBeVisible();
+});
+
+/** What the page takes for the time from now on, and after every reload. */
+async function letTimePass(page: Page, minutes: number) {
+  const shift = (ms: number) => {
+    const now = Date.now;
+    Date.now = () => now() + ms;
+  };
+  await page.addInitScript(shift, minutes * 60_000);
+  await page.evaluate(shift, minutes * 60_000);
+}
+
+test("a tab that is restored later asks before it switches the microphone on", async ({ person }) => {
+  const host = await person();
+  const guest = await person();
+  const links = await createRoom(host);
+  await join(host, links.host, "司会");
+  await join(guest, links.guest, "ゲスト太郎");
+  await host.getByRole("button", { name: "録画を開始" }).click();
+  await host.getByRole("menuitem", { name: "音声のみ" }).click();
+  await expect(guest.getByTestId("recording-notice")).toContainText("録音中");
+
+  await letTimePass(guest, 10);
+  await guest.reload();
+  await expect(nameField(guest)).toBeVisible();
+  await expect(guest.getByText("このミーティングは現在録画（録音）中です。")).toBeVisible();
+  await expect(people(host, 1)).toBeVisible();
+});
+
+test("whoever is connected again after a long time is asked before the microphone is on", async ({ person, mock }) => {
+  const host = await person();
+  const guest = await person();
+  const links = await createRoom(host);
+  await join(host, links.host, "司会");
+  mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
+  await join(guest, links.guest, "ゲスト太郎");
+  await expect(people(host, 2)).toBeVisible();
+
+  mock.setSignal(false);
+  await expect(guest.getByText("再接続しています")).toBeVisible();
+  // Longer than the page takes to note that somebody is there. Whoever is being connected again is not.
+  await letTimePass(guest, 3);
+  await guest.waitForTimeout(11_000);
+  await letTimePass(guest, 3);
+  mock.setSignal(true);
+  await expect(nameField(guest)).toBeVisible({ timeout: 30_000 });
+  await expect(guest.getByRole("alert").filter({ hasText: "長い間接続できませんでした" })).toBeVisible();
+  await expect(people(host, 1)).toBeVisible();
+});
+
+test("coming back ends after some minutes without a server", async ({ person, mock }) => {
+  const host = await person();
+  const links = await createRoom(host);
+  await join(host, links.host, "司会");
+  await mock.closeApi();
+  try {
+    await host.reload();
+    await expect(host.getByRole("status")).toContainText("自動でもう一度試します");
+    await letTimePass(host, 10);
+    await expect(returning(host)).toBeHidden();
+  } finally {
+    await mock.listenApi();
+  }
+  await expect(host.getByRole("alert").filter({ hasText: "長い間接続できませんでした" })).toBeVisible();
   await expect(nameField(host)).toBeVisible();
 });
 

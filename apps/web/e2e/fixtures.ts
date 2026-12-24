@@ -1,5 +1,6 @@
 import { test as base, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
-import { LIVEKIT_URL, MockServer, WEB_ORIGIN } from "./mock-server";
+import { LIVEKIT_URL, MockServer } from "./mock-server";
+import { WEB_ORIGIN } from "./ports";
 
 /** Screen sharing is replaced by a drawn canvas, so the real screen is never captured. */
 export async function fakeScreen(context: BrowserContext) {

@@ -26,6 +26,8 @@ pub struct Recording {
     /// Slots before this one are on disk and final.
     committed: u64,
     participants: Vec<Participant>,
+    /// Whether somebody is there whom the manifest does not have yet.
+    unnamed: bool,
     mixed: WavFile,
 }
 
@@ -52,7 +54,7 @@ impl Recording {
         room_id: RoomId,
         started_at: UnixMillis,
     ) -> io::Result<Self> {
-        let recording = Self {
+        let mut recording = Self {
             mixed: WavFile::create(&dir.join(MIXED_FILE))?,
             dir,
             recording_id,
@@ -60,6 +62,7 @@ impl Recording {
             started_at,
             committed: 0,
             participants: Vec::new(),
+            unnamed: false,
         };
         recording.checkpoint()?;
         // From now on it is there after a power failure too.
@@ -86,8 +89,8 @@ impl Recording {
             silence: Silence::None,
             gaps: Vec::new(),
         });
-        // Nobody could tell after a crash whose file it is.
-        self.checkpoint()?;
+        // Not written at once: with many people at the start that takes seconds.
+        self.unnamed = true;
         Ok(self.participants.len() - 1)
     }
 
@@ -121,6 +124,10 @@ impl Recording {
 
     fn write(&mut self, until: u64) -> io::Result<()> {
         let count = until.saturating_sub(self.committed) as usize;
+        if self.unnamed && count > 0 {
+            // Nobody could tell after a crash whose audio it is.
+            self.checkpoint()?;
+        }
         let first_sample = self.committed * SLOT_SAMPLES as u64;
         let mut mix = vec![0; count * SLOT_SAMPLES];
         for participant in &mut self.participants {
@@ -160,7 +167,7 @@ impl Recording {
     }
 
     /// Makes all that is committed playable and brings the manifest up to date.
-    pub fn checkpoint(&self) -> io::Result<RecordingManifest> {
+    pub fn checkpoint(&mut self) -> io::Result<RecordingManifest> {
         let duration_samples = self.committed * SLOT_SAMPLES as u64;
         let participants = self
             .participants
@@ -184,6 +191,7 @@ impl Recording {
             videos: Vec::new(),
         };
         write_manifest(&self.dir, &manifest)?;
+        self.unnamed = false;
         Ok(manifest)
     }
 
@@ -352,6 +360,19 @@ mod tests {
         assert_eq!(host.gaps.iter().map(slots).collect::<Vec<_>>(), [(10, 2)]);
         assert_eq!(late.offset_samples, 6 * 480);
         assert_eq!(late.gaps.iter().map(slots).collect::<Vec<_>>(), [(8, 3)]);
+    }
+
+    #[test]
+    fn the_manifest_names_everybody_before_their_audio_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recording = recording(dir.path());
+        for (name, until) in [("host", 5), ("guest", 10)] {
+            let index = person(&mut recording, name);
+            say(&mut recording, index, until - 5..until, 100);
+            recording.commit(until).unwrap();
+            let manifest = read_manifest(dir.path()).unwrap();
+            assert_eq!(manifest.participants.last().unwrap().participant_id.0, name);
+        }
     }
 
     #[test]

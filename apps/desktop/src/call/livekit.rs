@@ -19,6 +19,7 @@ use livekit::webrtc::video_frame::BoxVideoFrame;
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use livekit_signaling::SignalError;
 use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinError, JoinSet};
 
 use super::pixels::{Copier, PixelBuffer, Plane, Planes};
 use super::synthetic::{SAMPLE_RATE, STEP, Tone, strongest_tone};
@@ -30,6 +31,15 @@ use crate::permission::Permission;
 
 const SYNTHETIC_HERTZ: u32 = 440;
 const REPORT_EVERY: Duration = Duration::from_secs(5);
+/// How often to check that what is decoded also arrives.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// Without a pause the media server would not notice that a subscription has ended.
+const UNSUBSCRIBED_FOR: Duration = Duration::from_millis(500);
+/// How long to wait before the microphone is sent again, if the media server did not take it.
+const TRY_AGAIN_AFTER: Duration = Duration::from_secs(3);
+/// How long the room waits for the microphone before it opens. Normally that takes a tenth of a second, and a
+/// warning that goes away at once would only confuse.
+const OPEN_WITHOUT_VOICE_AFTER: Duration = Duration::from_secs(2);
 /// How long what was said right before leaving may take to the media server.
 const LAST_WORDS: Duration = Duration::from_millis(300);
 
@@ -44,31 +54,8 @@ pub async fn connect(
 ) -> Result<Call, CallError> {
     // Goes on when `leave` changes, and `run` leaves afterwards. Dropping a connection that is under way
     // would not always tell the server that we are gone.
-    let (room, events) = Room::connect(
-        &joined.livekit_url,
-        &joined.livekit_token.0,
-        RoomOptions::default(),
-    )
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, "could not enter the call");
-        call_error(&error)
-    })?;
+    let (session, events) = Session::enter(joined, audio, muted, permission).await?;
     let (control, commands) = CallControl::new();
-    let mut session = Session {
-        room,
-        role: joined.role,
-        audio,
-        starts_muted: muted,
-        permission,
-        voice: None,
-        feeds: HashMap::new(),
-        listeners: HashMap::new(),
-        connection: Connection::Online,
-        recording: Some(joined.recording.clone()),
-    };
-    session.read_recording();
-    session.open_voice().await;
     let (state, receiver) = watch::channel(session.state());
     tokio::spawn(session.run(events, commands, leave, state));
     Ok(Call {
@@ -93,9 +80,9 @@ fn call_error(error: &RoomError) -> CallError {
 
 struct OwnVoice {
     source: RtcAudioSource,
-    /// None if we may not use the microphone or the server did not take our track. The speakers work
-    /// without it. Its publication is another one after livekit had to connect anew, and muting the
-    /// old one would do nothing.
+    /// The one that is sent, or that we are trying to send. None if we may not use the microphone. The
+    /// speakers work without it. Its publication is another one after livekit had to connect anew, and
+    /// muting the old one would do nothing.
     track: Option<LocalAudioTrack>,
     _input: Input,
 }
@@ -147,33 +134,16 @@ impl OwnVoice {
             _input: input,
         })
     }
+}
 
-    /// Only this opens the microphone: WebRTC records when there is a track to send.
-    async fn publish(&mut self, room: &Room, muted: bool) {
-        let track = LocalAudioTrack::create_audio_track("microphone", self.source.clone());
-        if muted {
-            track.mute();
-        }
-        let options = TrackPublishOptions {
-            source: TrackSource::Microphone,
-            ..Default::default()
-        };
-        self.track = room
-            .local_participant()
-            .publish_track(LocalTrack::Audio(track.clone()), options)
-            .await
-            .inspect_err(|error| tracing::warn!(%error, "the microphone is not sent"))
-            .ok()
-            .map(|_| track);
-    }
-
-    fn state(&self) -> Microphone {
-        match &self.track {
-            None => Microphone::Unavailable,
-            Some(track) if track.is_muted() => Microphone::Muted,
-            Some(_) => Microphone::On,
-        }
-    }
+/// Only this opens the microphone: WebRTC records when there is a track to send.
+async fn publish(us: LocalParticipant, track: LocalAudioTrack) -> RoomResult<()> {
+    let options = TrackPublishOptions {
+        source: TrackSource::Microphone,
+        ..Default::default()
+    };
+    us.publish_track(LocalTrack::Audio(track), options).await?;
+    Ok(())
 }
 
 async fn play_tone(source: NativeAudioSource) {
@@ -215,6 +185,10 @@ struct Session {
     permission: watch::Receiver<Permission>,
     /// None if no audio device could be opened.
     voice: Option<OwnVoice>,
+    /// The attempt to send our track that is under way. A task of its own, because the call has to go on
+    /// meanwhile: without an answer from the media server it takes 10 s, and opening the microphone could
+    /// even get stuck.
+    sending: JoinSet<RoomResult<()>>,
     feeds: HashMap<TrackSid, (RemoteVideoTrack, VideoFeed)>,
     listeners: HashMap<TrackSid, Background>,
     connection: Connection,
@@ -222,6 +196,40 @@ struct Session {
 }
 
 impl Session {
+    async fn enter(
+        joined: &JoinResponse,
+        audio: AudioMode,
+        muted: bool,
+        permission: watch::Receiver<Permission>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<RoomEvent>), CallError> {
+        let (room, events) = Room::connect(
+            &joined.livekit_url,
+            &joined.livekit_token.0,
+            RoomOptions::default(),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "could not enter the call");
+            call_error(&error)
+        })?;
+        let mut session = Self {
+            room,
+            role: joined.role,
+            audio,
+            starts_muted: muted,
+            permission,
+            voice: None,
+            sending: JoinSet::new(),
+            feeds: HashMap::new(),
+            listeners: HashMap::new(),
+            connection: Connection::Online,
+            recording: Some(joined.recording.clone()),
+        };
+        session.read_recording();
+        session.open_voice().await;
+        Ok((session, events))
+    }
+
     async fn run(
         mut self,
         mut events: mpsc::UnboundedReceiver<RoomEvent>,
@@ -241,13 +249,15 @@ impl Session {
                     Some(Command::Leave) | None => self.leave().await,
                 },
                 _ = leave.changed() => self.leave().await,
-                Ok(()) = self.permission.changed() => self.send_voice().await,
+                Ok(()) = self.permission.changed() => {}
+                Some(result) = self.sending.join_next() => self.check_sent(result),
                 _ = report.tick(), if tracing::enabled!(tracing::Level::DEBUG) => {
                     self.report().await;
                 }
             }
             // Many events change nothing that is shown. Asking the room for everything after each
             // of them is cheap and cannot miss one.
+            self.send_voice(Duration::ZERO);
             let now = self.state();
             state.send_if_modified(|shown| {
                 let changed = *shown != now;
@@ -262,13 +272,70 @@ impl Session {
             .await
             .inspect_err(|error| tracing::warn!(%error, "joined without sound"))
             .ok();
-        self.send_voice().await;
+        self.send_voice(Duration::ZERO);
+        let first = tokio::time::timeout(OPEN_WITHOUT_VOICE_AFTER, self.sending.join_next()).await;
+        if let Ok(Some(result)) = first {
+            self.check_sent(result);
+        }
     }
 
-    async fn send_voice(&mut self) {
-        let allowed = *self.permission.borrow_and_update() == Permission::Granted;
-        if let (Some(voice), true) = (&mut self.voice, allowed) {
-            voice.publish(&self.room, self.starts_muted).await;
+    /// Sends our voice after `pause`, unless that is not allowed, already done or under way.
+    fn send_voice(&mut self, pause: Duration) {
+        let allowed = *self.permission.borrow() == Permission::Granted;
+        // Until the room is connected again, livekit itself is about to send our track anew.
+        let connected = self.room.connection_state() == ConnectionState::Connected;
+        if !allowed || !connected || !self.sending.is_empty() || self.is_sent() {
+            return;
+        }
+        let muted = self.is_muted();
+        let Some(voice) = &mut self.voice else { return };
+        let track = LocalAudioTrack::create_audio_track("microphone", voice.source.clone());
+        if muted {
+            track.mute();
+        }
+        voice.track = Some(track.clone());
+        let us = self.room.local_participant();
+        self.sending.spawn(async move {
+            tokio::time::sleep(pause).await;
+            publish(us, track).await
+        });
+    }
+
+    fn check_sent(&mut self, result: Result<RoomResult<()>, JoinError>) {
+        let error = match result {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        tracing::warn!(error, "the microphone is not sent, trying again");
+        self.send_voice(TRY_AGAIN_AFTER);
+    }
+
+    /// Also false if livekit had to connect anew and the media server did not take our track again.
+    fn is_sent(&self) -> bool {
+        let publications = self.room.local_participant().track_publications();
+        publications
+            .values()
+            .any(|own| own.kind() == TrackKind::Audio)
+    }
+
+    fn is_muted(&self) -> bool {
+        self.own_track()
+            .map_or(self.starts_muted, LocalAudioTrack::is_muted)
+    }
+
+    fn microphone(&self) -> Microphone {
+        let muted = self.is_muted();
+        match *self.permission.borrow() {
+            _ if self.voice.is_none() => Microphone::Unavailable,
+            Permission::Undecided => Microphone::Undecided,
+            Permission::Refused => Microphone::Refused,
+            // While there is no connection, people are told about that instead.
+            Permission::Granted if self.connection == Connection::Online && !self.is_sent() => {
+                Microphone::Unsent { muted }
+            }
+            Permission::Granted if muted => Microphone::Muted,
+            Permission::Granted => Microphone::On,
         }
     }
 
@@ -277,8 +344,9 @@ impl Session {
     }
 
     async fn leave(&mut self) {
-        if let Some(track) = self.own_track() {
-            // Sends silence. Muting would also tell the media server, which might drop the last words.
+        self.sending.abort_all();
+        if let Some(track) = self.own_track().filter(|_| self.is_sent()) {
+            // Sends silence. Muting would also tell the media server, which then drops what is still under way.
             track.disable();
             tokio::time::sleep(LAST_WORDS).await;
         }
@@ -291,10 +359,12 @@ impl Session {
     fn apply(&mut self, event: RoomEvent) {
         match event {
             RoomEvent::TrackSubscribed {
-                track, participant, ..
+                track,
+                publication,
+                participant,
             } => match track {
                 RemoteTrack::Video(track) => {
-                    let feed = open_feed(&track);
+                    let feed = open_feed(&track, publication);
                     self.feeds.insert(track.sid(), (track, feed));
                 }
                 RemoteTrack::Audio(track) => match self.audio {
@@ -349,12 +419,7 @@ impl Session {
     fn state(&self) -> CallState {
         CallState {
             connection: self.connection,
-            microphone: match (&self.voice, *self.permission.borrow()) {
-                (None, _) => Microphone::Unavailable,
-                (_, Permission::Undecided) => Microphone::Undecided,
-                (_, Permission::Refused) => Microphone::Refused,
-                (Some(voice), Permission::Granted) => voice.state(),
-            },
+            microphone: self.microphone(),
             members: self.members(),
             recording: self.recording.clone(),
         }
@@ -443,31 +508,74 @@ fn end_reason(reason: DisconnectReason) -> EndReason {
     }
 }
 
-fn open_feed(track: &RemoteVideoTrack) -> VideoFeed {
+fn open_feed(track: &RemoteVideoTrack, publication: RemoteTrackPublication) -> VideoFeed {
     let (sender, pictures) = watch::channel(None);
     let feed = VideoFeed {
         track: track.sid().to_string(),
         pictures,
         meter: Default::default(),
     };
-    let frames = NativeVideoStream::new(track.rtc_track());
-    tokio::spawn(prepare_pictures(frames, sender, feed.meter.clone()));
+    let meter = feed.meter.clone();
+    tokio::spawn(prepare_pictures(track.clone(), publication, sender, meter));
     feed
+}
+
+/// How many pictures the decoder has made and how many of them we got.
+#[derive(Clone, Copy, Default)]
+struct Flow {
+    decoded: u32,
+    arrived: u64,
+}
+
+impl Flow {
+    fn is_blocked_since(self, before: Flow) -> bool {
+        self.arrived == before.arrived && self.decoded >= before.decoded + 10
+    }
+}
+
+async fn frames_decoded(track: &RemoteVideoTrack) -> u32 {
+    let stats = track.get_stats().await.unwrap_or_default();
+    let decoded = stats.iter().find_map(|stat| match stat {
+        RtcStats::InboundRtp(stat) => Some(stat.inbound.frames_decoded),
+        _ => None,
+    });
+    decoded.unwrap_or(0)
 }
 
 /// Turns decoded frames into drawable pictures until nobody looks at them any more.
 async fn prepare_pictures(
-    mut frames: NativeVideoStream,
+    track: RemoteVideoTrack,
+    publication: RemoteTrackPublication,
     pictures: watch::Sender<Option<Picture>>,
     meter: std::sync::Arc<PictureMeter>,
 ) {
+    let mut frames = NativeVideoStream::new(track.rtc_track());
     let mut copier = Copier::default();
-    for number in 1.. {
+    let mut check = tokio::time::interval(CHECK_EVERY);
+    let mut before = Flow::default();
+    let mut number = 0;
+    loop {
         let frame = tokio::select! {
             frame = frames.next() => frame,
             _ = pictures.closed() => None,
+            _ = check.tick() => {
+                let now = Flow { decoded: frames_decoded(&track).await, arrived: number };
+                if now.is_blocked_since(before) {
+                    // The media server (1.14.1) sometimes begins with two pictures of the same time, one after the
+                    // other. WebRTC concludes that the clock of the camera hardly moves, and keeps back all later
+                    // pictures because they seem to be far too early. A new subscription learns the clock anew.
+                    tracing::warn!(track = %track.sid(), "pictures are decoded but do not arrive");
+                    publication.set_subscribed(false);
+                    tokio::time::sleep(UNSUBSCRIBED_FOR).await;
+                    publication.set_subscribed(true);
+                    return;
+                }
+                before = now;
+                continue;
+            }
         };
         let Some(frame) = frame else { return };
+        number += 1;
         let direct = drawable(&frame);
         meter.decoded(direct.is_none());
         let pixels = match direct {
@@ -506,4 +614,78 @@ fn copy(frame: &BoxVideoFrame, copier: &mut Copier) -> anyhow::Result<PixelBuffe
         u: plane(u, u_stride),
         v: plane(v, v_stride),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ai_meet_protocol::{CreateRoomRequest, CreateRoomResponse, RecordingAccess};
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::api::Api;
+
+    /// After livekit had to connect anew, the media server may not take the track again. Here and not in
+    /// tests/live.rs, because only we can take it away as livekit does.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs scripts/with-stack.sh --server"]
+    async fn a_track_that_livekit_has_lost_is_sent_again() {
+        let server = std::env::var("AI_MEET_SERVER").expect("scripts/with-stack.sh --server");
+        let request = CreateRoomRequest {
+            title: "テスト".into(),
+            host_name: "花子".into(),
+            co_host_names: Vec::new(),
+            recording_access: RecordingAccess::Hosts,
+        };
+        let rooms = format!("{server}/api/rooms");
+        let created = reqwest::Client::new().post(rooms).json(&request).send();
+        let created: CreateRoomResponse = created.await.unwrap().json().await.unwrap();
+        let api = Api::new(server.parse().unwrap()).unwrap();
+        let (joined, _) = api
+            .join(&created.invites.host.token, "花子".into())
+            .await
+            .unwrap();
+
+        let granted = watch::Sender::new(Permission::Granted).subscribe();
+        let entered = Session::enter(&joined, AudioMode::Synthetic, true, granted).await;
+        let (session, events) = entered.map_err(|error| error.to_string()).unwrap();
+        let us = session.room.local_participant();
+        let (control, commands) = CallControl::new();
+        let leave = watch::Sender::new(());
+        let (state, mut shown) = watch::channel(session.state());
+        let call = tokio::spawn(session.run(events, commands, leave.subscribe(), state));
+        assert_eq!(shown.borrow_and_update().microphone, Microphone::Muted);
+
+        let sids: Vec<_> = us.track_publications().into_keys().collect();
+        let [lost] = &sids[..] else {
+            panic!("{sids:?}")
+        };
+        us.unpublish_track(lost).await.unwrap();
+        let again = async {
+            while us.track_publications().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), again).await.unwrap();
+        let muted = shown.wait_for(|state| state.microphone == Microphone::Muted);
+        timeout(Duration::from_secs(5), muted)
+            .await
+            .unwrap()
+            .unwrap();
+        let publications = us.track_publications();
+        assert_eq!(publications.len(), 1);
+        assert!(!publications.contains_key(lost));
+
+        control.send(Command::Leave);
+        call.await.unwrap();
+    }
+
+    #[test]
+    fn only_pictures_that_are_decoded_and_do_not_arrive_are_blocked() {
+        let flow = |decoded, arrived| Flow { decoded, arrived };
+        assert!(flow(30, 2).is_blocked_since(flow(3, 2)));
+        // A slow start, a camera that is off, and a normal second.
+        assert!(!flow(9, 0).is_blocked_since(flow(0, 0)));
+        assert!(!flow(30, 28).is_blocked_since(flow(30, 28)));
+        assert!(!flow(60, 58).is_blocked_since(flow(30, 28)));
+    }
 }

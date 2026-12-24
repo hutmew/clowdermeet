@@ -86,11 +86,9 @@ test("the address without an invite says that the invitation link is needed", as
 
 test("a damaged link is explained instead of leaving a blank page", async ({ person }) => {
   const page = await person();
-  // Vite refuses such an address itself, so the page is loaded first and then given it.
-  await page.goto("/");
-  await page.evaluate(() => window.history.pushState(null, "", "/join/abc%ZZ"));
-  await page.route("**/join/abc%ZZ", async (route) => route.fulfill({ response: await route.fetch({ url: "http://127.0.0.1:24500/" }) }));
-  await page.reload();
+  // Vite refuses such an address itself, so it is given the page that our server would.
+  await page.route("**/join/abc%ZZ", async (route) => route.fulfill({ response: await route.fetch({ url: "/" }) }));
+  await page.goto("/join/abc%ZZ");
   await expect(page.getByRole("alert")).toContainText("この招待リンクは使えません");
 });
 

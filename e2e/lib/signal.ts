@@ -1,13 +1,22 @@
 // What the synthetic people say and show. The same functions run in the browser, which sends the signal,
 // and in the tests, which look for it in the recordings. A function sent to the browser can use nothing
-// but its arguments and the other functions of this file.
+// but its arguments, the other functions of this file and `tell`.
 
 export type Colour = "red" | "blue" | "green" | "yellow";
 export type Look = { hertz: number; colour: Colour };
 
+/** Talk with its pauses, music that is never quiet, or a microphone that gives nothing but zeros. */
+export type Act = "talk" | "music" | "silence";
+
 export const phraseMs = 2000;
 
 export type Syllable = { from: number; to: number; gain: number };
+
+/** What was said, and when pictures were made. On a busy Mac both can be later than planned. */
+export type Signal = { said: Syllable[]; drawn: number[] };
+
+/** The lowest note of the chord under the music. */
+export const chordHertz = 220;
 
 /**
  * What somebody with this tone says in one phrase, of which the clock has one every two seconds:
@@ -34,8 +43,14 @@ export function phrase(hertz: number, number: number): Syllable[] {
 
 /** Replaces the devices of a page before the app starts. Every picture carries the time it was made. */
 export function pretendDevices(look: Look) {
-  const drawn: number[] = [];
-  Object.assign(window, { drawn });
+  const signal: Signal = { said: [], drawn: [] };
+  setInterval(() => {
+    if (signal.said.length + signal.drawn.length === 0) return;
+    void (window as unknown as { tell(signal: Signal): Promise<void> }).tell({
+      said: signal.said.splice(0),
+      drawn: signal.drawn.splice(0),
+    });
+  }, 100);
 
   function voice(): MediaStreamTrack {
     const audio = new AudioContext();
@@ -47,17 +62,44 @@ export function pretendDevices(look: Look) {
     tone.connect(gate).connect(out);
     tone.start();
     void audio.resume();
+    // The same words as a melody over a chord, whose notes are nobody's own.
+    const chord = new GainNode(audio, { gain: 0 });
+    chord.connect(out);
+    for (const hertz of [chordHertz, 277.2, 329.6]) {
+      const note = new OscillatorNode(audio, { frequency: hertz });
+      note.connect(chord);
+      note.start();
+    }
+    let silent = false;
+    let silentUntil = 0;
+    const perform = (act: Act) => {
+      chord.gain.value = act === "music" ? 0.05 : 0;
+      if (silent) silentUntil = audio.currentTime;
+      silent = act === "silence";
+      if (silent) tone.disconnect();
+      else tone.connect(gate);
+    };
+    Object.assign(window, { perform });
     let next = 0;
+    const planned: Syllable[] = [];
     setInterval(() => {
       if (audio.state !== "running") return void audio.resume();
       const now = Date.now();
+      // The sound falls behind the clock if the Mac was too busy to make it.
+      const zero = now - audio.currentTime * 1000;
+      while (planned[0] && planned[0].to < audio.currentTime) {
+        const { from, to, gain } = planned.shift()!;
+        if (!silent && from >= silentUntil) signal.said.push({ from: zero + from * 1000, to: zero + to * 1000, gain });
+      }
       next = Math.max(next, Math.floor(now / 2000));
       for (; next * 2000 < now + 1000; next++) {
         const at = (ms: number) => audio.currentTime + (ms - Date.now()) / 1000;
         for (const { from, to, gain } of phrase(look.hertz, next)) {
           if (from < now) continue;
-          gate.gain.setTargetAtTime(gain, at(from), 0.002);
-          gate.gain.setTargetAtTime(hush, at(to), 0.002);
+          const [begin, end] = [at(from), at(to)];
+          gate.gain.setTargetAtTime(gain, begin, 0.002);
+          gate.gain.setTargetAtTime(hush, end, 0.002);
+          planned.push({ from: begin, to: end, gain });
         }
       }
     }, 100);
@@ -81,9 +123,10 @@ export function pretendDevices(look: Look) {
       if (track!.readyState === "ended") return;
       const time = Date.now();
       draw.drawImage(wall, -60 - 60 * Math.sin(time / 1500), 0);
+      drawCorners(draw);
       drawClock(draw, look.colour, time);
       track!.requestFrame();
-      drawn.push(time);
+      signal.drawn.push(time);
       count = Math.max(count + 1, Math.floor(((performance.now() - start) * 30) / 1000));
       setTimeout(show, start + (count * 1000) / 30 - performance.now());
     };
@@ -91,12 +134,43 @@ export function pretendDevices(look: Look) {
     return track!;
   }
 
+  let sender: RTCRtpSender;
+  const { addTransceiver } = RTCPeerConnection.prototype;
+  RTCPeerConnection.prototype.addTransceiver = function (...options) {
+    const transceiver = addTransceiver.apply(this, options);
+    if (options[0] instanceof MediaStreamTrack && options[0].kind === "video") sender = transceiver.sender;
+    return transceiver;
+  };
+  /** The camera never sends its next pictures. Those that are lost on the way are sent again. */
+  const losePictures = (count: number) => {
+    const program = `addEventListener("rtctransform", ({ transformer: { readable, writable } }) => {
+      const lost = {};
+      const transform = (picture, passed) => {
+        // Each picture comes in several sizes.
+        const { synchronizationSource: size } = picture.getMetadata();
+        lost[size] ??= 0;
+        if (lost[size] === ${count}) passed.enqueue(picture);
+        else lost[size]++;
+      };
+      readable.pipeThrough(new TransformStream({ transform })).pipeTo(writable);
+    });`;
+    const worker = new Worker(URL.createObjectURL(new Blob([program])));
+    sender.transform = new RTCRtpScriptTransform(worker);
+  };
+  Object.assign(window, { losePictures });
+
   navigator.mediaDevices.getUserMedia = async (wanted) => {
     const tracks = [];
     if (wanted?.audio) tracks.push(voice());
     if (wanted?.video) tracks.push(camera());
     return new MediaStream(tracks);
   };
+}
+
+/** So that it shows when a picture has been cut. */
+export function drawCorners(draw: CanvasRenderingContext2D) {
+  draw.fillStyle = "#e020e0";
+  for (const x of [0, 1220]) for (const y of [0, 660]) draw.fillRect(x, y, 60, 60);
 }
 
 /** A frame in the person's colour around 20 black and white fields: 16 bits of time, 4 bits to check. */
@@ -162,6 +236,30 @@ export function readClocks({ data, width, height }: ImageData): Partial<Record<C
     const value = code >> 4;
     const check = (value ^ (value >> 4) ^ (value >> 8) ^ (value >> 12)) & 15;
     found[colour] = (code & 15) === (check ^ 5) ? value : null;
+  }
+  return found;
+}
+
+/** How many corners of cameras a picture shows. */
+export function countCorners({ data, width, height }: ImageData): number {
+  const isCorner = Uint8Array.from({ length: width * height }, (_, n) => {
+    const [r, g, b] = [data[4 * n]!, data[4 * n + 1]!, data[4 * n + 2]!];
+    return Math.min(r, b) > g + 70 ? 1 : 0;
+  });
+  let found = 0;
+  for (let first = 0; first < isCorner.length; first++) {
+    const open = isCorner[first] ? [first] : [];
+    isCorner[first] = 0;
+    let size = 0;
+    for (let n = open.pop(); n !== undefined; n = open.pop()) {
+      size++;
+      for (const next of [n - 1, n + 1, n - width, n + width]) {
+        if (!isCorner[next]) continue;
+        isCorner[next] = 0;
+        open.push(next);
+      }
+    }
+    if (size >= 50) found++;
   }
   return found;
 }

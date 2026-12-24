@@ -22,8 +22,7 @@ const SLOT_MICROS: i64 = 10_000;
 /// Turns the time since the start of the recording into slots.
 #[derive(Debug, Default)]
 pub struct Clock {
-    /// When the frame of slot 0 is due. Arrival is never early but often a little late, so this is
-    /// the earliest seen. Unknown until the first frame.
+    /// When the frame of slot 0 is due, as the first track shows it. Unknown until its first frame.
     phase_micros: Option<i64>,
 }
 
@@ -37,51 +36,71 @@ impl Clock {
 /// The place of one track on the timeline.
 #[derive(Debug)]
 pub struct Cursor {
-    next: u64,
-    /// Fewest slots that the frames of the current second were behind the clock.
-    lag: u64,
+    /// Only the first track sets the clock. One that begins later may have taken a wrong slot at first,
+    /// and would then move the clock for all.
+    sets_clock: bool,
+    /// How many frames were delivered, with those that were lost.
+    count: i64,
+    /// When the first frame was delivered. Arrival is never early but often late, so this follows from the
+    /// frame that came with the least delay.
+    begin_micros: i64,
+    /// The last slot that was given to a frame.
+    last: Option<i64>,
+    /// Fewest slots that the frames of the current second were late.
+    lag: i64,
+    /// Frames in the current second.
     frames: u64,
 }
 
 impl Cursor {
-    /// `at` is the arrival of the track's first frame.
-    pub fn new(clock: &mut Clock, at: Duration) -> Self {
-        clock.phase_micros.get_or_insert(micros(at) % SLOT_MICROS);
+    /// `at` is when the first frames of the track are read, and `waiting` how many there are. Only the last
+    /// of them has just arrived. The others have waited since the track began.
+    pub fn new(clock: &Clock, at: Duration, waiting: usize) -> Self {
         Self {
-            next: clock.slot(at),
-            lag: u64::MAX,
+            sets_clock: clock.phase_micros.is_none(),
+            count: 0,
+            begin_micros: micros(at) - (waiting as i64 - 1) * SLOT_MICROS,
+            last: None,
+            lag: i64::MAX,
             frames: 0,
         }
     }
 
     /// The slot of the frame that arrived at `at`, or nothing if the frame has to be left out.
     pub fn place(&mut self, clock: &mut Clock, at: Duration) -> Option<u64> {
-        let phase = clock.phase_micros.get_or_insert(micros(at) % SLOT_MICROS);
-        let late = micros(at) - *phase - self.next as i64 * SLOT_MICROS;
-        if late < -SLOT_MICROS / 2 {
-            // The first frame was so late that it took the slot of the one after it.
-            return None;
-        }
-        *phase += late.min(0);
+        let begin = micros(at) - self.count * SLOT_MICROS;
+        self.begin_micros = self.begin_micros.min(begin);
 
         // The queue keeps the newest frames. If more than it holds are due, those before this one
         // were lost.
-        let behind = (late / SLOT_MICROS).max(0) as u64;
-        let lost = (behind + 1).saturating_sub(QUEUE_SLOTS);
-        self.next += lost;
+        let behind = (begin - self.begin_micros) / SLOT_MICROS;
+        let lost = (behind + 1 - QUEUE_SLOTS as i64).max(0);
+        self.count += lost;
 
         // One late frame means nothing. If all frames of a second are late, some were lost.
         self.lag = self.lag.min(behind - lost);
         self.frames += 1;
         if self.frames == SLOTS_PER_SECOND {
-            self.next += self.lag;
-            self.lag = u64::MAX;
+            self.count += self.lag;
+            self.lag = i64::MAX;
             self.frames = 0;
         }
 
-        let slot = self.next;
-        self.next += 1;
-        Some(slot)
+        let phase = clock
+            .phase_micros
+            .get_or_insert(self.begin_micros.rem_euclid(SLOT_MICROS));
+        let first = (self.begin_micros - *phase + SLOT_MICROS / 2).div_euclid(SLOT_MICROS);
+        if self.sets_clock {
+            *phase = self.begin_micros - first * SLOT_MICROS;
+        }
+        let slot = first + self.count;
+        self.count += 1;
+        if slot < 0 || self.last.is_some_and(|last| slot <= last) {
+            // From before the recording, or an earlier frame was so late that it took this slot.
+            return None;
+        }
+        self.last = Some(slot);
+        Some(slot as u64)
     }
 }
 
@@ -187,7 +206,7 @@ mod tests {
     #[test]
     fn late_frames_keep_their_order_and_place() {
         let mut clock = Clock::default();
-        let mut cursor = Cursor::new(&mut clock, ms(tick(0)));
+        let mut cursor = Cursor::new(&clock, ms(tick(0)), 1);
         for n in 0..1000 {
             let late = if n % 50 == 7 { 35.0 } else { (n % 3) as f64 };
             assert_eq!(cursor.place(&mut clock, ms(tick(n) + late)), Some(n));
@@ -198,24 +217,91 @@ mod tests {
     fn tracks_heard_in_the_same_tick_share_a_slot() {
         let mut clock = Clock::default();
         // The very first frame is late, so the clock has to find its phase.
-        let mut first = Cursor::new(&mut clock, ms(tick(0) + 2.5));
+        let mut first = Cursor::new(&clock, ms(tick(0) + 2.5), 1);
         first.place(&mut clock, ms(tick(0) + 2.5));
         for n in 1..500 {
             first.place(&mut clock, ms(tick(n)));
         }
-        let mut second = Cursor::new(&mut clock, ms(tick(500) + 4.0));
+        let mut second = Cursor::new(&clock, ms(tick(500) + 4.0), 1);
         let slot = second.place(&mut clock, ms(tick(500) + 4.0));
         assert_eq!(first.place(&mut clock, ms(tick(500))), slot);
+    }
+
+    /// The first frames of a track are read some time after they were delivered, up to several at once.
+    #[test]
+    fn a_track_that_begins_later_moves_neither_the_others_nor_the_clock() {
+        for (first, second) in (0..100).flat_map(|n| (0..100).map(move |m| (n, m))) {
+            let [first, second] = [first, second].map(|tenths| f64::from(tenths) / 10.0);
+            let mut clock = Clock::default();
+            let mut steady = Cursor::new(&clock, ms(tick(5) + first), 6);
+            for _ in 0..6 {
+                steady.place(&mut clock, ms(tick(5) + first));
+            }
+            for n in 6..299 {
+                steady.place(&mut clock, ms(tick(n)));
+            }
+            let mut later = Cursor::new(&clock, ms(tick(299) + second), 1);
+            let mut last = None;
+            for n in 299..1000 {
+                // The start of a track keeps the reader busy for a moment.
+                let late = match n {
+                    299 => second,
+                    300..303 => (303 - n) as f64 * 2.5,
+                    _ => 0.1,
+                };
+                let slot = steady.place(&mut clock, ms(tick(n) + late));
+                assert_eq!(slot, last.map_or(slot, |last| Some(last + 1)));
+                last = slot;
+                let same = later.place(&mut clock, ms(tick(n) + late));
+                assert!(n < 304 || same == slot, "{same:?} {slot:?}");
+            }
+        }
+    }
+
+    /// Two tracks at the start, and a third that comes later. Each is read some time after it began.
+    #[test]
+    fn frames_that_have_waited_since_the_track_began_are_not_lost() {
+        let mut clock = Clock::default();
+        let read = |clock: &mut Clock, delivered: Range<u64>, at: f64| {
+            let mut cursor = Cursor::new(clock, ms(at), delivered.clone().count());
+            for n in delivered {
+                assert_eq!(cursor.place(clock, ms(at)), Some(n));
+            }
+            cursor
+        };
+        let mut tracks = vec![
+            read(&mut clock, 0..30, tick(29) + 2.0),
+            read(&mut clock, 7..30, tick(29) + 2.0),
+        ];
+        for n in 30..230 {
+            if n == 100 {
+                tracks.push(read(&mut clock, 95..100, tick(99) + 4.0));
+            }
+            for track in &mut tracks {
+                assert_eq!(track.place(&mut clock, ms(tick(n))), Some(n));
+            }
+        }
+    }
+
+    #[test]
+    fn what_has_waited_since_before_the_recording_is_left_out() {
+        let mut clock = Clock::default();
+        let mut cursor = Cursor::new(&clock, ms(tick(2)), 10);
+        for n in 0..10 {
+            let slot = (n >= 7).then(|| n - 7);
+            assert_eq!(cursor.place(&mut clock, ms(tick(2))), slot);
+        }
+        assert_eq!(cursor.place(&mut clock, ms(tick(3))), Some(3));
     }
 
     #[test]
     fn a_first_frame_that_is_a_whole_slot_late_is_corrected() {
         let mut clock = Clock::default();
-        let mut steady = Cursor::new(&mut clock, ms(tick(0)));
+        let mut steady = Cursor::new(&clock, ms(tick(0)), 1);
         for n in 0..100 {
             steady.place(&mut clock, ms(tick(n)));
         }
-        let mut track = Cursor::new(&mut clock, ms(tick(100) + 12.0));
+        let mut track = Cursor::new(&clock, ms(tick(100) + 12.0), 1);
         track.place(&mut clock, ms(tick(100) + 12.0));
         track.place(&mut clock, ms(tick(101) + 2.1));
         for n in 102..110 {
@@ -226,7 +312,7 @@ mod tests {
     #[test]
     fn lost_frames_leave_a_hole_instead_of_moving_the_rest() {
         let mut clock = Clock::default();
-        let mut cursor = Cursor::new(&mut clock, ms(tick(0)));
+        let mut cursor = Cursor::new(&clock, ms(tick(0)), 1);
         for n in 0..300 {
             cursor.place(&mut clock, ms(tick(n)));
         }
@@ -240,7 +326,7 @@ mod tests {
     #[test]
     fn after_a_standstill_longer_than_the_queue_every_frame_is_in_its_place() {
         let mut clock = Clock::default();
-        let mut cursor = Cursor::new(&mut clock, ms(tick(0)));
+        let mut cursor = Cursor::new(&clock, ms(tick(0)), 1);
         for n in 0..330 {
             assert_eq!(cursor.place(&mut clock, ms(tick(n))), Some(n));
         }
@@ -339,7 +425,7 @@ mod tests {
     #[test]
     fn hours_do_not_add_up_to_an_offset() {
         let mut clock = Clock::default();
-        let mut cursor = Cursor::new(&mut clock, ms(tick(0)));
+        let mut cursor = Cursor::new(&clock, ms(tick(0)), 1);
         let ten_hours = 10 * 3600 * SLOTS_PER_SECOND;
         for n in 0..ten_hours {
             // Everything from on time to three slots late.

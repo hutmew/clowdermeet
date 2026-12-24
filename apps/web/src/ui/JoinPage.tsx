@@ -3,7 +3,16 @@ import { joinRoom, rejoinRoom, toApiFailure } from "../api";
 import type { JoinResponse } from "../generated/protocol";
 import { apiMessage, connectMessage, endMessage, mediaMessage } from "../logic/messages";
 import { CallSession, connectFailure, type EndReason } from "../media";
-import { claim, forgetStay, readStay, saveStay, type Choices, type Stay } from "../stay";
+import {
+  claim,
+  forgetStay,
+  readStay,
+  remember,
+  saveStay,
+  wasAwayTooLong,
+  type Choices,
+  type Stay,
+} from "../stay";
 import { CallView } from "./CallView";
 import { useFocusOnMount } from "./hooks";
 import { Prejoin } from "./Prejoin";
@@ -19,6 +28,7 @@ type Phase =
   | { kind: "ended"; join: JoinResponse; reason: EndReason };
 
 const prejoin = (error: string | null = null): Phase => ({ kind: "prejoin", joining: false, error });
+const awayTooLong = "長い間接続できませんでした。もう一度参加してください。";
 
 export function JoinPage({ invite }: { invite: string }) {
   const comeBack = (): Phase | null => {
@@ -26,6 +36,25 @@ export function JoinPage({ invite }: { invite: string }) {
     return stay && { kind: "returning", stay };
   };
   const [phase, setPhase] = useState<Phase>(() => comeBack() ?? prejoin());
+
+  const session = phase.kind === "call" ? phase.session : null;
+  useEffect(() => {
+    if (!session) return;
+    const check = () => {
+      // Whoever is being connected again is away.
+      if (session.getSnapshot().status.kind !== "connected") return;
+      if (!wasAwayTooLong()) return remember({});
+      forgetStay();
+      void session.leave();
+      setPhase(prejoin(awayTooLong));
+    };
+    const timer = setInterval(check, 10_000);
+    const unsubscribe = session.subscribe(check);
+    return () => {
+      clearInterval(timer);
+      unsubscribe();
+    };
+  }, [session]);
 
   function showCall(join: JoinResponse, session: CallSession, choices: Choices) {
     // Not awaited: the person is in the room from here on and needs its controls and its recording
@@ -75,7 +104,10 @@ export function JoinPage({ invite }: { invite: string }) {
       return (
         <Returning
           stay={phase.stay}
-          onBack={(join, session) => showCall(join, session, readStay(invite) ?? phase.stay)}
+          onBack={(join, session) => {
+            saveStay(phase.stay);
+            showCall(join, session, phase.stay);
+          }}
           onGiveUp={(error) => {
             forgetStay();
             setPhase(prejoin(error));
@@ -137,6 +169,9 @@ function Returning({ stay, onBack, onGiveUp }: ReturningProps) {
         return;
       }
       while (!cancelled) {
+        if (!readStay(stay.invite)) {
+          return done.current.onGiveUp(awayTooLong);
+        }
         let join: JoinResponse;
         try {
           join = await rejoinRoom(stay.roomId, stay.session);

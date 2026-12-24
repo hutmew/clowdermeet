@@ -101,9 +101,9 @@ export class Stack {
   private readonly guests: (() => Promise<unknown>)[] = [];
   private readonly atExit = () => this.stopNow();
 
-  /** Uses five ports from `port` on, or others a little higher if those are taken. */
+  /** Uses five ports from `port` on, or from E2E_PORT on, or others a little higher if those are taken. */
   constructor(name: string, port: number) {
-    this.port = port;
+    this.port = Number(process.env.E2E_PORT ?? port);
     this.project = `ai-meet-e2e-${name}-${process.pid}`;
     this.folder = mkdtempSync(join(tmpdir(), `${this.project}-`));
     this.recordings = join(this.folder, "recordings");
@@ -242,14 +242,31 @@ export class Stack {
     this.guests.push(leave);
   }
 
+  /** On SIGTERM it finishes running recordings first. */
+  async endServer(signal: "SIGTERM" | "SIGKILL") {
+    if (!this.server || this.server.exitCode !== null || this.server.signalCode !== null) return;
+    const ended = once(this.server, "exit");
+    this.server.kill(signal);
+    await Promise.race([ended, sleep(20_000)]);
+  }
+
+  /** Everything is switched off overnight, and all that has a date in the database gets a day older. */
+  async nextDay() {
+    await this.endServer("SIGTERM");
+    const dates = { invites: "expires_at", sessions: "expires_at", rooms: "created_at", participants: "joined_at" };
+    const older = Object.entries(dates).map(([table, date]) => `update ${table} set ${date} = ${date} - interval '1 day'`);
+    older.push("update recordings set started_at = started_at - 86400000, ended_at = ended_at - 86400000");
+    const psql = ["psql", "--username", "ai_meet", "--set", "ON_ERROR_STOP=1", "--command", older.join("; ")];
+    await run("docker", ["exec", await this.container("postgres"), ...psql]);
+    // Redis keeps nothing, so the media server forgets the rooms.
+    await run("docker", ["restart", "--timeout", "2", await this.container("redis"), await this.container("livekit")]);
+    await this.healthy("livekit");
+    await this.startServer();
+  }
+
   async stop() {
     await Promise.allSettled(this.guests.map((leave) => leave()));
-    if (this.server?.exitCode === null) {
-      // It finishes running recordings first.
-      const ended = once(this.server, "exit");
-      this.server.kill("SIGTERM");
-      await Promise.race([ended, sleep(20_000)]);
-    }
+    await this.endServer("SIGTERM");
     this.stopNow();
   }
 

@@ -51,6 +51,9 @@ services:
           # Without an entry LiveKit tells every client to use Google's STUN servers.
           # Nothing listens here, and nothing needs to while all clients are on this machine.
           stun_servers: ["127.0.0.1:3478"]
+          # How often a camera may be asked for a whole picture. The default is once a second, and somebody
+          # who needs one sees nothing new until then. Browsers send one in 300 ms at most.
+          pli_throttle: { low_quality: 300ms, mid_quality: 300ms, high_quality: 300ms }
         webhook:
           api_key: ${LIVEKIT_API_KEY}
           urls: ["http://host.docker.internal:8787/api/livekit/webhook"]

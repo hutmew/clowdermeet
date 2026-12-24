@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant, SystemTime};
 
 use ai_meet_protocol::*;
+use ai_meet_server::Store;
 use ai_meet_server::media::backends::VideoStatus;
 use livekit_api::access_token::{AccessToken, VideoGrants};
 use reqwest::{Method, StatusCode, header};
@@ -86,6 +87,8 @@ async fn role_by_action() {
             }
         }
     }
+    // Being a host somewhere shows nothing of the other rooms.
+    assert_eq!(server.recordings(&other.host).await, []);
 }
 
 #[tokio::test]
@@ -318,8 +321,10 @@ async fn audio_goes_on_when_the_video_does_not_start() {
     let server = server().await;
     let room = server.room().await;
     server.video.fail_start.store(true, SeqCst);
+    let mut told = 0;
     for mode in ["video", "video"] {
         // The first call starts the recording, the second is an upgrade.
+        told = server.media.told.lock().unwrap().len();
         let (status, _) = server.put(&room.host, mode).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
@@ -328,6 +333,9 @@ async fn audio_goes_on_when_the_video_does_not_start() {
         );
         assert_eq!(server.state(&room).await, server.last_told());
     }
+    // Of the upgrade people had heard before the video was asked for.
+    let first = server.media.told.lock().unwrap()[told].recording.clone();
+    assert_eq!(serde_json::to_value(first).unwrap(), video_starting());
     assert_eq!(server.audio.starts.load(SeqCst), 1);
     assert_eq!(server.audio.stops.load(SeqCst), 0);
 }
@@ -634,7 +642,9 @@ async fn a_video_that_cannot_be_finished_is_offered_as_it_was_recorded() {
     assert_eq!(recording.video, RecordedVideo::WithoutSound);
     assert!(names(&recording).contains(&"video.mp4"));
     assert_eq!(std::fs::read(folder.join("video.mp4")).unwrap(), VIDEO);
-    assert!(!folder.join("video.mp4.finished").exists());
+    for left in ["video.mp4.finished", "video.mp4.pieces"] {
+        assert!(!folder.join(left).exists(), "{left}");
+    }
     let manifest = std::fs::read(folder.join("manifest.json")).unwrap();
     let manifest: RecordingManifest = serde_json::from_slice(&manifest).unwrap();
     assert_eq!(manifest.videos, []);
@@ -757,27 +767,25 @@ async fn a_video_job_that_shows_no_sign_of_life_is_not_reported_as_recording() {
     server.record_video(&room).await;
     let told = server.state(&room).await;
     // Its page still asks for the time, so nobody doubts it.
-    server.video.silent.store(true, SeqCst);
     let page = page_token(&room, "job-1");
     server.clock(&page).await;
-    for _ in 0..8 {
-        tokio::time::sleep(VIDEO_SILENT / 4).await;
+    server.video.silent.store(true, SeqCst);
+    let begin = Instant::now();
+    let mut asked = begin;
+    while begin.elapsed() < VIDEO_SILENT * 2 {
+        asked = Instant::now();
         server.clock(&page).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(server.state(&room).await, told);
+    assert_eq!(server.last_told(), told);
 
     // It has not left the room.
-    let silent = Instant::now();
     server
         .wait_for(&room, |state| {
             serde_json::to_value(state).unwrap() == recording("audio", true)
         })
         .await;
-    assert!(
-        silent.elapsed() > VIDEO_SILENT / 2,
-        "{:?}",
-        silent.elapsed()
-    );
+    assert!(asked.elapsed() >= VIDEO_SILENT, "{:?}", asked.elapsed());
     assert_eq!(server.state(&room).await, server.last_told());
 }
 
@@ -843,6 +851,41 @@ async fn after_a_power_failure_the_media_server_knows_nothing_any_more() {
             }
         );
     }
+}
+
+#[tokio::test]
+async fn nothing_is_recorded_that_a_crash_would_make_forgotten() {
+    let server = server().await;
+    let room = server.room().await;
+    let pool = sqlx::PgPool::connect(&server.database).await.unwrap();
+    let rename = async |from: &str, to: &str| {
+        let rename = format!("alter table {from} rename to {to}");
+        let rename = sqlx::query(sqlx::AssertSqlSafe(rename));
+        rename.execute(&pool).await.unwrap();
+    };
+    // The database goes away in the middle of the request.
+    rename("recordings", "away").await;
+    let (status, _) = server.put(&room.host, "audio").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let reason = FailureReason::CouldNotStart;
+    assert_eq!(server.last_told(), RecordingState::Failed { reason });
+    assert_eq!(server.audio.stops.load(SeqCst), 1);
+    assert_eq!(std::fs::read_dir(server.dir.path()).unwrap().count(), 0);
+    rename("away", "recordings").await;
+
+    rename("video_jobs", "away").await;
+    let (status, _) = server.put(&room.host, "video").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(server.status_of("job-1").has_ended());
+    let told = serde_json::to_value(server.last_told()).unwrap();
+    assert_eq!(told, audio_only());
+    rename("away", "video_jobs").await;
+
+    server.record_video(&room).await;
+    let server = server.crash().await;
+    server.wait_for(&room, |state| !state.is_active()).await;
+    let recording = server.finished_recordings(&room.host).await.remove(0);
+    assert_eq!(names(&recording)[3..], ["video-2.mp4"]);
 }
 
 #[tokio::test]
@@ -1100,6 +1143,38 @@ async fn files_are_served_to_the_room_and_nothing_else_is() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_running_recording_serves_no_files() {
+    let server = server().await;
+    let room = server.room().await;
+    server.put(&room.host, "audio").await;
+    let folder = std::fs::read_dir(server.dir.path()).unwrap().next();
+    let id = folder.unwrap().unwrap().file_name().into_string().unwrap();
+    let file = format!("/api/recordings/{id}/files/mixed.wav");
+    let session = Some(&*room.host.session_token.0);
+    let get = async || server.call(Method::GET, &file, session, None).await.0;
+    assert_eq!(get().await, StatusCode::NOT_FOUND);
+    server.delete(&room.host).await;
+    assert_eq!(get().await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_late_word_that_a_video_is_being_finished_does_not_undo_the_finished_one() {
+    let server = server().await;
+    let room = server.room().await;
+    server.record_video(&room).await;
+    server.delete(&room.host).await;
+    let finished = server.finished_recordings(&room.host).await;
+    let late = RecordingSummary {
+        video: RecordedVideo::Finishing,
+        files: Vec::new(),
+        ..finished[0].clone()
+    };
+    let store = Store::open(&server.database).await.unwrap();
+    store.save_recording(&room.id, &late).await.unwrap();
+    assert_eq!(server.recordings(&room.host).await, finished);
 }
 
 #[tokio::test]

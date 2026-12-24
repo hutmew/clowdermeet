@@ -378,6 +378,19 @@ impl Control {
         self.publish(&self.room(room)).await
     }
 
+    /// The same, and later again if the media server does not answer now.
+    pub(crate) async fn announce_in_any_case(self: &Arc<Self>, room: &RoomId) {
+        if self.announce(room).await.is_ok() {
+            return;
+        }
+        let (control, room) = (self.clone(), room.clone());
+        tokio::spawn(async move {
+            while control.announce(&room).await.is_err() {
+                tokio::time::sleep(control.timing.poll).await;
+            }
+        });
+    }
+
     /// Where the audio files of the room are. The page of a video job asks for it, which also shows that
     /// the job is alive.
     pub(crate) fn clock(&self, room: &RoomId, job: String) -> Option<RecordingClock> {
@@ -508,21 +521,14 @@ impl Control {
             Ok(audio) => audio,
             Err(error) => {
                 error!(%error, "the recorder did not start");
-                // Only succeeds if the recorder left nothing behind.
-                let _ = tokio::fs::remove_dir(self.recordings_dir.join(&id.0)).await;
+                // Nobody was told that anything is recorded.
+                let _ = tokio::fs::remove_dir_all(self.recordings_dir.join(&id.0)).await;
                 return self
                     .could_not_start(room, "the recorder did not start")
                     .await;
             }
         };
         room.view().zero = Some(audio.zero());
-        if let Err(error) = (self
-            .store
-            .begin_recording(&room.id, &id, audio.started_at()))
-        .await
-        {
-            error!(%error, "a crash would leave this recording out of the list");
-        }
         let mut session = Session {
             id: id.clone(),
             started_at: audio.started_at(),
@@ -570,9 +576,16 @@ impl Control {
             room_id: room.clone(),
             output_dir,
         };
-        tokio::time::timeout(self.timing.audio_start, self.audio.start(config))
+        let audio = tokio::time::timeout(self.timing.audio_start, self.audio.start(config))
             .await
-            .context("the recorder took too long")?
+            .context("the recorder took too long")??;
+        // A crash would leave a recording that the database does not know out of the list for ever.
+        let known = self.store.begin_recording(room, id, audio.started_at());
+        if let Err(error) = known.await {
+            let _ = audio.stop().await;
+            return Err(error.into());
+        }
+        Ok(audio)
     }
 
     async fn start_video(
@@ -585,15 +598,21 @@ impl Control {
             1 => "video.mp4".to_owned(),
             n => format!("video-{n}.mp4"),
         };
-        let started = self.video.start(&room.id, &session.id, &file).await;
+        let started = async {
+            let id = self.video.start(&room.id, &session.id, &file).await?;
+            // After a crash a video that the database does not know is deleted.
+            if let Err(error) = self.store.add_video_job(&session.id, &id, &file).await {
+                let _ = self.video.stop(&id).await;
+                return Err(error.into());
+            }
+            Ok(id)
+        };
+        let started: anyhow::Result<String> = started.await;
         if started.is_err() {
             let path = self.recordings_dir.join(&session.id.0).join(&file);
             tokio::spawn(self.clone().discard_late_video(room.clone(), path));
         }
         let id = started?;
-        if let Err(error) = self.store.add_video_job(&session.id, &id, &file).await {
-            error!(%error, "a crash would leave this video running");
-        }
         session.video = Video::Starting(VideoJob { id, file });
         session.video_seen = Absence::default();
         Ok(())
@@ -825,8 +844,8 @@ impl Control {
         any
     }
 
-    /// Runs after a start without an answer. Nobody was told about its video, so it is stopped should it
-    /// begin, and what it writes is deleted.
+    /// Runs after a start that failed or was not answered. Nobody was told about its video, so it is
+    /// stopped should it begin, and what it writes is deleted.
     async fn discard_late_video(self: Arc<Self>, room: Arc<Room>, file: PathBuf) {
         let failed = Instant::now();
         while failed.elapsed() < self.timing.late_video {
@@ -1070,6 +1089,10 @@ impl Control {
                 }
                 Err(_) => {
                     without_sound = true;
+                    if ended.manifest.is_some() {
+                        // The video itself is whole.
+                        let _ = remove_pieces(&directory.join(&file)).await;
+                    }
                     videos.push(file);
                 }
                 Ok(name) => {

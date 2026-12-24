@@ -66,7 +66,7 @@ pub fn explain(reason: EndReason) -> Option<SharedString> {
     Some(text.into())
 }
 
-/// What stands between the others and our voice, if the person can do something about it.
+/// What stands between the others and our voice, if the person can do something about it or it may end soon.
 fn microphone_problem(microphone: Microphone) -> Option<&'static str> {
     match microphone {
         Microphone::Refused => Some(
@@ -74,6 +74,9 @@ fn microphone_problem(microphone: Microphone) -> Option<&'static str> {
         ),
         Microphone::Undecided => Some(
             "マイクの使用がまだ許可されていません。macOS の確認画面で許可するまで、あなたの声は届きません。",
+        ),
+        Microphone::Unsent { .. } => Some(
+            "マイクの音声を送信できていないため、あなたの声は誰にも届いていません。自動でもう一度試します。",
         ),
         Microphone::On | Microphone::Muted | Microphone::Unavailable => None,
     }
@@ -125,7 +128,7 @@ impl RoomView {
     pub fn lost_call(&self) -> LostCall {
         LostCall {
             access: self.access.clone(),
-            muted: self.state.microphone == Microphone::Muted,
+            muted: self.state.microphone.is_muted(),
         }
     }
 
@@ -309,10 +312,10 @@ impl RoomView {
 
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let microphone = match self.state.microphone {
-            Microphone::On => Button::new("mute")
+            Microphone::On | Microphone::Unsent { muted: false } => Button::new("mute")
                 .label("ミュートする")
                 .on_click(cx.listener(|this, _, _, _| this.control.send(Command::SetMuted(true)))),
-            Microphone::Muted => Button::new("unmute")
+            Microphone::Muted | Microphone::Unsent { muted: true } => Button::new("unmute")
                 .warning()
                 .label("ミュートを解除")
                 .on_click(cx.listener(|this, _, _, _| this.control.send(Command::SetMuted(false)))),

@@ -136,6 +136,80 @@ async fn people_come_mute_and_go() {
     assert_eq!(on_disk, files.manifest);
 }
 
+/// The files of several people cost some time at the start, and each has to be there from the first sample on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/with-stack.sh"]
+async fn everybody_who_is_there_is_recorded_from_the_first_moment() {
+    let stage = Stage::new("start");
+    let hertz = |n: u32| 500.0 + 300.0 * f64::from(n);
+    let mut people = Vec::new();
+    for n in 0..6 {
+        let room = stage.join(&format!("person-{n}")).await;
+        let microphone = microphone(hertz(n));
+        microphone.publish(&room, TrackSource::Microphone).await;
+        people.push((room, microphone));
+    }
+    // Nothing comes from this one, and nobody has to wait for that.
+    people[5].1.track.mute();
+    sleep(SECOND).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Instant::now();
+    let handle = start(&stage, &dir).await;
+    println!("started after {:?}", asked.elapsed());
+    assert!(asked.elapsed() < SECOND);
+    sleep(2 * SECOND).await;
+    let files = Files {
+        manifest: handle.stop().await.unwrap(),
+        dir,
+    };
+    for n in 0..5 {
+        let (_, samples) = files.of(&format!("person-{n}"));
+        let steps = samples[..SAMPLE_RATE as usize].as_chunks::<240>().0.iter();
+        let silent: Vec<_> = (0..)
+            .step_by(5)
+            .zip(steps)
+            .filter(|(_, step)| level(&step[..], hertz(n)) < 4000.0)
+            .map(|(ms, _)| ms)
+            .collect();
+        println!("person-{n} is not heard at these ms: {silent:?}");
+        assert!(silent.is_empty(), "person-{n}: {silent:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/with-stack.sh"]
+async fn the_start_does_not_wait_long_for_somebody_who_cannot_be_heard() {
+    let stage = Stage::new("frozen");
+    let (host, frozen) = (stage.join("host").await, stage.join("frozen").await);
+    let host_microphone = microphone(440.0);
+    host_microphone
+        .publish(&host, TrackSource::Microphone)
+        .await;
+    let frozen_microphone = microphone(1000.0);
+    frozen_microphone
+        .publish(&frozen, TrackSource::Microphone)
+        .await;
+    sleep(SECOND).await;
+    // The track stays, but nothing is sent any more.
+    drop(frozen_microphone);
+    sleep(SECOND).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Instant::now();
+    let handle = start(&stage, &dir).await;
+    let waited = asked.elapsed();
+    println!("started after {waited:?}");
+    assert!((2.0..3.0).contains(&waited.as_secs_f64()), "{waited:?}");
+    sleep(2 * SECOND).await;
+    let files = Files {
+        manifest: handle.stop().await.unwrap(),
+        dir,
+    };
+    assert!(hears(&files.of("host").1, 440.0, 0.0..1.9));
+    assert!(!hears(&files.of("frozen").1, 1000.0, 0.0..1.9));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/with-stack.sh"]
 async fn the_last_words_before_leaving_are_recorded() {
