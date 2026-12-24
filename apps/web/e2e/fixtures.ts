@@ -20,7 +20,7 @@ export async function fakeScreen(context: BrowserContext) {
 }
 
 export async function newPage(browser: Browser): Promise<Page> {
-  const context = await browser.newContext({ baseURL: process.env.AI_MEET_SERVER ?? WEB_ORIGIN, locale: "ja-JP" });
+  const context = await browser.newContext({ baseURL: process.env.CLOWDERMEET_SERVER ?? WEB_ORIGIN, locale: "ja-JP" });
   await fakeScreen(context);
   return context.newPage();
 }

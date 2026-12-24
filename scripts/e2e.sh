@@ -19,7 +19,7 @@ if [[ ! "$part" =~ ^(quick|long|failure)$ ]]; then
   exit 2
 fi
 
-CARGO_TARGET_DIR="$PWD/target/server" cargo build --locked -p ai-meet-server
-CARGO_TARGET_DIR="$PWD/target/desktop" cargo build --locked -p ai-meet-desktop --features driver
+CARGO_TARGET_DIR="$PWD/target/server" cargo build --locked -p clowdermeet-server
+CARGO_TARGET_DIR="$PWD/target/desktop" cargo build --locked -p clowdermeet-desktop --features driver
 apps/web/node_modules/.bin/tsc -p e2e
 exec node --test --test-reporter=spec e2e/lib/*.test.ts "e2e/$part.test.ts"

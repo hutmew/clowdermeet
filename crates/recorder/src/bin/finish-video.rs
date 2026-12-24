@@ -9,10 +9,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let folder = PathBuf::from(folder);
     let file = file.into_string().map_err(|_| "not a file name")?;
-    let manifest = ai_meet_recorder::read_manifest(&folder)?;
-    let video = ai_meet_recorder::finish_video(&folder, &manifest, &file)?;
+    let manifest = clowdermeet_recorder::read_manifest(&folder)?;
+    let video = clowdermeet_recorder::finish_video(&folder, &manifest, &file)?;
     std::fs::rename(
-        folder.join(ai_meet_recorder::finished_name(&file)),
+        folder.join(clowdermeet_recorder::finished_name(&file)),
         folder.join(&video.file),
     )?;
     println!("{}", serde_json::to_string(&video)?);

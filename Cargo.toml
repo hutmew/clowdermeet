@@ -9,8 +9,8 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
-ai-meet-protocol = { path = "crates/protocol" }
-ai-meet-recorder = { path = "crates/recorder" }
+clowdermeet-protocol = { path = "crates/protocol" }
+clowdermeet-recorder = { path = "crates/recorder" }
 
 # LiveKit releases often and breaks between minor versions. Move these three together.
 livekit = "0.15.0"

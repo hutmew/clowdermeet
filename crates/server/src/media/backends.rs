@@ -2,13 +2,13 @@
 
 use std::time::{Duration, Instant};
 
-use ai_meet_protocol::{
+use async_trait::async_trait;
+use clowdermeet_protocol::{
     LivekitToken, ParticipantAttributes, ParticipantId, RecordingId, RecordingManifest, RoomId,
     RoomMetadata, UnixMillis,
 };
-pub use ai_meet_recorder::pieces_of;
-use ai_meet_recorder::{RecorderConfig, RecorderHandle};
-use async_trait::async_trait;
+pub use clowdermeet_recorder::pieces_of;
+use clowdermeet_recorder::{RecorderConfig, RecorderHandle};
 
 /// Something in the media room changed. Only a hint: the server then looks for itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,13 +138,13 @@ pub trait AudioRecording: Send {
     async fn stop(self: Box<Self>) -> anyhow::Result<RecordingManifest>;
 }
 
-/// The `ai-meet-recorder` crate.
+/// The `clowdermeet-recorder` crate.
 pub struct Recorder;
 
 #[async_trait]
 impl AudioRecorder for Recorder {
     async fn start(&self, config: RecorderConfig) -> anyhow::Result<Box<dyn AudioRecording>> {
-        Ok(Box::new(ai_meet_recorder::start(config).await?))
+        Ok(Box::new(clowdermeet_recorder::start(config).await?))
     }
 }
 

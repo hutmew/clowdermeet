@@ -1,5 +1,5 @@
 // A private copy of the whole system: the containers of infra/compose.yaml under another name and on
-// other ports, and the real server with the built web client. ai-meet-dev is never touched, and several
+// other ports, and the real server with the built web client. clowdermeet-dev is never touched, and several
 // copies can run at the same time.
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -36,8 +36,8 @@ export async function until<T>(
 }
 
 /** Another build can be tested, for example one that is broken on purpose. */
-const serverProgram = process.env.E2E_SERVER ?? join(root, "target/server/debug/ai-meet-server");
-export const desktopProgram = process.env.E2E_DESKTOP ?? join(root, "target/desktop/debug/ai-meet-desktop");
+const serverProgram = process.env.E2E_SERVER ?? join(root, "target/server/debug/clowdermeet-server");
+export const desktopProgram = process.env.E2E_DESKTOP ?? join(root, "target/desktop/debug/clowdermeet-desktop");
 const webFolder = process.env.E2E_WEB ?? join(root, "apps/web");
 
 const composeArguments = ["compose", "--project-directory", join(root, "infra"), "--file", "-"];
@@ -73,7 +73,7 @@ async function removeAbandoned() {
   const project = "com.docker.compose.project";
   const format = `{{.Label "${project}"}}`;
   const { stdout } = await run("docker", ["ps", "--all", "--filter", `label=${project}`, "--format", format]);
-  for (const [name, id] of stdout.matchAll(/^ai-meet-e2e-.*-(\d+)$/gm)) {
+  for (const [name, id] of stdout.matchAll(/^clowdermeet-e2e-.*-(\d+)$/gm)) {
     try {
       process.kill(Number(id), 0);
     } catch {
@@ -104,7 +104,7 @@ export class Stack {
   /** Uses five ports from `port` on, or from E2E_PORT on, or others a little higher if those are taken. */
   constructor(name: string, port: number) {
     this.port = Number(process.env.E2E_PORT ?? port);
-    this.project = `ai-meet-e2e-${name}-${process.pid}`;
+    this.project = `clowdermeet-e2e-${name}-${process.pid}`;
     this.folder = mkdtempSync(join(tmpdir(), `${this.project}-`));
     this.recordings = join(this.folder, "recordings");
     mkdirSync(this.recordings);
@@ -126,7 +126,7 @@ export class Stack {
       ...process.env,
       ...this.secrets,
       LIVEKIT_URL: `ws://127.0.0.1:${this.port}`,
-      DATABASE_URL: `postgres://ai_meet:${this.secrets.POSTGRES_PASSWORD}@127.0.0.1:${this.port + 4}/ai_meet`,
+      DATABASE_URL: `postgres://clowdermeet:${this.secrets.POSTGRES_PASSWORD}@127.0.0.1:${this.port + 4}/clowdermeet`,
       SERVER_ADDR: `127.0.0.1:${this.port + 3}`,
       WEB_ORIGIN: this.origin,
       WEB_DIR: join(this.folder, "web"),
@@ -140,7 +140,7 @@ export class Stack {
   private get compose(): string {
     let compose = readFileSync(join(root, "infra/compose.yaml"), "utf8");
     const changes: [string, string][] = [
-      ["name: ai-meet-dev", `name: ${this.project}`],
+      ["name: clowdermeet-dev", `name: ${this.project}`],
       ["7880", `${this.port}`],
       ["7881", `${this.port + 1}`],
       ["7882", `${this.port + 2}`],
@@ -256,7 +256,7 @@ export class Stack {
     const dates = { invites: "expires_at", sessions: "expires_at", rooms: "created_at", participants: "joined_at" };
     const older = Object.entries(dates).map(([table, date]) => `update ${table} set ${date} = ${date} - interval '1 day'`);
     older.push("update recordings set started_at = started_at - 86400000, ended_at = ended_at - 86400000");
-    const psql = ["psql", "--username", "ai_meet", "--set", "ON_ERROR_STOP=1", "--command", older.join("; ")];
+    const psql = ["psql", "--username", "clowdermeet", "--set", "ON_ERROR_STOP=1", "--command", older.join("; ")];
     await run("docker", ["exec", await this.container("postgres"), ...psql]);
     // Redis keeps nothing, so the media server forgets the rooms.
     await run("docker", ["restart", "--timeout", "2", await this.container("redis"), await this.container("livekit")]);

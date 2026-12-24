@@ -199,114 +199,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ai-meet-desktop"
-version = "0.1.0"
-dependencies = [
- "ai-meet-protocol",
- "anyhow",
- "axum",
- "block2 0.6.2",
- "futures-util",
- "gpui-kit",
- "hound",
- "httpdate",
- "livekit",
- "livekit-signaling",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-av-foundation",
- "objc2-core-foundation",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "ai-meet-echo-check"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "hound",
- "livekit",
- "objc2-audio-toolbox",
- "objc2-core-audio",
- "objc2-core-audio-types",
- "objc2-core-foundation",
- "rustfft",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "ai-meet-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tempfile",
- "ts-rs",
-]
-
-[[package]]
-name = "ai-meet-recorder"
-version = "0.1.0"
-dependencies = [
- "ai-meet-protocol",
- "anyhow",
- "fdk-aac",
- "hound",
- "livekit",
- "livekit-api",
- "mp4-atom",
- "rust_h264",
- "serde_json",
- "symphonia",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tracing",
-]
-
-[[package]]
-name = "ai-meet-server"
-version = "0.1.0"
-dependencies = [
- "ai-meet-protocol",
- "ai-meet-recorder",
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "dotenvy",
- "futures-util",
- "hound",
- "livekit",
- "livekit-api",
- "livekit-protocol",
- "rand 0.10.5",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1285,6 +1177,114 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
+name = "clowdermeet-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "block2 0.6.2",
+ "clowdermeet-protocol",
+ "futures-util",
+ "gpui-kit",
+ "hound",
+ "httpdate",
+ "livekit",
+ "livekit-signaling",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "clowdermeet-echo-check"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "hound",
+ "livekit",
+ "objc2-audio-toolbox",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "rustfft",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "clowdermeet-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ts-rs",
+]
+
+[[package]]
+name = "clowdermeet-recorder"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clowdermeet-protocol",
+ "fdk-aac",
+ "hound",
+ "livekit",
+ "livekit-api",
+ "mp4-atom",
+ "rust_h264",
+ "serde_json",
+ "symphonia",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+]
+
+[[package]]
+name = "clowdermeet-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "clowdermeet-protocol",
+ "clowdermeet-recorder",
+ "dotenvy",
+ "futures-util",
+ "hound",
+ "livekit",
+ "livekit-api",
+ "livekit-protocol",
+ "rand 0.10.5",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "cmov"

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use ai_meet_protocol::{self as protocol, ParticipantId, RecordingState};
+use clowdermeet_protocol::{self as protocol, ParticipantId, RecordingState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;

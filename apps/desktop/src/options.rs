@@ -6,7 +6,7 @@ use reqwest::Url;
 use crate::call::AudioMode;
 
 pub const USAGE: &str = "\
-usage: ai-meet-desktop [INVITE_LINK] [options]
+usage: clowdermeet-desktop [INVITE_LINK] [options]
 
   --server URL               our server (default http://127.0.0.1:8787)
   --name NAME                fills in the display name

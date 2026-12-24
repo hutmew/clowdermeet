@@ -13,7 +13,7 @@ use std::fmt::Display;
 use std::fs::{self, File};
 use std::path::Path;
 
-use ai_meet_protocol::{CompositeVideo, RecordingManifest, UnixMillis};
+use clowdermeet_protocol::{CompositeVideo, RecordingManifest, UnixMillis};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::MediaSourceStream;
@@ -205,7 +205,7 @@ fn alike(recorded: &[i16], heard: &[f32]) -> bool {
 mod tests {
     use std::path::PathBuf;
 
-    use ai_meet_protocol::{RecordingId, RoomId};
+    use clowdermeet_protocol::{RecordingId, RoomId};
     use tempfile::TempDir;
 
     use super::*;

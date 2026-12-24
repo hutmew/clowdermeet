@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use ai_meet_protocol::{InviteToken, ParticipantId, RecordingAccess, Role, RoomId, SessionToken};
+use clowdermeet_protocol::{
+    InviteToken, ParticipantId, RecordingAccess, Role, RoomId, SessionToken,
+};
 
 use super::{Store, from_text, hash, new_id, new_token, to_text};
 

@@ -281,7 +281,7 @@ export class DesktopPerson {
     [this.stack, this.name] = [stack, name];
     const options = ["--server", stack.api, "--name", name, "--audio", "synthetic", "--background"];
     this.process = stack.spawn("desktop", desktopProgram, [link, ...options, ...(join ? ["--join"] : [])], {
-      env: { GPUI_KIT_DRIVER: "stdin", RUST_LOG: "warn,libwebrtc=off,ai_meet_desktop=debug" },
+      env: { GPUI_KIT_DRIVER: "stdin", RUST_LOG: "warn,libwebrtc=off,clowdermeet_desktop=debug" },
     });
     stack.beforeStop(() => this.quit());
     this.replies = createInterface(this.process.stdout!);

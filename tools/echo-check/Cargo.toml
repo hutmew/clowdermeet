@@ -1,5 +1,5 @@
 [package]
-name = "ai-meet-echo-check"
+name = "clowdermeet-echo-check"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

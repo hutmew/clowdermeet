@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use ai_meet_protocol::{
+use clowdermeet_protocol::{
     InviteInfo, InviteToken, JoinResponse, RecordingMode, RecordingState, Role, RoomId,
     SessionToken,
 };

@@ -6,7 +6,7 @@ import { AccessChoice } from "./AccessChoice";
 import { useFocusOnMount } from "./hooks";
 
 // Kept for this tab only, so that a reload does not lose the host link.
-const storageKey = "ai-meet:created-room";
+const storageKey = "clowdermeet:created-room";
 
 // MAX_CO_HOSTS in crates/server/src/api.rs.
 const maxCoHosts = 10;

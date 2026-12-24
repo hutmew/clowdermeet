@@ -1,15 +1,15 @@
 //! Another participant made of test signals, to try the desktop client or the web client without
 //! a second person. Sends a tone and moving colour bars, and reports which tone it hears.
 //!
-//!     cargo run -p ai-meet-desktop --example synthetic_peer -- INVITE_LINK \
+//!     cargo run -p clowdermeet-desktop --example synthetic_peer -- INVITE_LINK \
 //!         [--server URL] [--codec h264|vp8] [--hertz 1000] [--seconds 30]
 
 use std::time::Duration;
 
-use ai_meet_desktop::api::Api;
-use ai_meet_desktop::call::synthetic::{SAMPLE_RATE, STEP, Tone, strongest_tone};
-use ai_meet_protocol::InviteToken;
 use anyhow::{Context as _, bail};
+use clowdermeet_desktop::api::Api;
+use clowdermeet_desktop::call::synthetic::{SAMPLE_RATE, STEP, Tone, strongest_tone};
+use clowdermeet_protocol::InviteToken;
 use futures_util::StreamExt as _;
 use livekit::options::{TrackPublishOptions, VideoCodec, VideoEncoding};
 use livekit::prelude::*;

@@ -64,7 +64,7 @@ test("a tab that is opened again after a long time does not come back", () => {
 });
 
 test("a participant that another page holds is not claimed, and one's own stays claimed", async () => {
-  const held = new Set(["ai-meet:taken"]);
+  const held = new Set(["clowdermeet:taken"]);
   vi.stubGlobal("navigator", {
     locks: {
       request: (name: string, _: unknown, granted: () => Promise<void>) => {

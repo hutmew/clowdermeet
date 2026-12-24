@@ -5,11 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_meet_server::media::backends::Recorder;
-use ai_meet_server::media::egress::Egress;
-use ai_meet_server::media::livekit::LiveKit;
-use ai_meet_server::{App, Config, Store, Timing, serve};
 use anyhow::{Context, bail};
+use clowdermeet_server::media::backends::Recorder;
+use clowdermeet_server::media::egress::Egress;
+use clowdermeet_server::media::livekit::LiveKit;
+use clowdermeet_server::{App, Config, Store, Timing, serve};
 use sqlx::PgConnection;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
     // end it. The database alone is not enough, it forgets who uses it when it is restarted.
     let _lock = tokio::time::timeout(LAST_BREATH, lock(&recordings_dir))
         .await
-        .context("another ai-meet-server is running with this recordings folder")??;
+        .context("another clowdermeet-server is running with this recordings folder")??;
 
     let livekit_url = var("LIVEKIT_URL")?;
     let (key, secret) = (var("LIVEKIT_API_KEY")?, var("LIVEKIT_API_SECRET")?);
@@ -64,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
         .context("cannot use the database")?;
     let _claim = tokio::time::timeout(LAST_BREATH, claim(&store))
         .await
-        .context("another ai-meet-server is running with this database")??;
+        .context("another clowdermeet-server is running with this database")??;
     let config = Config {
         web_origin: var("WEB_ORIGIN")?,
         livekit_url,

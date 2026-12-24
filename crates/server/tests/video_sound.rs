@@ -1,13 +1,13 @@
 //! Measures whether the sound of finished videos fits the audio files, with the decoder of macOS, so that a
 //! mistake of our own shows. Takes about two minutes:
-//! `scripts/with-stack.sh cargo test -p ai-meet-server --test video_sound -- --ignored --nocapture`
+//! `scripts/with-stack.sh cargo test -p clowdermeet-server --test video_sound -- --ignored --nocapture`
 //!
 //! e2e/quick.test.ts looks at the pictures.
 
 use std::time::{Duration, Instant};
 
-use ai_meet_protocol::*;
-use ai_meet_server::media::backends::MediaServer;
+use clowdermeet_protocol::*;
+use clowdermeet_server::media::backends::MediaServer;
 use livekit_api::services::egress::EgressClient;
 use reqwest::Method;
 use serde_json::json;

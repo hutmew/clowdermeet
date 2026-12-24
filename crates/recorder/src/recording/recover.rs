@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use ai_meet_protocol::{
+use clowdermeet_protocol::{
     AudioTrack, ParticipantId, RecordingId, RecordingManifest, RoomId, UnixMillis,
 };
 
@@ -132,7 +132,7 @@ mod tests {
     use std::fs::{self, File};
     use std::path::PathBuf;
 
-    use ai_meet_protocol::Gap;
+    use clowdermeet_protocol::Gap;
 
     use super::*;
 

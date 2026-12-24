@@ -3,9 +3,9 @@
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant, SystemTime};
 
-use ai_meet_protocol::*;
-use ai_meet_server::Store;
-use ai_meet_server::media::backends::VideoStatus;
+use clowdermeet_protocol::*;
+use clowdermeet_server::Store;
+use clowdermeet_server::media::backends::VideoStatus;
 use livekit_api::access_token::{AccessToken, VideoGrants};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};

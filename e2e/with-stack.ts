@@ -12,7 +12,7 @@ const stack = new Stack("with", 18180);
 try {
   await stack.startMedia();
   if (withServer) await stack.startServer();
-  const env = { ...stack.env, ...(withServer && { AI_MEET_SERVER: stack.api }) };
+  const env = { ...stack.env, ...(withServer && { CLOWDERMEET_SERVER: stack.api }) };
   const [code] = await once(spawn(program!, args, { env, stdio: "inherit" }), "exit");
   process.exitCode = code ?? 1;
 } finally {

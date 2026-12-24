@@ -1,6 +1,6 @@
 //! Measures how well the files of a recording are aligned with each other and with real time.
 //!
-//!     scripts/with-stack.sh cargo run -p ai-meet-recorder --example alignment -- [minutes] [folder to keep the files in]
+//!     scripts/with-stack.sh cargo run -p clowdermeet-recorder --example alignment -- [minutes] [folder to keep the files in]
 //!
 //! Five synthetic participants hear the same click once a second at the same moment. Afterwards the
 //! clicks are looked up in the recorded files.
@@ -8,9 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ai_meet_protocol::{RecordingId, RecordingManifest, RoomId};
-use ai_meet_recorder::RecorderConfig;
 use anyhow::{Context, Result};
+use clowdermeet_protocol::{RecordingId, RecordingManifest, RoomId};
+use clowdermeet_recorder::RecorderConfig;
 use livekit::SimulateScenario;
 use livekit::prelude::TrackSource;
 
@@ -57,7 +57,7 @@ async fn perform(minutes: f64, dir: &Path) -> Result<(RecordingManifest, f64)> {
     let _jitter = enter("network jitter", jitter).await;
     let (reconnecting, _microphone) = enter("reconnecting", Flaws::default()).await;
 
-    let handle = ai_meet_recorder::start(RecorderConfig {
+    let handle = clowdermeet_recorder::start(RecorderConfig {
         livekit_url: stage.url.clone(),
         livekit_token: stage.recorder_token(),
         recording_id: RecordingId("alignment".into()),

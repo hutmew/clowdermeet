@@ -2,18 +2,20 @@
 //! gpui's view and sends a real Return key event. No input method is involved, so this shows that
 //! gpui and our form keep to the protocol, not how a particular input method behaves.
 //!
-//! Like `ai-meet-desktop --background` it never shows its window and never becomes the active app. The
+//! Like `clowdermeet-desktop --background` it never shows its window and never becomes the active app. The
 //! picture is drawn for the file only.
 //!
-//!     cargo run -p ai-meet-desktop --example ime_native -- PICTURE.png
+//!     cargo run -p clowdermeet-desktop --example ime_native -- PICTURE.png
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use ai_meet_desktop::backend::{Backend, Joined, LostCall, RecordingRequest, Reply, RoomAccess};
-use ai_meet_desktop::ui::lobby::{Lobby, Prefill};
-use ai_meet_protocol::{InviteInfo, InviteToken, RecordingState, Role};
+use clowdermeet_desktop::backend::{
+    Backend, Joined, LostCall, RecordingRequest, Reply, RoomAccess,
+};
+use clowdermeet_desktop::ui::lobby::{Lobby, Prefill};
+use clowdermeet_protocol::{InviteInfo, InviteToken, RecordingState, Role};
 use futures_util::future::LocalBoxFuture;
 use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt as _;

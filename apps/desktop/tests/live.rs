@@ -1,23 +1,23 @@
 //! Desktop clients in one process against the real server and media stack, without a window and
 //! without any audio device.
 //!
-//!     scripts/with-stack.sh --server cargo test -p ai-meet-desktop -- --ignored
+//!     scripts/with-stack.sh --server cargo test -p clowdermeet-desktop -- --ignored
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use ai_meet_desktop::api::Api;
-use ai_meet_desktop::backend::{
+use clowdermeet_desktop::api::Api;
+use clowdermeet_desktop::backend::{
     Backend as _, Joined, LostCall, Online, RecordingRequest, RoomAccess,
 };
-use ai_meet_desktop::call::synthetic::Tone;
-use ai_meet_desktop::call::{
+use clowdermeet_desktop::call::synthetic::Tone;
+use clowdermeet_desktop::call::{
     self, AudioMode, Call, CallError, CallState, Command, Connection, EndReason, Microphone, Voice,
 };
-use ai_meet_desktop::permission::Permission;
-use ai_meet_desktop::ui::GOODBYE;
-use ai_meet_protocol::{
+use clowdermeet_desktop::permission::Permission;
+use clowdermeet_desktop::ui::GOODBYE;
+use clowdermeet_protocol::{
     AudioTrack, CreateRoomRequest, CreateRoomResponse, InviteToken, LivekitToken, RecordingAccess,
     RecordingManifest, RecordingMode, RecordingState, Role, RoomId, UnixMillis,
 };
@@ -105,7 +105,7 @@ fn alone() -> MutexGuard<'static, ()> {
 }
 
 fn server() -> String {
-    std::env::var("AI_MEET_SERVER").expect("run this with scripts/with-stack.sh --server")
+    std::env::var("CLOWDERMEET_SERVER").expect("run this with scripts/with-stack.sh --server")
 }
 
 async fn create_room() -> CreateRoomResponse {

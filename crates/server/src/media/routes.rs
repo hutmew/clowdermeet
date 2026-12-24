@@ -4,10 +4,6 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ai_meet_protocol::{
-    ErrorCode, LivekitToken, RecordingClock, RecordingId, RecordingList, RecordingState, RoomId,
-    SessionToken, StartRecordingRequest,
-};
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Request, State};
@@ -15,6 +11,10 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use clowdermeet_protocol::{
+    ErrorCode, LivekitToken, RecordingClock, RecordingId, RecordingList, RecordingState, RoomId,
+    SessionToken, StartRecordingRequest,
+};
 use futures_util::StreamExt;
 use tower_http::services::ServeFile;
 
@@ -125,7 +125,7 @@ pub fn file_cookie(member: &Member, config: &Config) -> HeaderValue {
 }
 
 fn cookie_prefix(room: &RoomId) -> String {
-    format!("ai-meet-{room}-")
+    format!("clowdermeet-{room}-")
 }
 
 /// Those that may be meant for this room.

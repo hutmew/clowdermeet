@@ -9,7 +9,7 @@ mod video;
 use std::rc::Rc;
 use std::time::Duration;
 
-use ai_meet_protocol::Role;
+use clowdermeet_protocol::Role;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;

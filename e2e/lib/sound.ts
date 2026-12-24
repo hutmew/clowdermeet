@@ -44,7 +44,7 @@ export class Sound {
 
   /** The sound of an MP4 file, read by macOS and so not by the decoder that the server uses. */
   static async readMp4(path: string): Promise<Sound> {
-    const folder = mkdtempSync(join(tmpdir(), "ai-meet-e2e-sound-"));
+    const folder = mkdtempSync(join(tmpdir(), "clowdermeet-e2e-sound-"));
     try {
       const wav = join(folder, "sound.wav");
       await run("/usr/bin/afconvert", ["-f", "WAVE", "-d", "LEI16@48000", "-c", "1", path, wav]);

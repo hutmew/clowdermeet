@@ -1,10 +1,10 @@
 use std::rc::Rc;
 
-use ai_meet_desktop::api::Api;
-use ai_meet_desktop::backend::Online;
-use ai_meet_desktop::options::{Options, USAGE};
-use ai_meet_desktop::ui::Meeting;
-use ai_meet_desktop::ui::lobby::Prefill;
+use clowdermeet_desktop::api::Api;
+use clowdermeet_desktop::backend::Online;
+use clowdermeet_desktop::options::{Options, USAGE};
+use clowdermeet_desktop::ui::Meeting;
+use clowdermeet_desktop::ui::lobby::Prefill;
 use gpui_kit::assets::Assets;
 use gpui_kit::component::Theme;
 use gpui_kit::prelude::*;
@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use tracing_subscriber::EnvFilter;
 
-actions!(ai_meet, [Quit]);
+actions!(clowdermeet, [Quit]);
 
 fn main() -> anyhow::Result<()> {
     let options = match Options::parse(std::env::args().skip(1)) {
@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("warn,libwebrtc=off,ai_meet_desktop=info"));
+        .unwrap_or_else(|_| EnvFilter::new("warn,libwebrtc=off,clowdermeet_desktop=info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -60,7 +60,9 @@ fn main() -> anyhow::Result<()> {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        cx.set_menus([Menu::new("ai-meet").items([MenuItem::action("ai-meet を終了", Quit)])]);
+        cx.set_menus([
+            Menu::new("clowdermeet").items([MenuItem::action("clowdermeet を終了", Quit)])
+        ]);
         let window = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -71,7 +73,7 @@ fn main() -> anyhow::Result<()> {
             show: !background,
             focus: !background,
             titlebar: Some(TitlebarOptions {
-                title: Some("ai-meet".into()),
+                title: Some("clowdermeet".into()),
                 ..Default::default()
             }),
             ..Default::default()

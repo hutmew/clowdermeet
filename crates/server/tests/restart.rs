@@ -1,12 +1,12 @@
 //! The real program on a real media stack, killed and started again. Takes about eight minutes:
-//! `scripts/with-stack.sh cargo test -p ai-meet-server --test restart -- --ignored --nocapture`
+//! `scripts/with-stack.sh cargo test -p clowdermeet-server --test restart -- --ignored --nocapture`
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, Instant, SystemTime};
 
-use ai_meet_protocol::*;
+use clowdermeet_protocol::*;
 use livekit::prelude::ConnectionState;
 use reqwest::Method;
 use serde_json::json;
@@ -39,7 +39,7 @@ struct Program {
 /// Starts the program with some other variables, and writes what it says into `folder`.
 fn spawn(folder: &Path, changes: &[(&str, &str)]) -> Child {
     let log = File::create(folder.join("log")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_ai-meet-server"))
+    Command::new(env!("CARGO_BIN_EXE_clowdermeet-server"))
         .current_dir(folder)
         .envs(changes.iter().copied())
         .stdout(log.try_clone().unwrap())
@@ -409,7 +409,7 @@ async fn containers(service: Option<&str>) -> Vec<String> {
     let format = format!("{{{{.Label \"{project}\"}}}}");
     let name = docker(&["ps", "--filter", &publishes, "--format", &format]).await;
     let name = name.trim();
-    assert!(name.starts_with("ai-meet-e2e-"), "{name:?} is not ours");
+    assert!(name.starts_with("clowdermeet-e2e-"), "{name:?} is not ours");
     let ours = format!("label={project}={name}");
     let mut arguments = vec!["ps", "--all", "--quiet", "--filter", &ours];
     let service = service.map(|service| format!("label=com.docker.compose.service={service}"));
@@ -624,7 +624,10 @@ async fn a_second_server_leaves_a_running_recording_alone() {
         let ended = tokio::time::timeout(Duration::from_secs(20), second.wait()).await;
         let log = fs::read_to_string(folder.path().join("log")).unwrap();
         assert_eq!(ended.expect("it runs").unwrap().code(), Some(1), "{log}");
-        assert!(log.contains("another ai-meet-server is running"), "{log}");
+        assert!(
+            log.contains("another clowdermeet-server is running"),
+            "{log}"
+        );
     }
 
     seconds(2.0).await;

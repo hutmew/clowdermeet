@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-use ai_meet_protocol::*;
 use base64::Engine;
+use clowdermeet_protocol::*;
 use livekit_api::access_token::{AccessToken, TokenVerifier};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};

@@ -1,11 +1,11 @@
 # Local media stack and database. Start it with scripts/up.sh, which creates .env first.
-name: ai-meet-dev
+name: clowdermeet-dev
 
 services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: ai_meet
+      POSTGRES_USER: clowdermeet
       # Only used when the volume is new. Without a value the container refuses to start.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     volumes:
@@ -15,7 +15,7 @@ services:
       - "127.0.0.1:7883:5432/tcp"
     healthcheck:
       # Over TCP, because the server that prepares a new volume answers on its socket only.
-      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "ai_meet"]
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "clowdermeet"]
       interval: 2s
       timeout: 2s
       retries: 30

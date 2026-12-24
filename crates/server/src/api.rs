@@ -2,17 +2,17 @@
 
 use std::sync::Arc;
 
-use ai_meet_protocol::{
-    CreateRoomRequest, CreateRoomResponse, ErrorCode, Invite, InviteInfo, InviteToken, JoinRequest,
-    JoinResponse, NamedInvite, ParticipantAttributes, RecordingAccessSetting, Role, RoomId,
-    RoomInvites,
-};
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
+use clowdermeet_protocol::{
+    CreateRoomRequest, CreateRoomResponse, ErrorCode, Invite, InviteInfo, InviteToken, JoinRequest,
+    JoinResponse, NamedInvite, ParticipantAttributes, RecordingAccessSetting, Role, RoomId,
+    RoomInvites,
+};
 
 use crate::App;
 use crate::http::{Failure, body, require_control, require_room};

@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use ai_meet_echo_check::call::{Call, Way};
-use ai_meet_echo_check::measure::{EchoWhileBoth, measure};
-use ai_meet_echo_check::script::{FAR_TEXT, NEAR_TEXT, Script, Stage};
-use ai_meet_echo_check::simulation::{Canceller, Damage, Echo, Room};
-use ai_meet_echo_check::voice::{Pitch, speak};
+use clowdermeet_echo_check::call::{Call, Way};
+use clowdermeet_echo_check::measure::{EchoWhileBoth, measure};
+use clowdermeet_echo_check::script::{FAR_TEXT, NEAR_TEXT, Script, Stage};
+use clowdermeet_echo_check::simulation::{Canceller, Damage, Echo, Room};
+use clowdermeet_echo_check::voice::{Pitch, speak};
 use tokio::sync::watch;
 
 /// Takes 25 s, because the call runs at the speed of the clock.

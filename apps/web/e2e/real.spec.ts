@@ -1,5 +1,5 @@
 // Against crates/server, which also serves the page, with its real recorder and Egress instead of the mock:
-// scripts/with-stack.sh --server pnpm --filter @ai-meet/web e2e
+// scripts/with-stack.sh --server pnpm --filter @clowdermeet/web e2e
 import { stat } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
 import type { RecordingManifest } from "../src/generated/protocol";

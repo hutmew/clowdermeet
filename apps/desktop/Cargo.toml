@@ -1,5 +1,5 @@
 [package]
-name = "ai-meet-desktop"
+name = "clowdermeet-desktop"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ publish.workspace = true
 driver = ["gpui-kit/driver"]
 
 [dependencies]
-ai-meet-protocol.workspace = true
+clowdermeet-protocol.workspace = true
 anyhow.workspace = true
 block2 = "0.6.2"
 futures-util.workspace = true

@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 import { API_PORT, WEB_ORIGIN, WEB_PORT } from "./e2e/ports";
 
 // scripts/with-stack.sh --server sets it. The test then goes there instead of to the mock.
-const realServer = process.env.AI_MEET_SERVER;
+const realServer = process.env.CLOWDERMEET_SERVER;
 
 // Needs scripts/with-stack.sh. Cameras, microphones and screens are all synthetic.
 export default defineConfig({

@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use ai_meet_protocol::{RecordingId, RoomId, UnixMillis};
 use async_trait::async_trait;
+use clowdermeet_protocol::{RecordingId, RoomId, UnixMillis};
 use livekit_api::services::ServerErrorCode;
 use livekit_api::services::egress::{EgressClient, EgressListFilter, EgressListOptions};
 use livekit_protocol as proto;

@@ -3,16 +3,16 @@
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
-use ai_meet_desktop::api::{Api, Failure};
-use ai_meet_protocol::{
-    ApiError, ErrorCode, InviteInfo, InviteToken, JoinResponse, LivekitToken, ParticipantId,
-    RecordingAccess, RecordingMode, RecordingState, Role, RoomId, SessionToken,
-    StartRecordingRequest, UnixMillis,
-};
 use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use clowdermeet_desktop::api::{Api, Failure};
+use clowdermeet_protocol::{
+    ApiError, ErrorCode, InviteInfo, InviteToken, JoinResponse, LivekitToken, ParticipantId,
+    RecordingAccess, RecordingMode, RecordingState, Role, RoomId, SessionToken,
+    StartRecordingRequest, UnixMillis,
+};
 
 async fn serve(router: Router) -> (Api, SocketAddr) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

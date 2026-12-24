@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use ai_meet_protocol::{
+use clowdermeet_protocol::{
     JoinResponse, ParticipantAttributes, ParticipantId, RecordingState, Role, RoomMetadata,
 };
 use futures_util::StreamExt as _;
@@ -618,7 +618,7 @@ fn copy(frame: &BoxVideoFrame, copier: &mut Copier) -> anyhow::Result<PixelBuffe
 
 #[cfg(test)]
 mod tests {
-    use ai_meet_protocol::{CreateRoomRequest, CreateRoomResponse, RecordingAccess};
+    use clowdermeet_protocol::{CreateRoomRequest, CreateRoomResponse, RecordingAccess};
     use tokio::time::timeout;
 
     use super::*;
@@ -629,7 +629,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs scripts/with-stack.sh --server"]
     async fn a_track_that_livekit_has_lost_is_sent_again() {
-        let server = std::env::var("AI_MEET_SERVER").expect("scripts/with-stack.sh --server");
+        let server = std::env::var("CLOWDERMEET_SERVER").expect("scripts/with-stack.sh --server");
         let request = CreateRoomRequest {
             title: "テスト".into(),
             host_name: "花子".into(),

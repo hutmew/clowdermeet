@@ -1,10 +1,10 @@
 //! Whoever moves between the web and the desktop client has to read the same words for the same thing.
 
-use ai_meet_desktop::api::Failure;
-use ai_meet_desktop::call::{CallError, EndReason};
-use ai_meet_desktop::ui::recording::{Notice, notice};
-use ai_meet_desktop::ui::room::explain;
-use ai_meet_protocol::{ErrorCode, FailureReason, RecordingMode, RecordingState, UnixMillis};
+use clowdermeet_desktop::api::Failure;
+use clowdermeet_desktop::call::{CallError, EndReason};
+use clowdermeet_desktop::ui::recording::{Notice, notice};
+use clowdermeet_desktop::ui::room::explain;
+use clowdermeet_protocol::{ErrorCode, FailureReason, RecordingMode, RecordingState, UnixMillis};
 
 const WEB: [&str; 2] = [
     include_str!("../../web/src/logic/messages.ts"),

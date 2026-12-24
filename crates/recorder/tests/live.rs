@@ -1,11 +1,11 @@
 //! Records synthetic participants through a real media stack:
 //!
-//!     scripts/with-stack.sh cargo test -p ai-meet-recorder -- --ignored
+//!     scripts/with-stack.sh cargo test -p clowdermeet-recorder -- --ignored
 
 use std::time::{Duration, Instant};
 
-use ai_meet_protocol::{AudioTrack, RecordingId, RecordingManifest, RoomId};
-use ai_meet_recorder::{RecorderConfig, RecorderHandle};
+use clowdermeet_protocol::{AudioTrack, RecordingId, RecordingManifest, RoomId};
+use clowdermeet_recorder::{RecorderConfig, RecorderHandle};
 use livekit::SimulateScenario;
 use livekit::prelude::*;
 use tempfile::TempDir;
@@ -15,7 +15,7 @@ mod support;
 use support::{Flaws, Microphone, SAMPLE_RATE, Stage, hears, level, read_wav, tone};
 
 async fn start(stage: &Stage, dir: &TempDir) -> RecorderHandle {
-    ai_meet_recorder::start(RecorderConfig {
+    clowdermeet_recorder::start(RecorderConfig {
         livekit_url: stage.url.clone(),
         livekit_token: stage.recorder_token(),
         recording_id: RecordingId("rec".into()),
@@ -353,16 +353,16 @@ async fn when_the_room_is_closed_the_recording_ends_with_finished_files() {
 async fn a_token_that_is_not_valid_is_an_error() {
     let stage = Stage::new("token");
     let dir = tempfile::tempdir().unwrap();
-    let result = ai_meet_recorder::start(RecorderConfig {
+    let result = clowdermeet_recorder::start(RecorderConfig {
         livekit_url: stage.url.clone(),
-        livekit_token: ai_meet_protocol::LivekitToken("nonsense".into()),
+        livekit_token: clowdermeet_protocol::LivekitToken("nonsense".into()),
         recording_id: RecordingId("rec".into()),
         room_id: RoomId(stage.room.clone()),
         output_dir: dir.path().into(),
     })
     .await;
     assert!(
-        matches!(result, Err(ai_meet_recorder::RecorderError::Join(_))),
+        matches!(result, Err(clowdermeet_recorder::RecorderError::Join(_))),
         "{result:?}"
     );
 }

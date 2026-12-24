@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use ai_meet_protocol::*;
+use clowdermeet_protocol::*;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 

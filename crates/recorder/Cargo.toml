@@ -1,12 +1,12 @@
 [package]
-name = "ai-meet-recorder"
+name = "clowdermeet-recorder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-ai-meet-protocol.workspace = true
+clowdermeet-protocol.workspace = true
 # C++ code of Fraunhofer with a licence of its own, see NOTICE in fdk-aac-sys.
 fdk-aac = "0.8.0"
 livekit.workspace = true

@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ai_meet_protocol::*;
-use ai_meet_recorder::RecorderConfig;
-use ai_meet_server::media::backends::*;
-use ai_meet_server::media::livekit::LiveKit;
-use ai_meet_server::{App, Config, Store, Timing, serve};
 use async_trait::async_trait;
+use clowdermeet_protocol::*;
+use clowdermeet_recorder::RecorderConfig;
+use clowdermeet_server::media::backends::*;
+use clowdermeet_server::media::livekit::LiveKit;
+use clowdermeet_server::{App, Config, Store, Timing, serve};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;

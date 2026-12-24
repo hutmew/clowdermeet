@@ -1,14 +1,14 @@
 //! The whole server against a real media stack, with the real recorder and synthetic media:
-//! `scripts/with-stack.sh cargo test -p ai-meet-server --test live -- --ignored --nocapture`
+//! `scripts/with-stack.sh cargo test -p clowdermeet-server --test live -- --ignored --nocapture`
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ai_meet_protocol::*;
-use ai_meet_server::media::backends::{BadWebhook, MediaServer, Occupants, RoomEvent as Hint};
-use ai_meet_server::media::livekit::LiveKit;
 use async_trait::async_trait;
+use clowdermeet_protocol::*;
+use clowdermeet_server::media::backends::{BadWebhook, MediaServer, Occupants, RoomEvent as Hint};
+use clowdermeet_server::media::livekit::LiveKit;
 use livekit::participant::ParticipantTrackPermission;
 use livekit_api::services::room::RoomClient;
 use reqwest::{Method, StatusCode};
@@ -322,7 +322,7 @@ async fn whoever_comes_back_goes_on_in_the_same_file() {
 #[ignore = "needs scripts/with-stack.sh"]
 async fn records_a_meeting_on_the_local_stack() {
     tracing_subscriber::fmt()
-        .with_env_filter("ai_meet_server=info,ai_meet_recorder=info")
+        .with_env_filter("clowdermeet_server=info,clowdermeet_recorder=info")
         .init();
     let stack = Stack::new();
     let livekit = &stack.livekit;

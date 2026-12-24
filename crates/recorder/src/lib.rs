@@ -16,7 +16,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
-use ai_meet_protocol::{LivekitToken, RecordingId, RecordingManifest, RoomId, UnixMillis};
+use clowdermeet_protocol::{LivekitToken, RecordingId, RecordingManifest, RoomId, UnixMillis};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn_blocking};

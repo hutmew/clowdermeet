@@ -4,14 +4,16 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use ai_meet_desktop::api::{Failure, ServerClock};
-use ai_meet_desktop::backend::{Backend, Joined, LostCall, RecordingRequest, Reply, RoomAccess};
-use ai_meet_desktop::call::{
+use clowdermeet_desktop::api::{Failure, ServerClock};
+use clowdermeet_desktop::backend::{
+    Backend, Joined, LostCall, RecordingRequest, Reply, RoomAccess,
+};
+use clowdermeet_desktop::call::{
     Call, CallControl, CallState, Command, Connection, EndReason, Member, Microphone, Voice,
 };
-use ai_meet_desktop::ui::Meeting;
-use ai_meet_desktop::ui::lobby::{Lobby, Prefill};
-use ai_meet_protocol::{
+use clowdermeet_desktop::ui::Meeting;
+use clowdermeet_desktop::ui::lobby::{Lobby, Prefill};
+use clowdermeet_protocol::{
     ErrorCode, FailureReason, InviteInfo, InviteToken, ParticipantId, RecordingMode,
     RecordingState, Role, RoomId, SessionToken, UnixMillis,
 };

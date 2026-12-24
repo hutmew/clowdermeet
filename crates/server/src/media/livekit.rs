@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use ai_meet_protocol::{LivekitToken, ParticipantAttributes, ParticipantId, RoomId, RoomMetadata};
 use async_trait::async_trait;
+use clowdermeet_protocol::{
+    LivekitToken, ParticipantAttributes, ParticipantId, RoomId, RoomMetadata,
+};
 use livekit_api::access_token::{AccessToken, TokenVerifier, VideoGrants};
 use livekit_api::services::room::{CreateRoomOptions, RoomClient};
 use livekit_api::services::{ServerError, ServerErrorCode, ServiceError};
@@ -194,8 +196,8 @@ impl MediaServer for LiveKit {
 
 #[cfg(test)]
 mod tests {
-    use ai_meet_protocol::Role;
     use base64::Engine;
+    use clowdermeet_protocol::Role;
     use sha2::{Digest, Sha256};
 
     use super::*;

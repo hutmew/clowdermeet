@@ -2,12 +2,14 @@
 
 use std::sync::LazyLock;
 
-use ai_meet_echo_check::measure::{
+use clowdermeet_echo_check::measure::{
     EchoWhileBoth, Findings, RATE, Take, Unmeasurable, Voice, measure,
 };
-use ai_meet_echo_check::script::{FAR_TEXT, NEAR_TEXT, Script};
-use ai_meet_echo_check::simulation::{Canceller, Damage, Echo, Rehearsal, Room, Trouble, rehearse};
-use ai_meet_echo_check::voice::{Pitch, speak};
+use clowdermeet_echo_check::script::{FAR_TEXT, NEAR_TEXT, Script};
+use clowdermeet_echo_check::simulation::{
+    Canceller, Damage, Echo, Rehearsal, Room, Trouble, rehearse,
+};
+use clowdermeet_echo_check::voice::{Pitch, speak};
 
 static VOICES: LazyLock<(Vec<f32>, Vec<f32>)> = LazyLock::new(|| {
     let far = speak(FAR_TEXT, Pitch::Normal).unwrap();

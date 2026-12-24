@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use ai_meet_protocol::{ApiError, ErrorCode, RoomId, SessionToken};
 use axum::Json;
 use axum::extract::FromRequestParts;
 use axum::extract::rejection::JsonRejection;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use clowdermeet_protocol::{ApiError, ErrorCode, RoomId, SessionToken};
 
 use crate::App;
 use crate::store::Member;

@@ -24,6 +24,6 @@ for pieces in "$folder"/*.pieces; do
       gst-launch-1.0 --quiet fdsrc ! tsdemux ! h264parse ! mp4mux ! filesink location="/recording/$1"
     ' - "$file"
   CARGO_TARGET_DIR="$root/target/recorder" cargo run --quiet --locked --manifest-path "$root/Cargo.toml" \
-    -p ai-meet-recorder --bin finish-video -- "$folder" "$file" >&2
+    -p clowdermeet-recorder --bin finish-video -- "$folder" "$file" >&2
   echo "$folder/$file"
 done

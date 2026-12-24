@@ -1,4 +1,4 @@
-use ai_meet_protocol::{RecordingId, RecordingSummary, RoomId, UnixMillis};
+use clowdermeet_protocol::{RecordingId, RecordingSummary, RoomId, UnixMillis};
 use sqlx::types::Json;
 
 use super::{Store, from_text, to_text};
@@ -17,7 +17,7 @@ type Row = (
     i64,
     i64,
     bool,
-    Json<Vec<ai_meet_protocol::RecordingFile>>,
+    Json<Vec<clowdermeet_protocol::RecordingFile>>,
 );
 
 fn recorded(row: Row) -> sqlx::Result<Recorded> {

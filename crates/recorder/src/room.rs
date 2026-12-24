@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
 
-use ai_meet_protocol::{LivekitToken, ParticipantId, RecordingManifest};
+use clowdermeet_protocol::{LivekitToken, ParticipantId, RecordingManifest};
 use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions};
@@ -330,7 +330,7 @@ async fn read_buffer(track: &RemoteAudioTrack) -> Option<BufferReading> {
 
 #[cfg(test)]
 mod tests {
-    use ai_meet_protocol::{RecordingId, RoomId, UnixMillis};
+    use clowdermeet_protocol::{RecordingId, RoomId, UnixMillis};
     use livekit::SimulateScenario;
     use tokio::time::sleep;
 

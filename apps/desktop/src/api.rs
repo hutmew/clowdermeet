@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use ai_meet_protocol::{
+use clowdermeet_protocol::{
     ApiError, ErrorCode, InviteInfo, InviteToken, JoinRequest, JoinResponse, RecordingMode,
     RecordingState, RoomId, SessionToken, StartRecordingRequest, UnixMillis,
 };

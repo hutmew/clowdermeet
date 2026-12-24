@@ -1,6 +1,6 @@
 //! Types shared by the server, the recorder, the desktop app and the web client.
 //!
-//! Rust is the source. `cargo run -p ai-meet-protocol --bin generate-ts` writes the TypeScript
+//! Rust is the source. `cargo run -p clowdermeet-protocol --bin generate-ts` writes the TypeScript
 //! version to `apps/web/src/generated/protocol.ts`.
 //!
 //! # Routes

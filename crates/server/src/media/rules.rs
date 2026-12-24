@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use ai_meet_protocol::{RecordingMode, RecordingState, UnixMillis};
+use clowdermeet_protocol::{RecordingMode, RecordingState, UnixMillis};
 
 use super::backends::VideoStatus;
 

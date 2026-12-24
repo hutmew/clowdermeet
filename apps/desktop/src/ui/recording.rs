@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use ai_meet_protocol::{FailureReason, RecordingMode, RecordingState, Role, UnixMillis};
+use clowdermeet_protocol::{FailureReason, RecordingMode, RecordingState, Role, UnixMillis};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, h_flex};

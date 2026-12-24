@@ -1,8 +1,8 @@
 //! Compares two ways to keep the far voice out of the microphone: WebRTC, which the desktop app uses
 //! now, and the voice processing of macOS.
 //!
-//!     cargo run --release -p ai-meet-echo-check
-//!     cargo run --release -p ai-meet-echo-check -- --devices
+//!     cargo run --release -p clowdermeet-echo-check
+//!     cargo run --release -p clowdermeet-echo-check -- --devices
 //!
 //! The first form touches no audio device. It checks the measuring itself in a simulated room. The
 //! second one is for a person: it plays a voice on the speakers and records the microphone.
@@ -12,18 +12,18 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use ai_meet_echo_check::call::{Call, Missing, Way};
-use ai_meet_echo_check::devices::{Device, Direction, InputVolume, check_rate};
-use ai_meet_echo_check::measure::{EchoWhileBoth, Findings, Take, measure};
-use ai_meet_echo_check::report::{compare, describe};
-use ai_meet_echo_check::script::{FAR_TEXT, NEAR_TEXT, Script, Stage};
-use ai_meet_echo_check::simulation::{Canceller, Damage, Echo, Room, Trouble, rehearse};
-use ai_meet_echo_check::voice::{Pitch, speak, write};
 use anyhow::{Context as _, Result, bail, ensure};
+use clowdermeet_echo_check::call::{Call, Missing, Way};
+use clowdermeet_echo_check::devices::{Device, Direction, InputVolume, check_rate};
+use clowdermeet_echo_check::measure::{EchoWhileBoth, Findings, Take, measure};
+use clowdermeet_echo_check::report::{compare, describe};
+use clowdermeet_echo_check::script::{FAR_TEXT, NEAR_TEXT, Script, Stage};
+use clowdermeet_echo_check::simulation::{Canceller, Damage, Echo, Room, Trouble, rehearse};
+use clowdermeet_echo_check::voice::{Pitch, speak, write};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until};
 
-const USAGE: &str = "使い方: ai-meet-echo-check [--devices]
+const USAGE: &str = "使い方: clowdermeet-echo-check [--devices]
   何も付けない  音声機器を使わずに、測り方そのものを検査します。
   --devices     実際のスピーカーとマイクで測ります。人が一度だけ実行します。約2分半。";
 

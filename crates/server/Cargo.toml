@@ -1,13 +1,13 @@
 [package]
-name = "ai-meet-server"
+name = "clowdermeet-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-ai-meet-protocol.workspace = true
-ai-meet-recorder.workspace = true
+clowdermeet-protocol.workspace = true
+clowdermeet-recorder.workspace = true
 anyhow.workspace = true
 async-trait = "0.1"
 axum.workspace = true

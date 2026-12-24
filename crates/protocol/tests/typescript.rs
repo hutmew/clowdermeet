@@ -4,7 +4,7 @@ use std::path::Path;
 #[test]
 fn checked_in_typescript_is_current() {
     let fresh = tempfile::tempdir().unwrap();
-    ai_meet_protocol::typescript::export(fresh.path()).unwrap();
+    clowdermeet_protocol::typescript::export(fresh.path()).unwrap();
 
     let checked_in =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/src/generated/protocol.ts");

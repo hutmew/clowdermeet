@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use ai_meet_protocol::*;
+use clowdermeet_protocol::*;
 
 use super::live::sound::{SAMPLE_RATE, random, read_wav};
 

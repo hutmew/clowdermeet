@@ -1,5 +1,5 @@
 {
-  "name": "ai-meet",
+  "name": "clowdermeet",
   "private": true,
   "packageManager": "pnpm@12.18.0",
   "engines": {
@@ -9,7 +9,7 @@
     "stack:up": "./scripts/up.sh",
     "stack:down": "./scripts/down.sh",
     "stack:check": "node scripts/check.mjs",
-    "generate:types": "cargo run --package ai-meet-protocol --bin generate-ts",
-    "dev:web": "pnpm --filter @ai-meet/web dev"
+    "generate:types": "cargo run --package clowdermeet-protocol --bin generate-ts",
+    "dev:web": "pnpm --filter @clowdermeet/web dev"
   }
 }

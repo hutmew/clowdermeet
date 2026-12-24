@@ -13,7 +13,7 @@ export type Stay = Choices & {
   session: SessionToken;
 };
 
-const key = "ai-meet:stay";
+const key = "clowdermeet:stay";
 
 /**
  * Whoever was away for longer has to join again. Browsers also restore tabs of last week, and that must not
@@ -69,7 +69,7 @@ export function claim(participant: ParticipantId): Promise<boolean> {
       // A moment for the page before a reload to be gone.
       const options = { signal: AbortSignal.timeout(1000) };
       navigator.locks
-        .request(`ai-meet:${participant}`, options, () => {
+        .request(`clowdermeet:${participant}`, options, () => {
           resolve(true);
           return new Promise(() => {});
         })

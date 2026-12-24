@@ -1,5 +1,5 @@
 {
-  "name": "@ai-meet/web",
+  "name": "@clowdermeet/web",
   "private": true,
   "type": "module",
   "scripts": {

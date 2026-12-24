@@ -8,7 +8,7 @@ pub mod synthetic;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ai_meet_protocol::{ParticipantId, RecordingState, Role};
+use clowdermeet_protocol::{ParticipantId, RecordingState, Role};
 use tokio::sync::{mpsc, watch};
 
 pub use livekit::connect;

@@ -20,7 +20,7 @@ async function twirp(method, grant) {
 function containersHealthy() {
   const output = execFileSync(
     "docker",
-    ["ps", "--filter", "label=com.docker.compose.project=ai-meet-dev", "--format", "{{.Label \"com.docker.compose.service\"}} {{.Status}}"],
+    ["ps", "--filter", "label=com.docker.compose.project=clowdermeet-dev", "--format", "{{.Label \"com.docker.compose.service\"}} {{.Status}}"],
     { encoding: "utf8" },
   );
   const lines = output.trim().split("\n");

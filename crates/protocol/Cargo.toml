@@ -1,5 +1,5 @@
 [package]
-name = "ai-meet-protocol"
+name = "clowdermeet-protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

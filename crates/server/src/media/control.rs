@@ -10,16 +10,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use ai_meet_protocol::{
+use anyhow::Context;
+use clowdermeet_protocol::{
     CompositeVideo, FailureReason, RecordedVideo, RecordingAccess, RecordingClock, RecordingId,
     RecordingManifest, RecordingMode, RecordingState, RecordingSummary, RoomId, RoomMetadata,
     UnixMillis,
 };
-use ai_meet_recorder::{
+use clowdermeet_recorder::{
     RecorderConfig, RecorderError, finish_video, finished_name, read_manifest, recover,
     rescued_name, write_manifest,
 };
-use anyhow::Context;
 use tokio::sync::Notify;
 use tokio::task::JoinError;
 use tracing::{error, warn};

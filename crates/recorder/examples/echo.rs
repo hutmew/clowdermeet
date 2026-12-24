@@ -1,6 +1,6 @@
 //! Measures the echo canceller that ships with the livekit crate, without any audio hardware.
 //!
-//!     cargo run -p ai-meet-recorder --example echo -- [folder to write WAV files to]
+//!     cargo run -p clowdermeet-recorder --example echo -- [folder to write WAV files to]
 //!
 //! A synthetic far voice is played into a synthetic room. The microphone picks up its echo and a
 //! synthetic near voice. For each room: only the far voice for 20 s, both for 20 s, only the near

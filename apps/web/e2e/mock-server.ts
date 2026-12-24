@@ -259,7 +259,7 @@ export class MockServer {
     });
     response.setHeader(
       "set-cookie",
-      `ai-meet-${room.id}-${role}=${sessionToken}; Path=/api/recordings; HttpOnly; SameSite=Strict`,
+      `clowdermeet-${room.id}-${role}=${sessionToken}; Path=/api/recordings; HttpOnly; SameSite=Strict`,
     );
     this.send(response, 200, {
       room_id: room.id,
@@ -276,7 +276,7 @@ export class MockServer {
 
   /** By the cookie alone, as a player or a download link asks, and in byte ranges. */
   private recordingFile(request: IncomingMessage, response: ServerResponse, key: string) {
-    const members = [...(request.headers.cookie ?? "").matchAll(/ai-meet-[^=]+=([^;]+)/g)].flatMap(
+    const members = [...(request.headers.cookie ?? "").matchAll(/clowdermeet-[^=]+=([^;]+)/g)].flatMap(
       ([, token]) => this.sessions.get(token!) ?? [],
     );
     const range = request.headers.range;

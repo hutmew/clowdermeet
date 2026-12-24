@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ai_meet_protocol::{
+use clowdermeet_protocol::{
     AudioTrack, Gap, ParticipantId, RecordingId, RecordingManifest, RoomId, UnixMillis,
 };
 

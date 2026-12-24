@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ai_meet_protocol::*;
-use ai_meet_server::media::backends::{MediaServer, Recorder};
-use ai_meet_server::media::egress::Egress;
-use ai_meet_server::media::livekit::LiveKit;
-use ai_meet_server::{App, Config, Store, Timing, serve};
+use clowdermeet_protocol::*;
+use clowdermeet_server::media::backends::{MediaServer, Recorder};
+use clowdermeet_server::media::egress::Egress;
+use clowdermeet_server::media::livekit::LiveKit;
+use clowdermeet_server::{App, Config, Store, Timing, serve};
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::*;
 use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};

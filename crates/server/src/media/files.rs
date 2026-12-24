@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use ai_meet_protocol::{RecordingFile, RecordingFileKind, RecordingManifest};
+use clowdermeet_protocol::{RecordingFile, RecordingFileKind, RecordingManifest};
 use tracing::error;
 
 const MANIFEST_FILE: &str = "manifest.json";

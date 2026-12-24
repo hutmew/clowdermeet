@@ -21,7 +21,7 @@ const RUN: &str = "docker-entrypoint.sh postgres -c fsync=off -c synchronous_com
     -c full_page_writes=off -c max_connections=1000 >/dev/null 2>&1 & cat; kill -INT $!; wait";
 
 static POSTGRES: LazyLock<Postgres> = LazyLock::new(|| {
-    let name = format!("ai-meet-test-{}", std::process::id());
+    let name = format!("clowdermeet-test-{}", std::process::id());
     let container = Command::new("docker")
         .args(["run", "--rm", "--interactive", "--pull", "never"])
         .args(["--name", &name, "--publish", "127.0.0.1::5432"])
