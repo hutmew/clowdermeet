@@ -24,8 +24,9 @@ function longestStandstill(page: Page, ms: number): Promise<number> {
 }
 
 const relay = new Relay();
+const brokenWay = new Relay();
 const longWay = new Relay({ delayMs: 150, loseOneIn: 50 });
-test.afterAll(() => [relay, longWay].forEach((each) => each.close()));
+test.afterAll(() => [relay, brokenWay, longWay].forEach((each) => each.close()));
 /** infra/compose.yaml gives the media this port. */
 const mediaPort = Number(new URL(LIVEKIT_URL).port) + 2;
 
@@ -101,6 +102,59 @@ test("a camera whose pictures are held back is asked for again", async ({ person
   await recorder.evaluate(() => Object.assign(window, { holdBack: true }));
   await recorder.waitForTimeout(3000);
   expect(await longestStandstill(recorder, 1000)).toBeLessThan(500);
+});
+
+test("a camera that was away begins anew and shows its last picture until then", async ({ person, mock }) => {
+  const [host, recorder] = [await person(), await person()];
+  const links = await createRoom(host);
+  await join(host, links.host, "司会", true);
+  const counts = await count(recorder);
+  await brokenWay.takeOver(recorder, mediaPort);
+  await open(recorder, mock.lastRoomId);
+  await recorder.waitForTimeout(2000);
+  const before = await counts();
+  const withoutPicture = recorder.locator(".tile").evaluate(async (tile) => {
+    let frames = 0;
+    for (const end = performance.now() + 8000; performance.now() < end; ) {
+      await new Promise((next) => requestAnimationFrame(next));
+      // The new one is under the old one until it has a picture. The media server ends a track with 8 x 8 black ones.
+      const shown = [...tile.querySelectorAll("canvas")].at(-1);
+      if (!tile.classList.contains("live") || !shown || shown.width === 8) frames++;
+    }
+    return frames;
+  });
+  // For about two seconds.
+  brokenWay.losePictures(45);
+  expect(await withoutPicture).toBe(0);
+  expect((await counts()).tracks).toBe(before.tracks + 1);
+  expect(await longestStandstill(recorder, 1000)).toBeLessThan(500);
+});
+
+test("a camera that gives a picture only now and then is left alone", async ({ person, mock }) => {
+  const [host, recorder] = [await person(), await person()];
+  await host.addInitScript(() => {
+    const { mediaDevices } = navigator;
+    const { getUserMedia } = mediaDevices;
+    mediaDevices.getUserMedia = async (wanted) => {
+      if (!wanted?.video) return getUserMedia.call(mediaDevices, wanted);
+      const canvas = Object.assign(document.createElement("canvas"), { width: 1280, height: 720 });
+      const draw = canvas.getContext("2d")!;
+      let picture = 0;
+      setInterval(() => {
+        draw.fillStyle = picture++ % 2 ? "#2a6" : "#26a";
+        draw.fillRect(0, 0, 1280, 720);
+      }, 1400);
+      return canvas.captureStream();
+    };
+  });
+  const links = await createRoom(host);
+  await join(host, links.host, "司会", true);
+  const counts = await count(recorder);
+  await open(recorder, mock.lastRoomId);
+  await expect(recorder.locator(".tile")).toHaveClass(/live/);
+  const before = await counts();
+  await recorder.waitForTimeout(15_000);
+  expect((await counts()).tracks).toBe(before.tracks);
 });
 
 test("a shared screen that rarely changes is left alone", async ({ person, mock }) => {

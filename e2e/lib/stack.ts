@@ -4,7 +4,7 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { createWriteStream, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, createWriteStream, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -85,7 +85,7 @@ async function removeAbandoned() {
 }
 
 export class Stack {
-  /** Everything that a run writes. Removed at the end unless KEEP is set. */
+  /** Everything that a run writes. Removed at the end unless KEEP is set. Only this user can open it. */
   readonly folder: string;
   readonly recordings: string;
   server: ChildProcess | null = null;
@@ -210,6 +210,17 @@ export class Stack {
     await up;
   }
 
+  /** These logs are kept as they are. A token in them opens nothing once the stack is gone. */
+  private keepLogs(service: Service) {
+    const log = openSync(join(this.folder, `${service}.log`), "w");
+    execFileSync("docker", [...composeArguments, "logs", "--no-log-prefix", service], {
+      input: this.compose,
+      env: this.env,
+      stdio: ["pipe", log, log],
+    });
+    closeSync(log);
+  }
+
   private composeDown() {
     execFileSync("docker", [...composeArguments, "down", "--volumes", "--timeout", "2"], {
       input: this.compose,
@@ -273,7 +284,11 @@ export class Stack {
   private stopNow() {
     process.off("exit", this.atExit);
     for (const child of this.children) child.kill("SIGKILL");
-    if (this.claim) this.composeDown();
+    try {
+      if (this.claim && process.env.KEEP) for (const service of ["livekit", "egress"] as const) this.keepLogs(service);
+    } finally {
+      if (this.claim) this.composeDown();
+    }
     this.claim?.close();
     if (process.env.KEEP) console.log(`kept ${this.folder}`);
     else rmSync(this.folder, { recursive: true, force: true });

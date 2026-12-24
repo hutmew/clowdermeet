@@ -8,8 +8,9 @@
 #   scripts/e2e.sh failure   about 5 minutes. LiveKit, Egress, the network and the pictures of one person and our
 #                            own server break during a recording
 #
-# KEEP=1 keeps the recordings, logs and pictures and prints where they are. E2E_PORT=29000 takes ports from
-# there on.
+# KEEP=1 keeps the recordings, pictures and logs, also those of LiveKit and Egress, and prints where they are.
+# Only you can open that folder. The logs can have invites and tokens in them, which open nothing after the run.
+# E2E_PORT=29000 takes ports from there on.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

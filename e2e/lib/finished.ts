@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { Files } from "./meeting.ts";
 import type { WebPerson } from "./people.ts";
 import { lateness, median, sameness, Sound, type Voice } from "./sound.ts";
-import { readTracks, shown, watch } from "./video.ts";
+import { readTracks, shown, watch, type Picture } from "./video.ts";
 
 export const say = (text: string) => console.log(`    ${text}`);
 export const round = (value: number) => Math.round(value * 10) / 10;
@@ -22,6 +22,11 @@ function delays(sound: Sound, zeroMs: number, voice: Voice, from: number, to: nu
   return found.filter(({ likeness }) => likeness > 0.5);
 }
 
+/** The piece whose middle is nearest to a second. */
+function nearest(pieces: ReturnType<typeof delays>, second: number) {
+  return pieces.reduce((a, b) => (Math.abs(b.at + 2 - second) < Math.abs(a.at + 2 - second) ? b : a));
+}
+
 /** Checks that every word between two seconds is there, near the time at which it was said. */
 export function talkIsRight(what: string, sound: Sound, zeroMs: number, voice: Voice, from: number, to: number) {
   const pieces = delays(sound, zeroMs, voice, from, to);
@@ -29,8 +34,7 @@ export function talkIsRight(what: string, sound: Sound, zeroMs: number, voice: V
   const late = pieces.map(({ ms }) => ms).toSorted((a, b) => a - b);
   const words = voice.said.filter((word) => word.from > zeroMs + from * 1000 && word.to < zeroMs + to * 1000);
   const missing = words.filter((word) => {
-    const begin = (word.from - zeroMs) / 1000;
-    const near = pieces.reduce((a, b) => (Math.abs(b.at + 2 - begin) < Math.abs(a.at + 2 - begin) ? b : a));
+    const near = nearest(pieces, (word.from - zeroMs) / 1000);
     const [first, last] = [word.from - 50, word.to + 50].map((ms) => (ms - zeroMs + near.ms) / 1000);
     return Math.max(...sound.loudness(voice.hertz, Math.max(0, first!), last!)) < word.gain / 2;
   });
@@ -43,6 +47,28 @@ export function talkIsRight(what: string, sound: Sound, zeroMs: number, voice: V
   const at = missing.map((word) => Math.round(word.from - zeroMs) / 1000);
   assert.deepEqual(at, [], `${what}: words at these seconds are missing`);
   assert.ok(late[0]! > -150 && late.at(-1)! < 150, `${what} is not where it was said`);
+}
+
+/**
+ * How much later than the sound of the own file the pictures of somebody are, for each second in which that person
+ * was there. The words go on when somebody has left, and what the file does not have can be like a wrong place in it.
+ */
+export function apart(
+  { name, look, drawn, hertz, said }: Pick<WebPerson, "name" | "look" | "drawn" | "hertz" | "said">,
+  { sound, zeroMs }: { sound: Sound; zeroMs: number },
+  { pictures, begins }: { pictures: Picture[]; begins: number },
+  from: number,
+  to: number,
+): number[] {
+  const heard = delays(sound, zeroMs, { hertz, said }, from, Math.min(to, sound.end));
+  assert.ok(heard.length > 0, `${name}: nothing is like what was said`);
+  const found: number[] = [];
+  for (let at = from; at < to - 0.2; at++) {
+    const [first, last] = [at - begins, Math.min(to, at + 1) - begins];
+    const { lateMs } = shown(pictures, look.colour, zeroMs + begins * 1000, first, last, drawn);
+    found.push(lateMs - nearest(heard, at + 0.5).ms);
+  }
+  return found;
 }
 
 /** Somebody with a camera, and the seconds of the audio files in which they were in the room for certain. */
@@ -70,25 +96,17 @@ export async function videoIsRight(files: Files, n: number, people: Seen[]) {
   assert.equal(pictures.length, video.samples.length, "every picture can be decoded");
   assert.ok(Math.abs(pictures.length / video.seconds - 30) < 0.5, `${pictures.length} pictures`);
   const zero = files.manifest.started_at + begins * 1000;
-  for (const { person, from = begins, to = begins + video.seconds } of people) {
-    const seen = (begin: number, end: number) =>
-      shown(pictures, person.look.colour, zero, begin - begins, end - begins, person.drawn);
-    const { sound } = files.only(person.name);
-    const heard = delays(sound, files.manifest.started_at, person, Math.max(0, from - 4), Math.min(to + 4, sound.end));
-    const usual = median(heard.map(({ ms }) => ms));
-    // How much later than the sound the pictures are, for each second.
-    const apart: number[] = [];
-    for (let at = Math.max(from, begins); at < to - 0.2; at++) {
-      const near = heard.find((piece) => at >= piece.at + 1 && at < piece.at + 3);
-      apart.push(seen(at, Math.min(to, at + 1)).lateMs - (near?.ms ?? usual));
-    }
-    const whole = seen(Math.max(from, begins), to);
-    const most = apart.reduce((a, b) => (Math.abs(b) > Math.abs(a) ? b : a), 0);
+  for (const { person, from: since = begins, to = begins + video.seconds } of people) {
+    const from = Math.max(since, begins);
+    const own = { sound: files.only(person.name).sound, zeroMs: files.manifest.started_at };
+    const late = apart(person, own, { pictures, begins }, from, to);
+    const whole = shown(pictures, person.look.colour, zero, from - begins, to - begins, person.drawn);
+    const most = late.reduce((a, b) => (Math.abs(b) > Math.abs(a) ? b : a), 0);
     say(
       `${person.name} is in ${round(whole.readable * 100)} % of the pictures and still for at most ` +
         `${round(whole.frozenMs)} ms, ${round(whole.lost * 100)} % of the camera's pictures are lost. Pictures are ` +
-        `later than the sound by ${round(median(apart))} ms, in the first second by ${round(apart[0]!)}, in the last by ` +
-        `${round(apart.at(-1)!)}, at most by ${round(most)}`,
+        `later than the sound by ${round(median(late))} ms, in the first second by ${round(late[0]!)}, in the last by ` +
+        `${round(late.at(-1)!)}, at most by ${round(most)}`,
     );
     assert.ok(whole.readable > 0.97, `${person.name} is shown`);
     // The media server sometimes cuts a picture off. The recorded page usually gets over it in 350 to 450 ms, see
@@ -97,7 +115,7 @@ export async function videoIsRight(files: Files, n: number, people: Seen[]) {
     // Up to a third is lost while a picture grows to its full size, which only says something about long videos.
     if (to - from > 60) assert.ok(whole.lost < 0.35, `${person.name} moves smoothly`);
     // Sound that never gets quiet can stay 40 ms early, because the recorder corrects its place in pauses.
-    assert.ok(Math.abs(median(apart)) < 80 && Math.abs(most) < 120, "the pictures belong to the sound");
+    assert.ok(Math.abs(median(late)) < 80 && Math.abs(most) < 120, "the pictures belong to the sound");
   }
   return pictures;
 }

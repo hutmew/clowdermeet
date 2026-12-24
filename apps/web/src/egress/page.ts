@@ -33,6 +33,10 @@ const wholeMs = 700;
  * need one again and again. */
 const askAgainMs = 30_000;
 const subscribeAgainMs = 10_000;
+/** Without a new picture for so long, a camera that moved has lost its network. */
+const goneMs = 1000;
+/** The new track of a camera that is subscribed again has come after so long. */
+const newTrackMs = 2000;
 
 const parameters = new URLSearchParams(window.location.search);
 const token = parameters.get("token") ?? "";
@@ -85,7 +89,10 @@ function place(element: HTMLElement, { x, y, width, height }: Box) {
  * - It leaves out packets of the first picture and never sends them. Chromium waits 3 s before it asks for a
  *   whole picture, one that needs none of those before it. The page asks much sooner.
  * - It sends two pictures with the same time, one after the other. Chromium concludes that the clock of the
- *   camera hardly moves, and holds back all others for up to 3 s because they seem to be far too early. */
+ *   camera hardly moves, and holds back all others for up to 3 s because they seem to be far too early.
+ *
+ * When a camera gets its network back, its first pictures are up to half a second under way. Chromium then lets all
+ * later ones wait too, first for up to 0.4 s more than before and after 5 s often still for 0.1 s. */
 class Picture {
   readonly element = document.createElement("canvas");
   readonly track: RemoteTrack;
@@ -104,6 +111,9 @@ class Picture {
     this.video.muted = true;
     const drawing = this.element.getContext("2d", { alpha: false })!;
     const next = (now: number, { receiveTime, width, height }: VideoFrameCallbackMetadata) => {
+      this.video.requestVideoFrameCallback(next);
+      // The media server ends every track with some black ones.
+      if (width === 8 && height === 8) return;
       if (this.element.width !== width || this.element.height !== height) {
         Object.assign(this.element, { width, height });
       }
@@ -112,10 +122,12 @@ class Picture {
       this.delays.push(now - (receiveTime ?? now) + pictureMs / 2);
       if (this.delays.length > 30) this.delays.shift();
       if (this.last === -Infinity) onFirst();
+      // Some cameras give a picture only now and then, and screens stand still for long.
+      const moved = this.last - this.movingSince > stillMs && track.source === Track.Source.Camera;
+      if (moved && now - this.last > goneMs) onHeldBack();
       if (now - this.last > stillMs) this.movingSince = now;
       this.last = now;
       this.waiting = [];
-      this.video.requestVideoFrameCallback(next);
     };
     this.video.requestVideoFrameCallback(next);
     const port = portOf(track.receiver!);
@@ -195,6 +207,9 @@ class Tile {
     if (publication?.isEnabled) {
       publication.setVideoDimensions({ width: Math.round(box.width), height: Math.round(box.height) });
     }
+    // The last picture stays until the first one of the new track.
+    const comesAgain = this.publication?.isMuted === false && performance.now() - this.subscribedAgainAt < newTrackMs;
+    if (!publication && comesAgain) return;
     this.publication = publication;
     this.use(publication?.track ?? null);
   }

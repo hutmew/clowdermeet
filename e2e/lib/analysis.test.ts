@@ -1,7 +1,7 @@
 // The measurements themselves: each has to notice the fault that it is there for.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { talkIsRight } from "./finished.ts";
+import { apart, talkIsRight } from "./finished.ts";
 import { heardBetween, loudest } from "./meeting.ts";
 import { countCorners, fullTime, phrase, phraseMs, type Colour } from "./signal.ts";
 import { lateness, sameness, Sound } from "./sound.ts";
@@ -128,6 +128,18 @@ describe("pictures", () => {
     near(shown(video((n) => (n > 100 && n < 160 ? 100 : n)), "red", zero, 0, 11, drawn).frozenMs, 59_000 / 30, 1);
     near(shown(video((n) => (n % 4 ? n : null)), "red", zero, 0, 11, drawn).readable, 0.75, 0.01);
     assert.equal(shown(video((n) => n), "blue", zero, 0, 11, drawn).readable, 0);
+  });
+
+  it("belong to the sound until somebody leaves, or are late", () => {
+    // What this voice says at these seconds is like something else that it said if the time after leaving counts too.
+    const left = 9.25;
+    const person = { name: "somebody", look: { hertz: 840, colour: "red" as const }, drawn, ...voice(840) };
+    const own = { sound: record([{ hertz: 840, to: left }], 14), zeroMs: zero };
+    const good = apart(person, own, { pictures: video((n) => n), begins: 0 }, 1, left);
+    assert.equal(good.length, 9);
+    for (const ms of good) near(ms, 55, 6);
+    const late = apart(person, own, { pictures: video((n) => (n < 240 ? n : n - 9)), begins: 0 }, 1, left);
+    late.forEach((ms, n) => near(ms, n < 7 ? 55 : 355, 6));
   });
 
   it("have four corners for each camera, unless they are cut", () => {
