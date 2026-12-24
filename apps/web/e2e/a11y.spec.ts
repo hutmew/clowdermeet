@@ -39,6 +39,21 @@ test("no automatically detectable accessibility violations", async ({ person }) 
   await check(host, "7-narrow");
 });
 
+test("nor while nobody hears somebody who does not know why", async ({ person }) => {
+  const host = await person();
+  const links = await createRoom(host);
+  await host.context().addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      throw new DOMException("Permission denied", "NotAllowedError");
+    };
+  });
+  await join(host, links.host, "司会");
+  await expect(host.getByRole("button", { name: "もう一度試す" })).toBeVisible();
+  await check(host, "12-not-heard");
+  await host.setViewportSize({ width: 390, height: 800 });
+  await check(host, "13-not-heard-narrow");
+});
+
 test("nor on the screens for coming back, for guests, for co-hosts and without an invite", async ({ person, mock }) => {
   const host = await person();
   const coHost = await person();

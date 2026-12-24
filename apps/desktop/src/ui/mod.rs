@@ -2,6 +2,7 @@
 
 mod clause;
 pub mod lobby;
+pub mod menu;
 pub mod recording;
 pub mod room;
 mod video;

@@ -24,7 +24,7 @@ type Phase =
   | { kind: "prejoin"; joining: boolean; error: string | null }
   /** Coming back as the participant this tab was. */
   | { kind: "returning"; stay: Stay }
-  | { kind: "call"; join: JoinResponse; session: CallSession; joinProblems: Promise<string[]> }
+  | { kind: "call"; join: JoinResponse; session: CallSession; joinProblem: Promise<string | null> }
   | { kind: "ended"; join: JoinResponse; reason: EndReason };
 
 const prejoin = (error: string | null = null): Phase => ({ kind: "prejoin", joining: false, error });
@@ -59,7 +59,7 @@ export function JoinPage({ invite }: { invite: string }) {
   function showCall(join: JoinResponse, session: CallSession, choices: Choices) {
     // Not awaited: the person is in the room from here on and needs its controls and its recording
     // notice, however long the browser's permission prompt stays unanswered.
-    setPhase({ kind: "call", join, session, joinProblems: turnOn(session, choices) });
+    setPhase({ kind: "call", join, session, joinProblem: turnOn(session, choices) });
   }
 
   async function enter({ displayName, ...choices }: JoinChoices) {
@@ -119,7 +119,7 @@ export function JoinPage({ invite }: { invite: string }) {
         <CallView
           join={phase.join}
           session={phase.session}
-          joinProblems={phase.joinProblems}
+          joinProblem={phase.joinProblem}
           onEnded={(reason) => ended(phase.join, reason)}
         />
       );
@@ -130,20 +130,16 @@ export function JoinPage({ invite }: { invite: string }) {
   }
 }
 
-/** Turns on what was asked for and says what could not be. */
-async function turnOn(session: CallSession, choices: Choices): Promise<string[]> {
-  const problems: string[] = [];
-  if (choices.microphone) {
-    const failure = await session.setMicrophone(true);
-    if (failure) problems.push(mediaMessage("microphone", failure));
-  }
-  if (choices.camera) {
-    const failure = await session.setCamera(true);
-    if (failure) problems.push(mediaMessage("camera", failure));
-  }
+/**
+ * Turns on what was asked for and says what is wrong with the camera. Neither waits for the other, because the
+ * browser may ask the person about each. The session itself goes on telling about the microphone.
+ */
+async function turnOn(session: CallSession, { microphone, camera }: Choices): Promise<string | null> {
+  session.setMicrophone(microphone);
+  const failure = camera ? await session.setCamera(true) : null;
   // After a reload nobody has pressed anything yet. Some browsers let a page play once it records.
   await session.startAudio();
-  return problems;
+  return failure && mediaMessage("camera", failure);
 }
 
 type ReturningProps = {

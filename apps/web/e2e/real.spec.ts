@@ -3,7 +3,7 @@
 import { stat } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
 import type { RecordingManifest } from "../src/generated/protocol";
-import { createRoom, expectPlaying, join, newPage } from "./fixtures";
+import { createRoom, expectPlaying, join, newPage, voiceOf } from "./fixtures";
 
 /** Three in the room, each with their role, and no recorder among them. */
 async function expectRoles(page: Page) {
@@ -44,7 +44,7 @@ test("real server: record, come back after a reload, share, play, seek and save"
   // The same participant again, without being asked for a name.
   await guest.reload();
   await expect(guest.getByTestId("recording-notice")).toContainText("録音中", { timeout: 30_000 });
-  await expect(guest.getByRole("button", { name: "ミュートする" })).toBeVisible();
+  await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   await expect(guest.getByRole("button", { name: "カメラを切る" })).toBeVisible();
   await expectPlaying(host, "ゲスト太郎の映像");
   await expectRoles(host);

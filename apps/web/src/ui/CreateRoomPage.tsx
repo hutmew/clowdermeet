@@ -4,6 +4,7 @@ import type { CreateRoomResponse, RecordingAccess } from "../generated/protocol"
 import { apiMessage, roleName } from "../logic/messages";
 import { AccessChoice } from "./AccessChoice";
 import { useFocusOnMount } from "./hooks";
+import { SourceLink } from "./SourceLink";
 
 // Kept for this tab only, so that a reload does not lose the host link.
 const storageKey = "clowdermeet:created-room";
@@ -137,6 +138,7 @@ function CreateForm({ onCreated }: { onCreated: (created: Created) => void }) {
           {busy ? "作成しています" : "作成してリンクを発行"}
         </button>
       </form>
+      <SourceLink />
     </main>
   );
 }
@@ -167,6 +169,7 @@ function Invites({ created, onReset }: { created: Created; onReset: () => void }
           別のミーティングを作成
         </button>
       </div>
+      <SourceLink />
     </main>
   );
 }

@@ -2,19 +2,24 @@
 import {
   ConnectionError,
   ConnectionErrorReason,
+  ConnectionState,
   DisconnectReason,
   MediaDeviceFailure,
   Room,
   RoomEvent,
   Track,
+  TrackEvent,
   VideoPreset,
   VideoPresets,
   createLocalVideoTrack,
+  type LocalAudioTrack,
   type Participant,
 } from "livekit-client";
 import type { ParticipantAttributes, Role } from "./generated/protocol";
 
 export type MediaFailure = "denied" | "not_found" | "in_use" | "other";
+/** Why nobody hears somebody whose microphone is meant to be on. Undecided: the browser is asking the person. */
+export type MicrophoneProblem = MediaFailure | "undecided";
 export type ConnectFailure = "unreachable" | "rejected" | "other";
 export type EndReason = "left" | "duplicate" | "removed" | "room_closed" | "lost";
 export type DeviceKind = "audioinput" | "audiooutput" | "videoinput";
@@ -35,7 +40,8 @@ export type Person = {
   isLocal: boolean;
   /** Null for a participant that the server gave no role. */
   role: Role | null;
-  micOn: boolean;
+  /** Absent: sends no sound at all, which is not always on purpose. */
+  voice: "on" | "muted" | "absent";
   speaking: boolean;
 };
 
@@ -52,7 +58,12 @@ export type CallSnapshot = {
   status: CallStatus;
   people: Person[];
   tiles: Tile[];
+  /** What the person wants. */
   micOn: boolean;
+  /** Whether the others can hear it. */
+  micSent: boolean;
+  /** Set until it is sent, or no longer meant to be. */
+  micProblem: MicrophoneProblem | null;
   cameraOn: boolean;
   screenOn: boolean;
   /** The browser refuses to play sound until the user presses something. */
@@ -137,8 +148,174 @@ function endReason(reason: DisconnectReason | undefined): EndReason {
   }
 }
 
+/** A warning that goes away at once would only confuse. */
+const WARN_AFTER_MS = 2000;
+const TRY_AGAIN_AFTER_MS = 3000;
+/** A microphone that we may use normally opens within a second. */
+const GIVE_UP_OPENING_AFTER_MS = 10_000;
+
+const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+
+/** Trying again helps only after the person has done something. */
+export const needsPerson = (problem: MicrophoneProblem | null) => problem === "denied" || problem === "not_found";
+
+/** Whether the browser is waiting for the person to allow the microphone. Also true if it does not tell. */
+async function isAsking(): Promise<boolean> {
+  try {
+    return (await navigator.permissions.query({ name: "microphone" })).state === "prompt";
+  } catch {
+    return true;
+  }
+}
+
+/** Our own microphone. Goes on trying as long as it is meant to be on and nobody hears it. */
+class Microphone {
+  /** What the person wants. */
+  on = false;
+  problem: MicrophoneProblem | null = null;
+  private readonly room: Room;
+  private readonly changed: () => void;
+  /** The one that is sent, or that we are trying to send. */
+  private track: LocalAudioTrack | null = null;
+  private trying = false;
+  private opening = false;
+  private warning: ReturnType<typeof setTimeout> | undefined;
+  private nextTry: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(room: Room, changed: () => void) {
+    this.room = room;
+    this.changed = changed;
+  }
+
+  private get publication() {
+    return this.room.localParticipant.getTrackPublication(Track.Source.Microphone);
+  }
+
+  /** LiveKit also keeps a publication whose device is gone, or gives nothing for a while. */
+  get isSent(): boolean {
+    const track = this.publication?.audioTrack;
+    return !!track && !track.isMuted && !track.isUpstreamPaused && track.mediaStreamTrack.readyState === "live";
+  }
+
+  private get isMissing(): boolean {
+    return this.on && !this.isSent;
+  }
+
+  /** While it is not, people are told about that instead, and LiveKit itself is about to send the track anew. */
+  private get isConnected(): boolean {
+    return this.room.state === ConnectionState.Connected;
+  }
+
+  turn(on: boolean) {
+    if (!on) {
+      this.silence();
+      void this.publication?.mute();
+      return;
+    }
+    this.on = true;
+    if (this.track) this.track.mediaStreamTrack.enabled = true;
+    this.tryNow();
+  }
+
+  /** At once, also for a track that the media server has not taken yet, and without telling anybody. */
+  silence() {
+    this.on = false;
+    if (this.track) this.track.mediaStreamTrack.enabled = false;
+  }
+
+  close() {
+    this.on = false;
+    this.track?.stop();
+  }
+
+  /** Has to be called whenever something may have changed. */
+  tend() {
+    if (!this.on || this.isSent) this.problem = null;
+    if (!this.isMissing || !this.isConnected) {
+      clearTimeout(this.warning);
+      clearTimeout(this.nextTry);
+      this.warning = this.nextTry = undefined;
+      return;
+    }
+    this.warning ??= setTimeout(() => void this.warn(), WARN_AFTER_MS);
+    if (!this.trying && !needsPerson(this.problem)) {
+      this.nextTry ??= setTimeout(() => this.tryNow(), TRY_AGAIN_AFTER_MS);
+    }
+  }
+
+  tryNow() {
+    clearTimeout(this.nextTry);
+    this.nextTry = undefined;
+    if (!this.trying && this.isMissing) void this.attempt();
+  }
+
+  private async attempt() {
+    this.trying = true;
+    try {
+      await this.send();
+    } catch (error) {
+      this.problem = mediaFailure(error);
+    }
+    this.trying = false;
+    this.changed();
+  }
+
+  private async warn() {
+    const problem = this.opening && (await isAsking()) ? "undecided" : "other";
+    if (!this.isMissing) return;
+    this.problem ??= problem;
+    this.changed();
+  }
+
+  private async send() {
+    const us = this.room.localParticipant;
+    const published = this.publication?.audioTrack;
+    if (published?.mediaStreamTrack.readyState === "live") return void (await published.unmute());
+    if (!this.isConnected) return;
+    // First, because some browsers do not open a microphone twice.
+    this.track?.stop();
+    if (published) await us.unpublishTrack(published);
+    const track = await this.open();
+    if (!this.on) return track.stop();
+    this.track = track;
+    try {
+      await us.publishTrack(track);
+    } catch (error) {
+      track.stop();
+      throw error;
+    }
+    // LiveKit does not tell the media server about a mute while it publishes.
+    if (!this.on) await track.mute();
+  }
+
+  /** Waits as long as the browser is asking the person, but not for a device that does not answer. */
+  private async open(): Promise<LocalAudioTrack> {
+    this.opening = true;
+    try {
+      const opened = this.room.localParticipant
+        .createTracks({ audio: true })
+        .then(([track]) => track as LocalAudioTrack);
+      do {
+        const track = await Promise.race([opened, wait(GIVE_UP_OPENING_AFTER_MS)]);
+        if (!track) continue;
+        for (const event of [TrackEvent.Ended, TrackEvent.UpstreamPaused, TrackEvent.UpstreamResumed] as const) {
+          track.on(event, this.changed);
+        }
+        return track;
+      } while (await isAsking());
+      // Nobody would switch it off if it opened later.
+      opened.then((track) => track.stop(), () => {});
+      throw new Error("the microphone does not open");
+    } finally {
+      this.opening = false;
+    }
+  }
+}
+
 export class CallSession {
   private readonly room: Room;
+  private readonly microphone: Microphone;
+  private openingCamera: Promise<void> | null = null;
   private readonly listeners = new Set<() => void>();
   private readonly videos = new WeakMap<Track, VideoHandle>();
   private readonly audioElements = new Map<Track, HTMLMediaElement>();
@@ -163,6 +340,7 @@ export class CallSession {
       },
       audioOutput: { deviceId: devices.audiooutput },
     });
+    this.microphone = new Microphone(this.room, () => this.update());
     this.snapshot = this.read();
     this.listen();
   }
@@ -183,12 +361,9 @@ export class CallSession {
 
   /** The person goes quiet first, so that their last words arrive before the connection is gone. */
   async leave(): Promise<void> {
-    const microphone = this.room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track;
-    if (microphone) {
-      // Silence instead of LiveKit's mute, so that the track goes on flowing meanwhile.
-      microphone.mediaStreamTrack.enabled = false;
-      await new Promise((done) => setTimeout(done, 300));
-    }
+    // Silence instead of LiveKit's mute, so that the track goes on flowing meanwhile.
+    this.microphone.silence();
+    if (this.room.localParticipant.getTrackPublication(Track.Source.Microphone)) await wait(300);
     await this.room.disconnect();
   }
 
@@ -198,20 +373,40 @@ export class CallSession {
     this.update();
   }
 
-  setMicrophone(on: boolean): Promise<MediaFailure | null> {
-    return this.attempt(() => this.room.localParticipant.setMicrophoneEnabled(on));
+  /** Turning it on again tries at once. What comes of it is in the snapshot. */
+  setMicrophone(on: boolean) {
+    this.microphone.turn(on);
+    this.update();
   }
 
   setCamera(on: boolean): Promise<MediaFailure | null> {
-    return this.attempt(() => this.room.localParticipant.setCameraEnabled(on));
+    const us = this.room.localParticipant;
+    return this.attempt(() => {
+      if (!on || us.getTrackPublication(Track.Source.Camera)) return us.setCameraEnabled(on);
+      return (this.openingCamera ??= this.openCamera().finally(() => (this.openingCamera = null)));
+    });
+  }
+
+  /** LiveKit would leave it on for a while if the person has left before the browser opens it. */
+  private async openCamera() {
+    const us = this.room.localParticipant;
+    const [camera] = await us.createTracks({ video: true });
+    if (this.status.kind === "ended") return camera!.stop();
+    await us.publishTrack(camera!).catch((error: unknown) => {
+      camera!.stop();
+      throw error;
+    });
   }
 
   setScreenShare(on: boolean): Promise<MediaFailure | null> {
     return this.attempt(() => this.room.localParticipant.setScreenShareEnabled(on));
   }
 
-  switchDevice(kind: DeviceKind, deviceId: string): Promise<MediaFailure | null> {
-    return this.attempt(() => this.room.switchActiveDevice(kind, deviceId));
+  async switchDevice(kind: DeviceKind, deviceId: string): Promise<MediaFailure | null> {
+    const failure = await this.attempt(() => this.room.switchActiveDevice(kind, deviceId));
+    // Another microphone may work where the last one did not.
+    if (kind === "audioinput") this.microphone.tryNow();
+    return failure;
   }
 
   private async attempt(action: () => Promise<unknown>): Promise<MediaFailure | null> {
@@ -260,6 +455,7 @@ export class CallSession {
       .on(RoomEvent.Disconnected, (reason) => {
         for (const element of this.audioElements.values()) element.remove();
         this.audioElements.clear();
+        this.microphone.close();
         setStatus({ kind: "ended", reason: endReason(reason) });
       })
       .on(RoomEvent.TrackSubscribed, (track) => {
@@ -279,6 +475,7 @@ export class CallSession {
   }
 
   private update() {
+    this.microphone.tend();
     this.snapshot = this.read();
     for (const listener of this.listeners) listener();
   }
@@ -293,6 +490,15 @@ export class CallSession {
       this.videos.set(track, handle);
     }
     return handle;
+  }
+
+  private voiceOf(participant: Participant): Person["voice"] {
+    if (participant === this.room.localParticipant) {
+      if (this.microphone.isSent) return "on";
+      return this.microphone.on ? "absent" : "muted";
+    }
+    if (participant.isMicrophoneEnabled) return "on";
+    return participant.getTrackPublication(Track.Source.Microphone) ? "muted" : "absent";
   }
 
   private read(): CallSnapshot {
@@ -311,7 +517,7 @@ export class CallSession {
         name,
         isLocal,
         role: roleOf(participant),
-        micOn: participant.isMicrophoneEnabled,
+        voice: this.voiceOf(participant),
         speaking,
       });
       const video = this.videoOf(participant, Track.Source.Camera);
@@ -333,7 +539,9 @@ export class CallSession {
       status: this.status,
       people,
       tiles: [...screens, ...cameras],
-      micOn: local.isMicrophoneEnabled,
+      micOn: this.microphone.on,
+      micSent: this.microphone.isSent,
+      micProblem: this.status.kind === "connected" ? this.microphone.problem : null,
       cameraOn: local.isCameraEnabled,
       screenOn: local.isScreenShareEnabled,
       audioBlocked: !this.room.canPlaybackAudio,

@@ -87,6 +87,8 @@ export class MockServer {
   private readonly sessions = new Map<string, Member>();
   private readonly http = createServer((q, s) => void this.handle(q, s).catch((e) => this.fail(s, e)));
   private readonly sockets = new Set<Socket>();
+  /** From each client to the media server. */
+  private readonly ways = new Map<Socket, Socket>();
   private signalOpen = true;
   private readonly proxy = createTcpServer((client) => {
     if (!this.signalOpen) return void client.destroy();
@@ -96,9 +98,13 @@ export class MockServer {
       socket.on("close", () => this.sockets.delete(socket));
       socket.on("error", () => socket.destroy());
     }
-    client.on("close", () => upstream.destroy());
+    client.on("close", () => {
+      this.ways.delete(client);
+      upstream.destroy();
+    });
     upstream.on("close", () => client.destroy());
     client.pipe(upstream).pipe(client);
+    this.ways.set(client, upstream);
   });
 
   livekitUrl = LIVEKIT_URL;
@@ -145,6 +151,14 @@ export class MockServer {
   setSignal(open: boolean) {
     this.signalOpen = open;
     if (!open) for (const socket of this.sockets) socket.destroy();
+  }
+
+  /** Holds back what those clients say to the media server. What it says still arrives. */
+  holdSignal(held: boolean) {
+    for (const [client, upstream] of this.ways) {
+      if (held) client.unpipe(upstream);
+      else client.pipe(upstream);
+    }
   }
 
   /** Who is in the media room now, without the video jobs. */

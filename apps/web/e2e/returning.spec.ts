@@ -1,6 +1,6 @@
 // Coming back after a reload or a lost connection, and leaving on purpose.
 import type { Page } from "@playwright/test";
-import { expect, createRoom, expectPlaying, join, test } from "./fixtures";
+import { expect, createRoom, expectPlaying, join, test, voiceOf } from "./fixtures";
 import { SIGNAL_PROXY_PORT } from "./ports";
 
 const people = (page: Page, count: number) => page.getByRole("region", { name: `参加者（${count}人）` });
@@ -41,7 +41,7 @@ test("a reload brings back the same participant with microphone, camera and devi
   await guest.getByRole("button", { name: "カメラを切る" }).click();
   await expect(guest.getByRole("button", { name: "カメラを入れる" })).toBeVisible();
   await guest.reload();
-  await expect(guest.getByRole("button", { name: "ミュートする" })).toBeVisible();
+  await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   await expect(guest.getByRole("button", { name: "カメラを入れる" })).toBeVisible();
   await guest.getByText("機器の設定", { exact: true }).click();
   await expect(guest.getByRole("combobox", { name: "マイク" })).toHaveValue(chosen);
@@ -101,7 +101,7 @@ test("the microphone is silent for a moment before the connection goes", async (
     };
   });
   await join(guest, links.guest, "ゲスト太郎");
-  await expect(guest.getByRole("button", { name: "ミュートする" })).toBeVisible();
+  await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   const { silent, ended } = await guest.evaluate(
     () =>
       new Promise<{ silent: number; ended: number }>((done) => {
@@ -138,7 +138,7 @@ test("a connection that is lost for good is taken up again by itself", async ({ 
   await expect(guest.getByRole("status")).toContainText("自動でもう一度試します", { timeout: 30_000 });
   mock.setSignal(true);
   await expect(guest.getByRole("button", { name: "退出" })).toBeVisible({ timeout: 30_000 });
-  await expect(guest.getByRole("button", { name: "ミュートする" })).toBeVisible();
+  await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   await expect(people(host, 2)).toBeVisible();
   const identities = (list: { identity: string }[]) => list.map((p) => p.identity).sort();
   expect(identities(await mock.participants(mock.lastRoomId))).toEqual(identities(before));

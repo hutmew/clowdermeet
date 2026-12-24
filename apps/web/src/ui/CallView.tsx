@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { JoinResponse, Role } from "../generated/protocol";
-import { mediaMessage, roleName, type MediaDevice } from "../logic/messages";
+import { mediaMessage, microphoneMessage, roleName, type MediaDevice } from "../logic/messages";
 import {
   canSeeRecordings,
   formatDuration,
@@ -11,6 +11,7 @@ import {
 import {
   canChooseSpeaker,
   listDevices,
+  needsPerson,
   onDevicesChanged,
   type CallSession,
   type CallSnapshot,
@@ -32,11 +33,11 @@ import { Video } from "./Video";
 type Props = {
   join: JoinResponse;
   session: CallSession;
-  joinProblems: Promise<string[]>;
+  joinProblem: Promise<string | null>;
   onEnded: (reason: EndReason) => void;
 };
 
-export function CallView({ join, session, joinProblems, onEnded }: Props) {
+export function CallView({ join, session, joinProblem, onEnded }: Props) {
   const call = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const [problem, setProblem] = useState<string | null>(null);
   const [showRecordings, setShowRecordings] = useState(false);
@@ -52,13 +53,13 @@ export function CallView({ join, session, joinProblems, onEnded }: Props) {
 
   useEffect(() => {
     let gone = false;
-    void joinProblems.then((found) => {
-      if (!gone && found.length > 0) setProblem(found.join(" "));
+    void joinProblem.then((found) => {
+      if (!gone && found) setProblem(found);
     });
     return () => {
       gone = true;
     };
-  }, [joinProblems]);
+  }, [joinProblem]);
 
   /** `choice` is what a reload brings back, if the action works. */
   async function run(device: MediaDevice, action: Promise<MediaFailure | null>, choice: Partial<Choices> = {}) {
@@ -66,6 +67,11 @@ export function CallView({ join, session, joinProblems, onEnded }: Props) {
     const failure = await action;
     if (failure) setProblem(mediaMessage(device, failure));
     else remember(choice);
+  }
+
+  function setMicrophone(on: boolean) {
+    session.setMicrophone(on);
+    remember({ microphone: on });
   }
 
   function leave() {
@@ -98,6 +104,18 @@ export function CallView({ join, session, joinProblems, onEnded }: Props) {
             </button>
           </p>
         )}
+        <div role="alert" data-testid="microphone-notice">
+          {call.micProblem && (
+            <p className="problem">
+              {microphoneMessage[call.micProblem]}
+              {needsPerson(call.micProblem) && (
+                <button type="button" onClick={() => setMicrophone(true)}>
+                  もう一度試す
+                </button>
+              )}
+            </p>
+          )}
+        </div>
         <div role="alert">
           {problem && (
             <p className="problem">
@@ -134,8 +152,8 @@ export function CallView({ join, session, joinProblems, onEnded }: Props) {
       <footer className="toolbar" aria-label="通話の操作">
         <button
           type="button"
-          className={call.micOn ? "" : "off"}
-          onClick={() => void run("microphone", session.setMicrophone(!call.micOn), { microphone: !call.micOn })}
+          className={call.micSent ? "" : "off"}
+          onClick={() => setMicrophone(!call.micOn)}
         >
           {call.micOn ? "ミュートする" : "ミュートを解除"}
         </button>
@@ -214,6 +232,8 @@ function TileView({ tile }: { tile: Tile }) {
   );
 }
 
+const voiceName: Record<Person["voice"], string> = { on: "マイクON", muted: "ミュート中", absent: "音声なし" };
+
 function People({ people, ownRole }: { people: Person[]; ownRole: Role }) {
   return (
     <section aria-labelledby="people-heading">
@@ -228,7 +248,7 @@ function People({ people, ownRole }: { people: Person[]; ownRole: Role }) {
                 {person.isLocal && "（あなた）"}
               </span>
               {role && <span className="role">{roleName[role]}</span>}
-              <span className="hint">{person.micOn ? "マイクON" : "ミュート中"}</span>
+              <span className="hint">{voiceName[person.voice]}</span>
             </li>
           );
         })}
@@ -257,7 +277,7 @@ function Devices({
       // Never prompts: names appear for the devices the person has already allowed.
       void listDevices(kind, false).then((found) => setOptions((old) => ({ ...old, [kind]: found })));
     }
-  }, [open, version, call.micOn, call.cameraOn]);
+  }, [open, version, call.micSent, call.cameraOn]);
 
   const select = (kind: DeviceKind, label: string, device: MediaDevice) => (
     <DeviceSelect

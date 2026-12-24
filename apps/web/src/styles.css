@@ -180,6 +180,14 @@ audio {
   font-size: 0.875rem;
 }
 
+.source {
+  margin: 2.5rem 0 0;
+}
+
+.source a {
+  color: inherit;
+}
+
 .error {
   color: var(--danger-text);
 }

@@ -78,6 +78,9 @@ export async function join(page: Page, url: string, name: string, camera = false
   await expect(page.getByRole("button", { name: "退出" })).toBeVisible();
 }
 
+/** What everybody is told about the voice of the person whose name contains this text. */
+export const voiceOf = (page: Page, name: string) => page.getByRole("listitem").filter({ hasText: name });
+
 /** True once the video element with this accessible name is showing moving frames. */
 export async function expectPlaying(page: Page, name: string) {
   const video = page.getByLabel(name, { exact: true });

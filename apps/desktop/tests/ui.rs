@@ -11,8 +11,8 @@ use clowdermeet_desktop::backend::{
 use clowdermeet_desktop::call::{
     Call, CallControl, CallState, Command, Connection, EndReason, Member, Microphone, Voice,
 };
-use clowdermeet_desktop::ui::Meeting;
 use clowdermeet_desktop::ui::lobby::{Lobby, Prefill};
+use clowdermeet_desktop::ui::{Meeting, menu};
 use clowdermeet_protocol::{
     ErrorCode, FailureReason, InviteInfo, InviteToken, ParticipantId, RecordingMode,
     RecordingState, Role, RoomId, SessionToken, UnixMillis,
@@ -23,7 +23,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::test::{TestInput, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ElementInputHandler, Entity, EntityInputHandler as _,
-    Pixels, Render, TestAppContext, Window, WindowOptions, px,
+    OwnedMenuItem, Pixels, Render, TestAppContext, Window, WindowOptions, px,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -652,6 +652,23 @@ fn a_call_that_is_over_before_the_room_is_shown_leads_back_to_the_lobby(cx: &mut
     let (window, _meeting) = open_room(cx, &server);
     assert!(is_shown(cx, window, "join"));
     assert!(!is_shown(cx, window, "leave"));
+}
+
+/// Nothing is opened here: the platform of the tests only writes down the address.
+#[gpui_kit::test]
+fn the_app_menu_leads_to_the_source(cx: &mut TestAppContext) {
+    cx.update(menu::set_up);
+    let menus = cx.update(|cx| cx.get_menus()).unwrap();
+    let source = menus[0].items.iter().find_map(|item| match item {
+        OwnedMenuItem::Action { name, action, .. } if name == "ソースコード" => Some(action),
+        _ => None,
+    });
+    cx.update(|cx| cx.dispatch_action(&**source.expect("the menu has the item")));
+    let opened = cx.opened_url();
+    assert_eq!(
+        opened.as_deref(),
+        Some("https://github.com/hutmew/clowdermeet")
+    );
 }
 
 #[gpui_kit::test]

@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, createRoom, expectPlaying, join, test } from "./fixtures";
+import { expect, createRoom, expectPlaying, join, test, voiceOf } from "./fixtures";
 
 type Held = { answerPrompt: () => void; opened: MediaStreamTrack[] };
 
@@ -48,10 +48,10 @@ test("an unanswered microphone prompt does not keep the person on the join form"
   await expect(guest.getByTestId("recording-notice")).toContainText("録音中");
 
   await answerPrompt(guest);
-  await expect(guest.getByRole("button", { name: "ミュートする" })).toBeVisible();
+  await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
 });
 
-test("leaving before the prompt is answered opens nothing afterwards", async ({ person }) => {
+test("leaving before the prompts are answered leaves nothing open afterwards", async ({ person }) => {
   const guest = await person();
   const links = await createRoom(guest);
   await pressJoin(guest, links.guest, true);
@@ -63,10 +63,10 @@ test("leaving before the prompt is answered opens nothing afterwards", async ({ 
     guest.evaluate(() =>
       (window as unknown as { held: Held }).held.opened.map((track) => `${track.kind} ${track.readyState}`),
     );
-  await expect.poll(opened).toContain("audio ended");
-  // Long enough for the camera, which was also asked for, to have been opened if it was going to be.
+  await expect.poll(async () => (await opened()).sort()).toEqual(["audio ended", "video ended"]);
+  // Long enough for something to be opened once more if it was going to be.
   await guest.waitForTimeout(1000);
-  expect(await opened()).toEqual(["audio ended"]);
+  expect(await opened()).toHaveLength(2);
 });
 
 test("the address bar does not show the invite", async ({ person }) => {
@@ -90,6 +90,24 @@ test("a damaged link is explained instead of leaving a blank page", async ({ per
   await page.route("**/join/abc%ZZ", async (route) => route.fulfill({ response: await route.fetch({ url: "/" }) }));
   await page.goto("/join/abc%ZZ");
   await expect(page.getByRole("alert")).toContainText("この招待リンクは使えません");
+});
+
+test("the pages to create and to join a meeting lead to the source", async ({ person }) => {
+  const page = await person();
+  const expectLink = async () => {
+    // Not pressed: tests stay on this computer.
+    const link = page.getByRole("link", { name: "ソースコード" });
+    await expect(link).toHaveAttribute("href", "https://github.com/hutmew/clowdermeet");
+    await expect(link).toHaveAttribute("target", "_blank");
+    await expect(link).toHaveAttribute("rel", /\bnoopener\b/);
+  };
+  await page.goto("/");
+  await expectLink();
+  const links = await createRoom(page);
+  await expectLink();
+  await page.goto(links.guest);
+  await expect(page.getByLabel("表示名")).toBeVisible();
+  await expectLink();
 });
 
 test("a name of only spaces is explained", async ({ person }) => {

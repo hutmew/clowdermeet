@@ -16,6 +16,7 @@ import {
 import { DeviceSelect } from "./DeviceSelect";
 import { useFocusOnMount, usePolling } from "./hooks";
 import type { JoinChoices } from "./JoinPage";
+import { SourceLink } from "./SourceLink";
 import { Video } from "./Video";
 
 type Invite =
@@ -62,6 +63,7 @@ export function Prejoin({ invite, ...form }: Props) {
         </p>
       )}
       {state.kind === "ready" && <JoinForm info={state.info} {...form} />}
+      <SourceLink />
     </main>
   );
 }

@@ -1,6 +1,6 @@
 import type { ApiFailure } from "../api";
 import type { FailureReason, RecordingAccess, Role } from "../generated/protocol";
-import type { ConnectFailure, EndReason, MediaFailure } from "../media";
+import type { ConnectFailure, EndReason, MediaFailure, MicrophoneProblem } from "../media";
 
 export const roleName: Record<Role, string> = {
   host: "ホスト",
@@ -77,6 +77,18 @@ export function mediaMessage(device: MediaDevice, failure: MediaFailure): string
       return `${name}を使えませんでした。`;
   }
 }
+
+/** Shown for as long as nobody hears somebody whose microphone is meant to be on. */
+export const microphoneMessage: Record<MicrophoneProblem, string> = {
+  undecided:
+    "マイクの使用がまだ許可されていません。ブラウザの確認画面で許可するまで、あなたの声は届きません。",
+  denied:
+    "マイクの使用が許可されていません。今は聞くことだけができます。アドレスバー付近の権限設定で許可してから、もう一度お試しください。",
+  not_found: "マイクが見つからないため、あなたの声は誰にも届いていません。機器を接続してから、もう一度お試しください。",
+  in_use:
+    "マイクを使えないため、あなたの声は誰にも届いていません。ほかのアプリが使用中かもしれません。自動でもう一度試します。",
+  other: "マイクの音声を送信できていないため、あなたの声は誰にも届いていません。自動でもう一度試します。",
+};
 
 export function connectMessage(failure: ConnectFailure): string {
   switch (failure) {

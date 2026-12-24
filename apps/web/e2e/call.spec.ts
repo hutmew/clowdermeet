@@ -1,4 +1,4 @@
-import { expect, createRoom, expectPlaying, join, test } from "./fixtures";
+import { expect, createRoom, expectPlaying, join, test, voiceOf } from "./fixtures";
 import { DEAD_PORT, SIGNAL_PROXY_PORT } from "./ports";
 
 test("creating a room gives one link per role and they can be copied", async ({ person }) => {
@@ -166,5 +166,6 @@ test("a microphone that fails on joining still lets the person in to listen", as
   await host.getByLabel("表示名").fill("司会");
   await host.getByRole("button", { name: "参加する" }).click();
   await expect(host.getByRole("alert").filter({ hasText: "マイクの使用が許可されていません" })).toBeVisible();
-  await expect(host.getByRole("button", { name: "ミュートを解除" })).toBeVisible();
+  await expect(host.getByRole("button", { name: "退出" })).toBeVisible();
+  await expect(voiceOf(host, "（あなた）")).toContainText("音声なし");
 });
