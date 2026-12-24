@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-label="clowdermeet ワイヤーフレーム: ページが見つからない、狭い幅 (390 x 844)" font-family="sans-serif">
+<title>clowdermeet ワイヤーフレーム: ページが見つからない、狭い幅 (390 x 844)</title>
+<defs>
+<symbol id="i-file" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6q-2 0-2 2v16q0 2 2 2h12q2 0 2-2V8Zm0 0v6h6M8 12h8m-8 4h5"/></g></symbol>
+<symbol id="i-left" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m6-6-6 6 6 6"/></g></symbol>
+</defs>
+<rect width="390" height="844" fill="#f4f4f4"/>
+<rect x="166.5" y="310.5" width="57" height="57" rx="28.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-file" x="180.5" y="324.5" width="29" height="29" color="#303030"/>
+<text x="56.1" y="420" font-size="25" font-weight="700" fill="#1c1c1c" textLength="277.5" lengthAdjust="spacingAndGlyphs">ページが見つかりません</text>
+<text x="82.3" y="461" font-size="14" fill="#5a5a5a" textLength="225.4" lengthAdjust="spacingAndGlyphs">URL が正しいか確認してください。</text>
+<rect x="107" y="495.9" width="176" height="38" rx="19" fill="#3d3d3d"/>
+<use href="#i-left" x="123" y="504.9" width="20" height="20" color="#ffffff"/>
+<text x="150" y="519.8" font-size="13" font-weight="650" fill="#ffffff" textLength="117" lengthAdjust="spacingAndGlyphs">ミーティングを作成</text>
+</svg>

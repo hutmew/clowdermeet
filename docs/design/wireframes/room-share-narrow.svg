@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-label="clowdermeet ワイヤーフレーム: 会議中 / 画面共有、狭い幅 (390 x 844)" font-family="sans-serif">
+<title>clowdermeet ワイヤーフレーム: 会議中 / 画面共有、狭い幅 (390 x 844)</title>
+<defs>
+<symbol id="i-cam" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 5-3q1-1 1 .5v9q0 1.5-1 .5l-5-3"/></g></symbol>
+<symbol id="i-grid" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></g></symbol>
+<symbol id="i-hand" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 12V5a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v7a7 7 0 0 1-13 4l-4-6c-1-2 1.5-3.2 2.8-1.7L7 13Z"/></g></symbol>
+<symbol id="i-leave" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M1 13.7c0-3.3 5.4-6.1 11-6.1s11 2.8 11 6.1l-.7 2a1.5 1.5 0 0 1-1.9.8l-3.5-1.3a1.6 1.6 0 0 1-1-1.6v-1.8a12 12 0 0 0-7.8 0v1.8a1.6 1.6 0 0 1-1 1.6l-3.5 1.3a1.5 1.5 0 0 1-1.9-.8Z"/></g></symbol>
+<symbol id="i-logo" viewBox="0 0 36 36"><path d="M4 16v5M13 8v19M22 5v26M31 13v10" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linecap="round"/></symbol>
+<symbol id="i-mic" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></g></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></g></g></symbol>
+<symbol id="i-note" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5q0-2 2-2h6M7 9h3m-3 4h7m-7 4h5M17.5 1q.5 5 5 5.5-4.5.5-5 5.5-.5-5-5-5.5 4.5-.5 5-5.5Z"/></g></symbol>
+<symbol id="i-share" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="15" rx="2.5"/><path d="M8 22h8M12 14V7m-3.5 3.5L12 7l3.5 3.5"/></g></symbol>
+<symbol id="i-stage" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M16 4v16m0-11h6m-6 6h6"/></g></symbol>
+<symbol id="i-users" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.75"/><path d="M2 20v-1c0-3 3-4.5 7-4.5s7 1.5 7 4.5v1M16 4.5c4 .7 4 6.3 0 7m2 3.5c2 .5 4 1.8 4 4v1"/></g></symbol>
+<symbol id="i-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-5v16l-5-5H3Zm13 0q3 3 0 6m3-9q6 6 0 12"/></g></symbol>
+</defs>
+<rect width="390" height="844" fill="#f4f4f4"/>
+<use href="#i-logo" x="10" y="15" width="22" height="26" color="#303030"/>
+<text x="39" y="31.6" font-size="12" font-weight="600" fill="#1c1c1c" textLength="131.9" lengthAdjust="spacingAndGlyphs">プロダクトデザイン定例</text>
+<rect x="245.5" y="15.5" width="55" height="25" rx="12.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<rect x="252" y="25" width="6" height="6" rx="3" fill="#4d4d4d"/>
+<rect x="250.5" y="23.5" width="9" height="9" rx="4.5" fill="none" stroke="#d6d6d6" stroke-width="3"/>
+<text x="264" y="32" font-size="10" font-weight="500" fill="#303030" textLength="30" lengthAdjust="spacingAndGlyphs">録画中</text>
+<rect x="308.5" y="10.5" width="71" height="35" rx="17.5" fill="#ffffff" stroke="#a6a6a6"/>
+<rect x="311" y="13" width="33" height="30" rx="15" fill="#3d3d3d"/>
+<use href="#i-grid" x="319.5" y="20" width="16" height="16" color="#ffffff"/>
+<use href="#i-stage" x="352.5" y="20" width="16" height="16" color="#5a5a5a"/>
+<rect x="26.7" y="788" width="39.9" height="39.9" rx="11.5" fill="#e6e6e6" stroke="#a6a6a6"/>
+<rect x="74.1" y="788" width="39.9" height="39.9" rx="11.5" fill="#e6e6e6" stroke="#a6a6a6"/>
+<rect x="311.9" y="787.5" width="51.9" height="40.9" rx="12" fill="#5c5c5c"/>
+<use href="#i-leave" x="326.9" y="797" width="22" height="22" color="#ffffff"/>
+<rect x="10.5" y="56.5" width="369" height="490.3" rx="12.5" fill="#fafafa" stroke="#a6a6a6"/>
+<text x="32.2" y="228.6" font-size="5.2" font-weight="600" fill="#1c1c1c" textLength="73.9" lengthAdjust="spacingAndGlyphs">PRODUCT DESIGN　 /　 06</text>
+<text x="32.2" y="259.9" font-size="16.3" font-weight="700" fill="#1c1c1c" textLength="143.4" lengthAdjust="spacingAndGlyphs">新しいホーム画面の</text>
+<text x="32.2" y="281" font-size="16.3" font-weight="700" fill="#1c1c1c" textLength="126.7" lengthAdjust="spacingAndGlyphs">公開スケジュール</text>
+<rect x="32.7" y="298.7" width="103.2" height="80.4" rx="3.4" fill="#e6e6e6" stroke="#a6a6a6"/>
+<text x="42" y="319" font-size="13" fill="#1c1c1c" textLength="13.6" lengthAdjust="spacingAndGlyphs">01</text>
+<text x="42" y="366.4" font-size="7.8" font-weight="600" fill="#1c1c1c" textLength="38.7" lengthAdjust="spacingAndGlyphs">社内テスト</text>
+<rect x="143.4" y="298.7" width="103.2" height="80.4" rx="3.4" fill="#d4d4d4" stroke="#a6a6a6"/>
+<text x="152.7" y="319" font-size="13" fill="#1c1c1c" textLength="15.3" lengthAdjust="spacingAndGlyphs">02</text>
+<text x="152.7" y="366.4" font-size="7.8" font-weight="600" fill="#1c1c1c" textLength="31.3" lengthAdjust="spacingAndGlyphs">先行公開</text>
+<rect x="253.6" y="298.2" width="104.2" height="81.4" rx="3.9" fill="#666666"/>
+<text x="263.4" y="319" font-size="13" fill="#ffffff" textLength="15.2" lengthAdjust="spacingAndGlyphs">03</text>
+<text x="263.4" y="366.4" font-size="7.8" font-weight="600" fill="#ffffff" textLength="31.3" lengthAdjust="spacingAndGlyphs">全体公開</text>
+<rect x="18.5" y="513.4" width="115.1" height="24.4" rx="8.5" fill="#ffffff" stroke="#a6a6a6"/>
+<use href="#i-share" x="25" y="518.6" width="14" height="14" color="#1c1c1c"/>
+<text x="44" y="529.9" font-size="11" font-weight="550" fill="#1c1c1c" textLength="76.8" lengthAdjust="spacingAndGlyphs">参加者A の画面</text>
+<rect x="10.5" y="555.8" width="85.5" height="117.2" rx="12.5" fill="#e2e2e2" stroke="#a6a6a6"/><path d="M13.8 559.1L92.7 669.6M92.7 559.1L13.8 669.6" stroke="#b0b0b0"/>
+<rect x="11.5" y="556.8" width="83.5" height="115.2" rx="11.5" fill="none" stroke="#303030" stroke-width="3"/>
+<rect x="15.5" y="644.9" width="75.5" height="23" rx="5.5" fill="#ffffff" stroke="#a6a6a6"/>
+<rect x="21" y="653.4" width="3" height="6" rx="1.5" fill="#4d4d4d"/>
+<rect x="26" y="649.4" width="3" height="14" rx="1.5" fill="#4d4d4d"/>
+<rect x="31" y="651.9" width="3" height="9" rx="1.5" fill="#4d4d4d"/>
+<rect x="36" y="654.4" width="3" height="4" rx="1.5" fill="#4d4d4d"/>
+<text x="43" y="660.4" font-size="10" font-weight="550" fill="#1c1c1c" textLength="37.4" lengthAdjust="spacingAndGlyphs">参加者C</text>
+<rect x="105" y="555.8" width="85.5" height="117.2" rx="12.5" fill="#e2e2e2" stroke="#a6a6a6"/><path d="M108.3 559.1L187.2 669.6M187.2 559.1L108.3 669.6" stroke="#b0b0b0"/>
+<rect x="110" y="646.9" width="53.8" height="21" rx="5.5" fill="#ffffff" stroke="#a6a6a6"/>
+<text x="115.5" y="661.4" font-size="10" font-weight="550" fill="#1c1c1c" textLength="36.9" lengthAdjust="spacingAndGlyphs">参加者B</text>
+<rect x="199.5" y="555.8" width="85.5" height="117.2" rx="12.5" fill="#e2e2e2" stroke="#a6a6a6"/><path d="M202.8 559.1L281.7 669.6M281.7 559.1L202.8 669.6" stroke="#b0b0b0"/>
+<rect x="204.5" y="646.9" width="43.8" height="21" rx="5.5" fill="#ffffff" stroke="#a6a6a6"/>
+<text x="210" y="661.4" font-size="10" font-weight="550" fill="#1c1c1c" textLength="32.8" lengthAdjust="spacingAndGlyphs">参加者D</text>
+<rect x="294" y="555.8" width="85.5" height="117.2" rx="12.5" fill="#e2e2e2" stroke="#a6a6a6"/><path d="M297.3 559.1L376.2 669.6M376.2 559.1L297.3 669.6" stroke="#b0b0b0"/>
+<rect x="299" y="646.9" width="53.8" height="21" rx="5.5" fill="#ffffff" stroke="#a6a6a6"/>
+<text x="304.5" y="661.4" font-size="10" font-weight="550" fill="#1c1c1c" textLength="37.2" lengthAdjust="spacingAndGlyphs">参加者A</text>
+<rect x="10.5" y="683.9" width="369" height="87.6" rx="12.5" fill="#f0f0f0" stroke="#a6a6a6"/>
+<text x="66" y="709.4" font-size="13" font-weight="620" fill="#1c1c1c" textLength="26.1" lengthAdjust="spacingAndGlyphs">ナギ</text>
+<rect x="100.8" y="696.8" width="20" height="16" rx="5.5" fill="#dcdcdc" stroke="#a6a6a6"/>
+<text x="105.3" y="708.3" font-size="10" font-weight="600" fill="#1c1c1c" textLength="11" lengthAdjust="spacingAndGlyphs">AI</text>
+<use href="#i-hand" x="66" y="718" width="14" height="14" color="#303030"/>
+<text x="85" y="729.2" font-size="11" font-weight="600" fill="#303030" textLength="33" lengthAdjust="spacingAndGlyphs">挙手中</text>
+<text x="22" y="755.8" font-size="12" fill="#1c1c1c" textLength="226.3" lengthAdjust="spacingAndGlyphs">先行公開の対象について提案があります。</text>
+<rect x="204" y="697.1" width="102" height="34" rx="17" fill="#3d3d3d"/>
+<use href="#i-volume" x="214" y="706.6" width="15" height="15" color="#ffffff"/>
+<text x="236" y="717.7" font-size="12" font-weight="650" fill="#ffffff" textLength="60" lengthAdjust="spacingAndGlyphs">発言を許可</text>
+<rect x="312.5" y="697.6" width="55" height="33" rx="16.5" fill="#ebebeb" stroke="#a6a6a6"/>
+<text x="322" y="717.7" font-size="12" font-weight="550" fill="#1c1c1c" textLength="36" lengthAdjust="spacingAndGlyphs">見送る</text>
+<rect x="22.5" y="696.6" width="35" height="35" rx="17.5" fill="#b0b0b0" stroke="#a6a6a6"/>
+<use href="#i-mic" x="36.7" y="798" width="20" height="20" color="#1c1c1c"/>
+<use href="#i-cam" x="84" y="798" width="20" height="20" color="#1c1c1c"/>
+<rect x="121.4" y="788" width="39.9" height="39.9" rx="20" fill="#cccccc" stroke="#6e6e6e"/>
+<use href="#i-share" x="131.4" y="798" width="20" height="20" color="#303030"/>
+<rect x="168.8" y="788" width="39.9" height="39.9" rx="20" fill="#e6e6e6" stroke="#a6a6a6"/>
+<use href="#i-users" x="178.8" y="798" width="20" height="20" color="#1c1c1c"/>
+<rect x="216.1" y="788" width="39.9" height="39.9" rx="20" fill="#e6e6e6" stroke="#a6a6a6"/>
+<use href="#i-note" x="226.1" y="798" width="20" height="20" color="#1c1c1c"/>
+<rect x="242.6" y="794.5" width="7" height="7" rx="3.5" fill="#4d4d4d"/>
+<rect x="263.5" y="788" width="39.9" height="39.9" rx="20" fill="#e6e6e6" stroke="#a6a6a6"/>
+<use href="#i-more" x="273.5" y="798" width="20" height="20" color="#1c1c1c"/>
+</svg>

@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-label="clowdermeet ワイヤーフレーム: 退出後 / 再接続失敗 (1440 x 900)" font-family="sans-serif">
+<title>clowdermeet ワイヤーフレーム: 退出後 / 再接続失敗 (1440 x 900)</title>
+<defs>
+<symbol id="i-cam" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 5-3q1-1 1 .5v9q0 1.5-1 .5l-5-3"/></g></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M3 16v4h18v-4"/></g></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 7V5a2 2 0 0 1 2-2h5l3 3h8q2 0 2 2v10q0 2-2 2H4q-2 0-2-2ZM3 9h18"/></g></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></g></symbol>
+<symbol id="i-logo" viewBox="0 0 36 36"><path d="M4 16v5M13 8v19M22 5v26M31 13v10" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linecap="round"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 4 13 8-13 8Z" fill="currentColor"/></g></symbol>
+<symbol id="i-wave" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4m4-9v14m5-17v20m5-15v10m4-7v4"/></g></symbol>
+</defs>
+<rect width="1440" height="900" fill="#f4f4f4"/>
+<use href="#i-logo" x="57.6" y="27" width="32" height="32" color="#303030"/>
+<text x="98.6" y="52" font-size="24" font-weight="720" fill="#1c1c1c" textLength="141.6" lengthAdjust="spacingAndGlyphs">clowdermeet</text>
+<rect x="691.5" y="86.5" width="57" height="57" rx="28.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-info" x="705.5" y="100.5" width="29" height="29" color="#303030"/>
+<text x="603.6" y="197" font-size="28.8" font-weight="700" fill="#1c1c1c" textLength="232.4" lengthAdjust="spacingAndGlyphs">接続が切れました</text>
+<text x="644" y="234.3" font-size="14" fill="#5a5a5a" textLength="151.9" lengthAdjust="spacingAndGlyphs">プロダクトデザイン定例</text>
+<text x="539.1" y="256.7" font-size="14" fill="#5a5a5a" textLength="361.8" lengthAdjust="spacingAndGlyphs">再接続できませんでした。通信環境を確認してください。</text>
+<rect x="633.5" y="285.1" width="173" height="44" rx="22" fill="#3d3d3d"/>
+<use href="#i-cam" x="654.5" y="297.1" width="20" height="20" color="#ffffff"/>
+<text x="681.5" y="312" font-size="13" font-weight="650" fill="#ffffff" textLength="104" lengthAdjust="spacingAndGlyphs">もう一度参加する</text>
+<rect x="642.5" y="351.6" width="155" height="43" rx="11.5" fill="#ebebeb" stroke="#a6a6a6"/>
+<use href="#i-folder" x="663" y="365.1" width="16" height="16" color="#1c1c1c"/>
+<text x="686" y="378" font-size="13" font-weight="550" fill="#1c1c1c" textLength="91" lengthAdjust="spacingAndGlyphs">録画一覧を開く</text>
+<rect x="390.5" y="419.6" width="659" height="571.5" rx="18.5" fill="#ffffff" stroke="#a6a6a6"/>
+<path d="M419.8 491.2L1020.2 491.2" stroke="#b8b8b8"/>
+<text x="419.8" y="465.9" font-size="17" font-weight="700" fill="#1c1c1c" textLength="68.5" lengthAdjust="spacingAndGlyphs">録画一覧</text>
+<text x="419.8" y="525.7" font-size="14" font-weight="600" fill="#1c1c1c" textLength="113.6" lengthAdjust="spacingAndGlyphs">12月22日　14:00</text>
+<text x="537" y="525.7" font-size="12" font-weight="600" fill="#5a5a5a" textLength="66.7" lengthAdjust="spacingAndGlyphs">・ 14分12秒</text>
+<rect x="962.7" y="510.4" width="57" height="20.9" rx="5.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<text x="969.2" y="524.9" font-size="11" font-weight="600" fill="#303030" textLength="44" lengthAdjust="spacingAndGlyphs">映像あり</text>
+<path d="M419.8 546.6L1020.2 546.6" stroke="#b8b8b8"/>
+<rect x="420.3" y="558.8" width="35" height="35" rx="9.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-cam" x="428.8" y="567.3" width="18" height="18" color="#303030"/>
+<text x="464.8" y="572.1" font-size="13" fill="#1c1c1c" textLength="78" lengthAdjust="spacingAndGlyphs">映像（全員）</text>
+<text x="464.8" y="590.9" font-size="11" fill="#5a5a5a" textLength="44.5" lengthAdjust="spacingAndGlyphs">84.2 MB</text>
+<use href="#i-play" x="956.7" y="568.3" width="16" height="16" color="#1c1c1c"/>
+<use href="#i-download" x="996.7" y="568.3" width="16" height="16" color="#1c1c1c"/>
+<path d="M419.8 606L1020.2 606" stroke="#b8b8b8"/>
+<rect x="420.3" y="618.2" width="35" height="35" rx="9.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-wave" x="428.8" y="626.7" width="18" height="18" color="#303030"/>
+<text x="464.8" y="631.5" font-size="13" fill="#1c1c1c" textLength="143" lengthAdjust="spacingAndGlyphs">全員の音声（ミックス）</text>
+<text x="464.8" y="650.3" font-size="11" fill="#5a5a5a" textLength="37.5" lengthAdjust="spacingAndGlyphs">9.4 MB</text>
+<use href="#i-play" x="956.7" y="627.7" width="16" height="16" color="#1c1c1c"/>
+<use href="#i-download" x="996.7" y="627.7" width="16" height="16" color="#1c1c1c"/>
+<path d="M419.8 665.4L1020.2 665.4" stroke="#b8b8b8"/>
+<rect x="420.3" y="677.5" width="35" height="35" rx="9.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-wave" x="428.8" y="686" width="18" height="18" color="#303030"/>
+<text x="464.8" y="690.9" font-size="13" fill="#1c1c1c" textLength="87.2" lengthAdjust="spacingAndGlyphs">参加者Cの音声</text>
+<text x="464.8" y="709.7" font-size="11" fill="#5a5a5a" textLength="37.5" lengthAdjust="spacingAndGlyphs">3.6 MB</text>
+<use href="#i-play" x="956.7" y="687" width="16" height="16" color="#1c1c1c"/>
+<use href="#i-download" x="996.7" y="687" width="16" height="16" color="#1c1c1c"/>
+<path d="M419.8 724.8L1020.2 724.8" stroke="#b8b8b8"/>
+<rect x="420.3" y="736.9" width="35" height="35" rx="9.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-wave" x="428.8" y="745.4" width="18" height="18" color="#303030"/>
+<text x="464.8" y="750.3" font-size="13" fill="#1c1c1c" textLength="86.5" lengthAdjust="spacingAndGlyphs">参加者Bの音声</text>
+<text x="464.8" y="769" font-size="11" fill="#5a5a5a" textLength="37.5" lengthAdjust="spacingAndGlyphs">3.8 MB</text>
+<use href="#i-play" x="956.7" y="746.4" width="16" height="16" color="#1c1c1c"/>
+<use href="#i-download" x="996.7" y="746.4" width="16" height="16" color="#1c1c1c"/>
+<path d="M419.8 784.1L1020.2 784.1" stroke="#b8b8b8"/>
+<rect x="420.3" y="796.3" width="35" height="35" rx="9.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-wave" x="428.8" y="804.8" width="18" height="18" color="#303030"/>
+<text x="464.8" y="809.6" font-size="13" fill="#1c1c1c" textLength="81.6" lengthAdjust="spacingAndGlyphs">参加者Dの音声</text>
+<text x="464.8" y="828.4" font-size="11" fill="#5a5a5a" textLength="37.5" lengthAdjust="spacingAndGlyphs">3.5 MB</text>
+<use href="#i-play" x="956.7" y="805.8" width="16" height="16" color="#1c1c1c"/>
+<use href="#i-download" x="996.7" y="805.8" width="16" height="16" color="#1c1c1c"/>
+<path d="M419.8 843.5L1020.2 843.5" stroke="#b8b8b8"/>
+<rect x="420.3" y="855.7" width="35" height="35" rx="9.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-wave" x="428.8" y="864.2" width="18" height="18" color="#303030"/>
+<text x="464.8" y="869" font-size="13" fill="#1c1c1c" textLength="86.7" lengthAdjust="spacingAndGlyphs">参加者Aの音声</text>
+<text x="464.8" y="887.8" font-size="11" fill="#5a5a5a" textLength="37.5" lengthAdjust="spacingAndGlyphs">3.6 MB</text>
+<use href="#i-play" x="956.7" y="865.2" width="16" height="16" color="#1c1c1c"/>
+<use href="#i-download" x="996.7" y="865.2" width="16" height="16" color="#1c1c1c"/>
+</svg>

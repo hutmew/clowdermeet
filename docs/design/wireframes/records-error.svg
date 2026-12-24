@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-label="clowdermeet ワイヤーフレーム: 録画一覧 / 取得失敗 (1440 x 900)" font-family="sans-serif">
+<title>clowdermeet ワイヤーフレーム: 録画一覧 / 取得失敗 (1440 x 900)</title>
+<defs>
+<symbol id="i-info" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></g></symbol>
+<symbol id="i-left" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m6-6-6 6 6 6"/></g></symbol>
+<symbol id="i-logo" viewBox="0 0 36 36"><path d="M4 16v5M13 8v19M22 5v26M31 13v10" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linecap="round"/></symbol>
+</defs>
+<rect width="1440" height="900" fill="#f4f4f4"/>
+<use href="#i-logo" x="57.6" y="27" width="32" height="32" color="#303030"/>
+<text x="98.6" y="52" font-size="24" font-weight="720" fill="#1c1c1c" textLength="141.6" lengthAdjust="spacingAndGlyphs">clowdermeet</text>
+<text x="410" y="313.3" font-size="12" fill="#5a5a5a" textLength="130.2" lengthAdjust="spacingAndGlyphs">プロダクトデザイン定例</text>
+<text x="410" y="347.7" font-size="26" font-weight="700" fill="#1c1c1c" textLength="104.8" lengthAdjust="spacingAndGlyphs">録画一覧</text>
+<rect x="884.5" y="318.6" width="145" height="37" rx="11.5" fill="#ebebeb" stroke="#a6a6a6"/>
+<use href="#i-left" x="900" y="329.1" width="16" height="16" color="#1c1c1c"/>
+<text x="923" y="342" font-size="13" font-weight="550" fill="#1c1c1c" textLength="91" lengthAdjust="spacingAndGlyphs">退出画面に戻る</text>
+<rect x="410.5" y="378.6" width="619" height="246.6" rx="18.5" fill="#ffffff" stroke="#a6a6a6"/>
+<use href="#i-info" x="703" y="435.1" width="34" height="34" color="#5a5a5a"/>
+<text x="616.4" y="496.1" font-size="13" fill="#5a5a5a" textLength="207.2" lengthAdjust="spacingAndGlyphs">録画一覧を取得できませんでした。</text>
+<rect x="672" y="514.4" width="96" height="37" rx="11.5" fill="#ebebeb" stroke="#a6a6a6"/>
+<text x="687.5" y="537.8" font-size="13" font-weight="550" fill="#5a5a5a" textLength="65" lengthAdjust="spacingAndGlyphs">再読み込み</text>
+</svg>

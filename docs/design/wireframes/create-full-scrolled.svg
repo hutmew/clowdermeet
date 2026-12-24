@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-label="clowdermeet ワイヤーフレーム: ミーティング作成 / 共同ホスト上限、下までスクロール (1440 x 900)" font-family="sans-serif">
+<title>clowdermeet ワイヤーフレーム: ミーティング作成 / 共同ホスト上限、下までスクロール (1440 x 900)</title>
+<defs>
+<symbol id="i-close" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12m0-12L6 18"/></g></symbol>
+<symbol id="i-right" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></g></symbol>
+</defs>
+<rect width="1440" height="900" fill="#f4f4f4"/>
+<svg x="0" y="-374" width="1440" height="1274" viewBox="0 0 500 300" preserveAspectRatio="none"><path fill="none" stroke="#e3e3e3" stroke-width=".95" d="M-2 120 Q70 6 128 170 T270 146 T400 198 T525 29M-2 121.5 Q70 10 128 171 T270 146 T400 198 T525 33M-2 123 Q70 14 128 172 T270 146 T400 198 T525 37M-2 124.5 Q70 18 128 173 T270 146 T400 198 T525 41M-2 126 Q70 22 128 174 T270 146 T400 198 T525 45M-2 127.5 Q70 26 128 175 T270 146 T400 198 T525 49M-2 129 Q70 30 128 176 T270 146 T400 198 T525 53M-2 130.5 Q70 34 128 177 T270 146 T400 198 T525 57M-2 132 Q70 38 128 178 T270 146 T400 198 T525 61M-2 133.5 Q70 42 128 179 T270 146 T400 198 T525 65M-2 135 Q70 46 128 180 T270 146 T400 198 T525 69M-2 136.5 Q70 50 128 181 T270 146 T400 198 T525 73M-2 138 Q70 54 128 182 T270 146 T400 198 T525 77M-2 139.5 Q70 58 128 183 T270 146 T400 198 T525 81M-2 141 Q70 62 128 184 T270 146 T400 198 T525 85M-2 142.5 Q70 66 128 185 T270 146 T400 198 T525 89M-2 144 Q70 70 128 186 T270 146 T400 198 T525 93M-2 145.5 Q70 74 128 187 T270 146 T400 198 T525 97M-2 147 Q70 78 128 188 T270 146 T400 198 T525 101M-2 148.5 Q70 82 128 189 T270 146 T400 198 T525 105M-2 150 Q70 86 128 190 T270 146 T400 198 T525 109M-2 151.5 Q70 90 128 191 T270 146 T400 198 T525 113M-2 153 Q70 94 128 192 T270 146 T400 198 T525 117M-2 154.5 Q70 98 128 193 T270 146 T400 198 T525 121M-2 156 Q70 102 128 194 T270 146 T400 198 T525 125M-2 157.5 Q70 106 128 195 T270 146 T400 198 T525 129M-2 159 Q70 110 128 196 T270 146 T400 198 T525 133M-2 160.5 Q70 114 128 197 T270 146 T400 198 T525 137M-2 162 Q70 118 128 198 T270 146 T400 198 T525 141M-2 163.5 Q70 122 128 199 T270 146 T400 198 T525 145M-2 165 Q70 126 128 200 T270 146 T400 198 T525 149M-2 166.5 Q70 130 128 201 T270 146 T400 198 T525 153M-2 168 Q70 134 128 202 T270 146 T400 198 T525 157M-2 169.5 Q70 138 128 203 T270 146 T400 198 T525 161M-2 171 Q70 142 128 204 T270 146 T400 198 T525 165M-2 172.5 Q70 146 128 205 T270 146 T400 198 T525 169M-2 174 Q70 150 128 206 T270 146 T400 198 T525 173M-2 175.5 Q70 154 128 207 T270 146 T400 198 T525 177M-2 177 Q70 158 128 208 T270 146 T400 198 T525 181M-2 178.5 Q70 162 128 209 T270 146 T400 198 T525 185M-2 180 Q70 166 128 210 T270 146 T400 198 T525 189M-2 181.5 Q70 170 128 211 T270 146 T400 198 T525 193"/></svg>
+<rect x="450.5" y="-117.7" width="539" height="954.3" rx="18.5" fill="#ffffff" stroke="#a6a6a6"/>
+<text x="485" y="24" font-size="13" font-weight="550" fill="#1c1c1c" textLength="78" lengthAdjust="spacingAndGlyphs">ホストの名前</text>
+<rect x="485.5" y="37.3" width="469" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="64.8" font-size="14" fill="#1c1c1c" textLength="51.3" lengthAdjust="spacingAndGlyphs">参加者A</text>
+<text x="485" y="120.2" font-size="13" font-weight="600" fill="#1c1c1c" textLength="65" lengthAdjust="spacingAndGlyphs">共同ホスト</text>
+<text x="553.4" y="120.2" font-size="12" font-weight="600" fill="#5a5a5a" textLength="24" lengthAdjust="spacingAndGlyphs">任意</text>
+<text x="918.3" y="120" font-size="12" fill="#5a5a5a" textLength="36.7" lengthAdjust="spacingAndGlyphs">10 / 10</text>
+<rect x="485.5" y="135.5" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="162.9" font-size="14" fill="#1c1c1c" textLength="80.1" lengthAdjust="spacingAndGlyphs">共同ホスト 1</text>
+<use href="#i-close" x="933" y="148.1" width="20" height="20" color="#5a5a5a"/>
+<rect x="485.5" y="190.8" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="218.3" font-size="14" fill="#1c1c1c" textLength="82.1" lengthAdjust="spacingAndGlyphs">共同ホスト 2</text>
+<use href="#i-close" x="933" y="203.5" width="20" height="20" color="#5a5a5a"/>
+<rect x="485.5" y="246.2" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="273.7" font-size="14" fill="#1c1c1c" textLength="82.4" lengthAdjust="spacingAndGlyphs">共同ホスト 3</text>
+<use href="#i-close" x="933" y="258.9" width="20" height="20" color="#5a5a5a"/>
+<rect x="485.5" y="301.6" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="329.1" font-size="14" fill="#1c1c1c" textLength="82.7" lengthAdjust="spacingAndGlyphs">共同ホスト 4</text>
+<use href="#i-close" x="933" y="314.3" width="20" height="20" color="#5a5a5a"/>
+<rect x="485.5" y="357" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="384.5" font-size="14" fill="#1c1c1c" textLength="82.3" lengthAdjust="spacingAndGlyphs">共同ホスト 5</text>
+<use href="#i-close" x="933" y="369.7" width="20" height="20" color="#5a5a5a"/>
+<rect x="485.5" y="412.4" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="439.9" font-size="14" fill="#1c1c1c" textLength="82.6" lengthAdjust="spacingAndGlyphs">共同ホスト 6</text>
+<use href="#i-close" x="933" y="425.1" width="20" height="20" color="#5a5a5a"/>
+<rect x="485.5" y="467.8" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="495.3" font-size="14" fill="#1c1c1c" textLength="81.6" lengthAdjust="spacingAndGlyphs">共同ホスト 7</text>
+<use href="#i-close" x="933" y="480.5" width="20" height="20" color="#5a5a5a"/>
+<rect x="485.5" y="523.2" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="550.7" font-size="14" fill="#1c1c1c" textLength="82.6" lengthAdjust="spacingAndGlyphs">共同ホスト 8</text>
+<use href="#i-close" x="933" y="535.9" width="20" height="20" color="#5a5a5a"/>
+<rect x="485.5" y="578.6" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="606.1" font-size="14" fill="#1c1c1c" textLength="82.6" lengthAdjust="spacingAndGlyphs">共同ホスト 9</text>
+<use href="#i-close" x="933" y="591.3" width="20" height="20" color="#5a5a5a"/>
+<rect x="485.5" y="634" width="429" height="45.4" rx="11.5" fill="#f7f7f7" stroke="#a6a6a6"/>
+<text x="499" y="661.5" font-size="14" fill="#1c1c1c" textLength="88.8" lengthAdjust="spacingAndGlyphs">共同ホスト 10</text>
+<use href="#i-close" x="933" y="646.7" width="20" height="20" color="#5a5a5a"/>
+<text x="485" y="702.9" font-size="12" fill="#5a5a5a" textLength="155.9" lengthAdjust="spacingAndGlyphs">共同ホストは10人までです。</text>
+<text x="485" y="732" font-size="12" fill="#5a5a5a" textLength="393.6" lengthAdjust="spacingAndGlyphs">共同ホストには専用リンクを発行します。録画の開始と停止ができます。</text>
+<rect x="485" y="760" width="470" height="46" rx="23" fill="#3d3d3d"/>
+<text x="638.8" y="788.3" font-size="14" font-weight="650" fill="#ffffff" textLength="139.3" lengthAdjust="spacingAndGlyphs">作成してリンクを発行</text>
+<use href="#i-right" x="785.2" y="775" width="16" height="16" color="#ffffff"/>
+</svg>

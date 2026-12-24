@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-label="clowdermeet ワイヤーフレーム: 入室前 / 招待を確認中 (1440 x 900)" font-family="sans-serif">
+<title>clowdermeet ワイヤーフレーム: 入室前 / 招待を確認中 (1440 x 900)</title>
+<defs>
+<symbol id="i-clock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g></symbol>
+<symbol id="i-left" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m6-6-6 6 6 6"/></g></symbol>
+</defs>
+<rect width="1440" height="900" fill="#f4f4f4"/>
+<rect x="691.5" y="338.5" width="57" height="57" rx="28.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-clock" x="705.5" y="352.5" width="29" height="29" color="#303030"/>
+<text x="594.4" y="448" font-size="25" font-weight="700" fill="#1c1c1c" textLength="251" lengthAdjust="spacingAndGlyphs">招待を確認しています</text>
+<text x="574.1" y="489" font-size="14" fill="#5a5a5a" textLength="291.8" lengthAdjust="spacingAndGlyphs">会議の情報と参加する役割を確認しています。</text>
+<rect x="632" y="523.9" width="176" height="38" rx="19" fill="#3d3d3d"/>
+<use href="#i-left" x="648" y="532.9" width="20" height="20" color="#ffffff"/>
+<text x="675" y="547.8" font-size="13" font-weight="650" fill="#ffffff" textLength="117" lengthAdjust="spacingAndGlyphs">ミーティングを作成</text>
+</svg>

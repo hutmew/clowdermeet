@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-label="clowdermeet ワイヤーフレーム: 入室前 / 無効な招待 (1440 x 900)" font-family="sans-serif">
+<title>clowdermeet ワイヤーフレーム: 入室前 / 無効な招待 (1440 x 900)</title>
+<defs>
+<symbol id="i-left" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m6-6-6 6 6 6"/></g></symbol>
+<symbol id="i-link" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 14 6-6m-4 9-2 2a5 5 0 0 1-7-7l3-3a5 5 0 0 1 6-1m2-3 1-1a5 5 0 0 1 7 7l-3 3a5 5 0 0 1-6 1"/></g></symbol>
+</defs>
+<rect width="1440" height="900" fill="#f4f4f4"/>
+<rect x="691.5" y="338.5" width="57" height="57" rx="28.5" fill="#e0e0e0" stroke="#a6a6a6"/>
+<use href="#i-link" x="705.5" y="352.5" width="29" height="29" color="#303030"/>
+<text x="555.9" y="448" font-size="25" font-weight="700" fill="#1c1c1c" textLength="328" lengthAdjust="spacingAndGlyphs">この招待リンクは使えません</text>
+<text x="539.8" y="489" font-size="14" fill="#5a5a5a" textLength="360.5" lengthAdjust="spacingAndGlyphs">リンクが正しいか、送ってくれた人に確認してください。</text>
+<rect x="652" y="524.4" width="136" height="37" rx="11.5" fill="#ebebeb" stroke="#a6a6a6"/>
+<use href="#i-left" x="667.5" y="532.9" width="20" height="20" color="#1c1c1c"/>
+<text x="694.5" y="547.8" font-size="13" font-weight="550" fill="#1c1c1c" textLength="78" lengthAdjust="spacingAndGlyphs">招待を再確認</text>
+</svg>
