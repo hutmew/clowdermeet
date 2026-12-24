@@ -5,6 +5,7 @@ mod recover;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use clowdermeet_protocol::{
     AudioTrack, Gap, ParticipantId, RecordingId, RecordingManifest, RoomId, UnixMillis,
@@ -22,7 +23,8 @@ pub struct Recording {
     dir: PathBuf,
     recording_id: RecordingId,
     room_id: RoomId,
-    started_at: UnixMillis,
+    /// Sample 0. Until the clock starts this is only when the files were made.
+    pub started_at: UnixMillis,
     /// Slots before this one are on disk and final.
     committed: u64,
     participants: Vec<Participant>,
@@ -48,23 +50,29 @@ struct Participant {
 type Slot = Box<[i32; SLOT_SAMPLES]>;
 
 impl Recording {
+    /// Names `people` on the disk, so that they are known even if this program is killed right after the
+    /// start.
     pub fn create(
         dir: PathBuf,
         recording_id: RecordingId,
         room_id: RoomId,
-        started_at: UnixMillis,
+        people: impl IntoIterator<Item = (ParticipantId, String)>,
     ) -> io::Result<Self> {
         let mut recording = Self {
             mixed: WavFile::create(&dir.join(MIXED_FILE))?,
             dir,
             recording_id,
             room_id,
-            started_at,
+            started_at: SystemTime::now().into(),
             committed: 0,
             participants: Vec::new(),
             unnamed: false,
         };
-        recording.checkpoint()?;
+        for (id, name) in people {
+            recording.participant(id, name)?;
+        }
+        // Not a checkpoint: that waits for the disk once for every file, and they are all still empty.
+        recording.save_manifest()?;
         // From now on it is there after a power failure too.
         if let Some(parent) = recording.dir.parent() {
             File::open(parent)?.sync_all()?;
@@ -89,7 +97,7 @@ impl Recording {
             silence: Silence::None,
             gaps: Vec::new(),
         });
-        // Not written at once: with many people at the start that takes seconds.
+        // Not written at once, because others may come at the same moment.
         self.unnamed = true;
         Ok(self.participants.len() - 1)
     }
@@ -124,7 +132,7 @@ impl Recording {
 
     fn write(&mut self, until: u64) -> io::Result<()> {
         let count = until.saturating_sub(self.committed) as usize;
-        if self.unnamed && count > 0 {
+        if self.unnamed {
             // Nobody could tell after a crash whose audio it is.
             self.checkpoint()?;
         }
@@ -179,13 +187,16 @@ impl Recording {
             done = done.and(file.set_length(duration_samples));
         }
         done?;
+        self.save_manifest()
+    }
 
+    fn save_manifest(&mut self) -> io::Result<RecordingManifest> {
         let manifest = RecordingManifest {
             recording_id: self.recording_id.clone(),
             room_id: self.room_id.clone(),
             started_at: self.started_at,
             sample_rate: SAMPLE_RATE,
-            duration_samples,
+            duration_samples: self.committed * SLOT_SAMPLES as u64,
             participants: self.tracks(),
             mixed_file: MIXED_FILE.into(),
             videos: Vec::new(),
@@ -291,7 +302,7 @@ mod tests {
 
     fn recording(dir: &Path) -> Recording {
         let id = RecordingId("rec1".into());
-        Recording::create(dir.into(), id, RoomId("r1".into()), UnixMillis(1_000)).unwrap()
+        Recording::create(dir.into(), id, RoomId("r1".into()), []).unwrap()
     }
 
     fn person(recording: &mut Recording, id: &str) -> usize {
@@ -373,6 +384,10 @@ mod tests {
             let manifest = read_manifest(dir.path()).unwrap();
             assert_eq!(manifest.participants.last().unwrap().participant_id.0, name);
         }
+        // Also while it is too early to write any audio.
+        person(&mut recording, "late");
+        recording.commit(10).unwrap();
+        assert_eq!(read_manifest(dir.path()).unwrap().participants.len(), 3);
     }
 
     #[test]

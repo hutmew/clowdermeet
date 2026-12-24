@@ -148,13 +148,10 @@ mod tests {
     fn killed() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let ids = (RecordingId("rec1".into()), RoomId("r1".into()));
-        let mut recording =
-            Recording::create(dir.path().into(), ids.0, ids.1, UnixMillis(1_000)).unwrap();
-        let person = |name: &str| (ParticipantId(name.into()), name.into());
-        let (id, name) = person("host");
-        let host = recording.participant(id, name).unwrap();
-        let (id, name) = person("guest");
-        let guest = recording.participant(id, name).unwrap();
+        let people = ["host", "guest"].map(|name| (ParticipantId(name.into()), name.into()));
+        let mut recording = Recording::create(dir.path().into(), ids.0, ids.1, people).unwrap();
+        recording.started_at = UnixMillis(1_000);
+        let (host, guest) = (0, 1);
         for slot in 0..END {
             let loudness = 100 + slot as i16;
             recording.add(host, slot, &[loudness; SLOT_SAMPLES]);
@@ -210,6 +207,20 @@ mod tests {
         let sum = |n: usize| host[n] + guest[n];
         assert!((0..=last).all(|n| mixed[n] == sum(n)));
         assert_eq!(recover_again(dir.path()), manifest, "it can be done again");
+    }
+
+    #[test]
+    fn whoever_was_there_at_the_start_has_a_name_even_if_nothing_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = (RecordingId("rec1".into()), RoomId("r1".into()));
+        let people = ["Hana", "Ken"].map(|name| (ParticipantId(name.into()), name.into()));
+        Recording::create(dir.path().into(), ids.0, ids.1, people).unwrap();
+        let manifest = recover_again(dir.path());
+        assert_eq!(manifest.recording_id.0, "rec1");
+        assert_eq!(manifest.duration_samples, 0);
+        let tracks = manifest.participants.iter();
+        let names = tracks.map(|track| (&*track.file, &*track.display_name));
+        assert_eq!(names.collect::<Vec<_>>(), [(HOST, "Hana"), (GUEST, "Ken")]);
     }
 
     #[test]

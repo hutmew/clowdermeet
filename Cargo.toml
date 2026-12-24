@@ -7,6 +7,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "AGPL-3.0-or-later"
+authors = ["hutmew"]
+repository = "https://github.com/hutmew/clowdermeet"
 
 [workspace.dependencies]
 clowdermeet-protocol = { path = "crates/protocol" }
@@ -44,7 +47,8 @@ debug = "line-tables-only"
 
 # What finishing a video computes with. Without optimization it takes ten times as long.
 [profile.dev.package]
-fdk-aac-sys.opt-level = 3
+chelys-aac.opt-level = 3
+chelys-core.opt-level = 3
 rust_h264.opt-level = 3
 symphonia-codec-aac.opt-level = 3
 symphonia-core.opt-level = 3

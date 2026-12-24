@@ -31,7 +31,7 @@ type Result<T> = std::result::Result<T, RecorderError>;
 const SECOND: i64 = SAMPLE_RATE as i64;
 /// How far the pictures may be from the sound.
 const TOLERANCE: i64 = SECOND * 80 / 1000;
-/// So many samples of the sound are compared at a time.
+/// So many samples of the sound are compared at a time, and more at the end, because a short rest says little.
 const COMPARED: usize = 10 * SAMPLE_RATE as usize;
 /// The loudness below which it does not matter whether two sounds are alike.
 const QUIET: f64 = 0.001;
@@ -163,7 +163,9 @@ fn check_sound(finished: &Path, mixed: &File, begin: u64, end: u64, delay: usize
     let mut frame = Vec::new();
     let mut too_early = delay;
     while position < end {
-        while heard.len() < COMPARED
+        let left = (end - position) as usize;
+        let count = if left < 2 * COMPARED { left } else { COMPARED };
+        while heard.len() < count
             && let Some(packet) = file.next_packet().map_err(unfit)?
         {
             if packet.track_id == track {
@@ -173,7 +175,6 @@ fn check_sound(finished: &Path, mixed: &File, begin: u64, end: u64, delay: usize
                 too_early = too_early.saturating_sub(frame.len());
             }
         }
-        let count = COMPARED.min((end - position) as usize);
         let recorded = wav::read(mixed, position, count)?;
         if heard.len() < count || !alike(&recorded, &heard[..count]) {
             let second = (position - begin) / u64::from(SAMPLE_RATE);
@@ -187,22 +188,38 @@ fn check_sound(finished: &Path, mixed: &File, begin: u64, end: u64, delay: usize
 
 /// Being one millisecond apart is enough to make talk or music unlike.
 fn alike(recorded: &[i16], heard: &[f32]) -> bool {
-    let (mut both, mut of_recorded, mut of_heard) = (0.0, 0.0, 0.0);
-    for (recorded, heard) in recorded.iter().zip(heard) {
-        let (recorded, heard) = (f64::from(*recorded) / 32768.0, f64::from(*heard));
-        both += recorded * heard;
-        of_recorded += recorded * recorded;
-        of_heard += heard * heard;
-    }
+    let recorded = recorded.iter().map(|sample| f64::from(*sample) / 32768.0);
+    let recorded: Vec<f64> = recorded.collect();
+    let heard: Vec<f64> = heard.iter().map(|sample| f64::from(*sample)).collect();
     let quiet = recorded.len() as f64 * QUIET * QUIET;
-    if of_recorded < quiet {
-        return of_heard < 4.0 * quiet;
+    if product(&recorded, &recorded) < quiet {
+        return product(&heard, &heard) < 4.0 * quiet;
     }
-    both > 0.9 * (of_recorded * of_heard).sqrt()
+    // In place of noise above 4 kHz AAC may give other noise that sounds the same.
+    let (recorded, heard) = (without_treble(recorded), without_treble(heard));
+    let of_each = product(&recorded, &recorded) * product(&heard, &heard);
+    product(&recorded, &heard) > 0.9 * of_each.sqrt()
+}
+
+fn product(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// Half of what is at 2 kHz stays, a quarter at 4 kHz, and less above.
+fn without_treble(mut sound: Vec<f64>) -> Vec<f64> {
+    for _ in 0..2 {
+        let mut smooth = 0.0;
+        for sample in &mut sound {
+            smooth += (*sample - smooth) / 4.0;
+            *sample = smooth;
+        }
+    }
+    sound
 }
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::TAU;
     use std::path::PathBuf;
 
     use clowdermeet_protocol::{RecordingId, RoomId};
@@ -225,6 +242,10 @@ mod tests {
 
     impl Folder {
         fn new(video: &[u8], sound: impl Fn(u32) -> f64) -> Self {
+            Self::with(video, (0..SECONDS * SAMPLE_RATE).map(sound))
+        }
+
+        fn with(video: &[u8], sound: impl Iterator<Item = f64>) -> Self {
             let folder = Self(tempfile::tempdir().unwrap());
             fs::write(folder.path("video.mp4"), video).unwrap();
             let spec = hound::WavSpec {
@@ -234,8 +255,8 @@ mod tests {
                 sample_format: hound::SampleFormat::Int,
             };
             let mut mixed = hound::WavWriter::create(folder.path("mixed.wav"), spec).unwrap();
-            for n in 0..SECONDS * SAMPLE_RATE {
-                mixed.write_sample((sound(n) * 32767.0) as i16).unwrap();
+            for sample in sound {
+                mixed.write_sample((sample * 32767.0) as i16).unwrap();
             }
             mixed.finalize().unwrap();
             folder
@@ -270,6 +291,64 @@ mod tests {
         f64::from(u8::from(loud)) * 0.4 * (random(u64::from(n / 24)) - 0.5)
     }
 
+    fn wave(hertz: f64, n: u32) -> f64 {
+        (TAU * hertz * f64::from(n) / f64::from(SAMPLE_RATE)).sin()
+    }
+
+    /// A low voice that goes up and down.
+    fn voice(n: u32) -> f64 {
+        let cycles = 110.0 * f64::from(n) / f64::from(SAMPLE_RATE) + 4.0 * wave(0.6, n);
+        let tones = (1..20).map(|k| (TAU * f64::from(k) * cycles).sin() / f64::from(k));
+        0.5 * wave(1.5, n).max(0.0) * tones.sum::<f64>()
+    }
+
+    fn whisper(n: u32) -> f64 {
+        wave(1.5, n).max(0.0) * (random(u64::from(n / 8)) - random(u64::from(n / 8 + 8)))
+    }
+
+    fn music(n: u32) -> f64 {
+        (wave(220.0, n) + wave(277.2, n) + wave(329.6, n)) / 3.0
+    }
+
+    fn white_noise(n: u32) -> f64 {
+        2.0 * random(n.into()) - 1.0
+    }
+
+    fn hiss(n: u32) -> f64 {
+        random(u64::from(n) + 1) - random(n.into())
+    }
+
+    fn three_seconds(sound: impl Fn(u32) -> f64) -> Vec<f64> {
+        (0..3 * SAMPLE_RATE).map(sound).collect()
+    }
+
+    fn sounds() -> [(&'static str, Vec<f64>); 5] {
+        [
+            ("voice", three_seconds(voice)),
+            ("whisper", three_seconds(whisper)),
+            ("music", three_seconds(music)),
+            ("white noise", three_seconds(white_noise)),
+            ("hiss", three_seconds(hiss)),
+        ]
+    }
+
+    /// Checks a video with the sound of one recording against the audio file of another.
+    fn check(decibels: i32, in_video: &[f64], in_file: &[f64]) -> Result<()> {
+        let loudness = 10f64.powf(f64::from(decibels) / 20.0);
+        let folder = |video, sound: &[f64]| {
+            Folder::with(video, sound.iter().map(|sample| loudness * sample))
+        };
+        let (video, other) = (folder(EGRESS, in_video), folder(b"", in_file));
+        let mixed = |folder: &Folder| File::open(folder.path("mixed.wav")).unwrap();
+        let pictures = Pictures::open(&video.path("video.mp4")).unwrap();
+        let end = in_video.len().min(in_file.len()) as u64;
+        let sound = Sound::new(mixed(&video), 0, end).unwrap();
+        let delay = sound.delay();
+        let finished = video.path("finished.mp4");
+        mp4::write(&pictures, 0, sound, &finished).unwrap();
+        check_sound(&finished, &mixed(&other), 0, end, delay)
+    }
+
     #[test]
     fn the_finished_video_has_the_right_sound_from_beginning_to_end() {
         let folder = Folder::new(EGRESS, talk);
@@ -302,10 +381,58 @@ mod tests {
             .unwrap()
             .delay();
         check_sound(&finished, &mixed, begin, end, delay).unwrap();
-        check_sound(&finished, &mixed, begin + 240, end, delay).unwrap_err();
+        check_sound(&finished, &mixed, begin + 48, end, delay).unwrap_err();
         let original = Pictures::open(&folder.path("video.mp4")).unwrap();
         check_pictures(&original, begin as i64, &finished).unwrap();
         check_pictures(&original, begin as i64 + SECOND / 8, &finished).unwrap_err();
+    }
+
+    /// From what nobody hears to what does not fit into the file.
+    #[test]
+    fn the_right_sound_is_right_at_every_loudness() {
+        for (name, sound) in sounds() {
+            for decibels in (-72..=12).step_by(4) {
+                let checked = check(decibels, &sound, &sound);
+                assert!(checked.is_ok(), "{name}, {decibels} dB: {checked:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sound_that_is_early_or_late_or_missing_or_another_is_wrong() {
+        let sounds = sounds();
+        let silence = three_seconds(|_| 0.0);
+        for (n, (name, sound)) in sounds.iter().enumerate() {
+            let other = &sounds[(n + 1) % sounds.len()].1;
+            for decibels in [-40, 12] {
+                for (what, in_video, in_file) in [
+                    ("early", &sound[48..], &sound[..]),
+                    ("late", &sound[..], &sound[48..]),
+                    ("missing", &silence[..], &sound[..]),
+                    ("in silence", &sound[..], &silence[..]),
+                    ("another", &other[..], &sound[..]),
+                ] {
+                    let checked = check(decibels, in_video, in_file);
+                    assert!(checked.is_err(), "{name}, {decibels} dB, {what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_click_in_silence_is_enough() {
+        let click = |at| three_seconds(|n| f64::from(u8::from((at..at + 5).contains(&n))));
+        check(0, &click(100_000), &click(100_000)).unwrap();
+        check(0, &click(100_000), &click(100_048)).unwrap_err();
+    }
+
+    /// The few milliseconds after the last ten seconds alone have more noise of AAC than sound.
+    #[test]
+    fn a_video_may_end_right_after_something_loud() {
+        let loud = 10 * SAMPLE_RATE;
+        let faint = (0..240).map(|n| 0.003 * wave(440.0, n));
+        let sound: Vec<f64> = (0..loud).map(white_noise).chain(faint).collect();
+        check(0, &sound, &sound).unwrap();
     }
 
     #[test]

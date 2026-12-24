@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use clowdermeet_protocol::{AudioTrack, RecordingId, RecordingManifest, RoomId};
-use clowdermeet_recorder::{RecorderConfig, RecorderHandle};
+use clowdermeet_recorder::{RecorderConfig, RecorderHandle, read_manifest};
 use livekit::SimulateScenario;
 use livekit::prelude::*;
 use tempfile::TempDir;
@@ -158,6 +158,14 @@ async fn everybody_who_is_there_is_recorded_from_the_first_moment() {
     let handle = start(&stage, &dir).await;
     println!("started after {:?}", asked.elapsed());
     assert!(asked.elapsed() < SECOND);
+    // Killed now it would leave no sound, but everybody's name.
+    let left = read_manifest(&dir.path().join("rec")).unwrap();
+    let mut names: Vec<_> = (left.participants.iter())
+        .map(|track| &*track.display_name)
+        .collect();
+    names.sort();
+    let everybody = [0, 1, 2, 3, 4, 5].map(|n| format!("person-{n}"));
+    assert_eq!(names, everybody);
     sleep(2 * SECOND).await;
     let files = Files {
         manifest: handle.stop().await.unwrap(),

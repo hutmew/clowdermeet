@@ -71,15 +71,16 @@ pub async fn start(config: RecorderConfig) -> Result<RecorderHandle, RecorderErr
     std::fs::create_dir_all(&config.output_dir)?;
     let (room, mut events) = room::join(&config.livekit_url, &config.livekit_token).await?;
     let tracks = room::hear(&room, &mut events).await?;
-
-    let zero = Instant::now();
-    let started_at = UnixMillis::from(SystemTime::now());
-    let recording = Recording::create(
+    let mut recording = Recording::create(
         config.output_dir,
         config.recording_id,
         config.room_id,
-        started_at,
+        tracks.people(),
     )?;
+
+    let zero = Instant::now();
+    let started_at = UnixMillis::from(SystemTime::now());
+    recording.started_at = started_at;
 
     let (stop, stopped) = oneshot::channel();
     let runtime = Handle::current();

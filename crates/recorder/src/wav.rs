@@ -20,11 +20,9 @@ pub struct WavFile {
 
 impl WavFile {
     pub fn create(path: &Path) -> io::Result<Self> {
-        let wav = Self {
-            file: File::create(path)?,
-        };
-        wav.set_length(0)?;
-        Ok(wav)
+        let file = File::create(path)?;
+        file.write_all_at(&header(0), 0)?;
+        Ok(Self { file })
     }
 
     /// Leaves what is there as it is, even if it is not a whole WAV file.

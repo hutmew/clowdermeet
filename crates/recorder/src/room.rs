@@ -226,6 +226,12 @@ impl Tracks {
         }
     }
 
+    /// Everybody who has a microphone or shares sound.
+    pub fn people(&self) -> impl Iterator<Item = (ParticipantId, String)> {
+        let places = self.places.values();
+        places.map(|place| (place.id.clone(), place.name.clone()))
+    }
+
     /// Whether audio arrives from everybody whose microphone is on.
     async fn hear_everybody(&self, room: &Room) -> bool {
         let people = room.remote_participants();
@@ -330,7 +336,7 @@ async fn read_buffer(track: &RemoteAudioTrack) -> Option<BufferReading> {
 
 #[cfg(test)]
 mod tests {
-    use clowdermeet_protocol::{RecordingId, RoomId, UnixMillis};
+    use clowdermeet_protocol::{RecordingId, RoomId};
     use livekit::SimulateScenario;
     use tokio::time::sleep;
 
@@ -350,7 +356,8 @@ mod tests {
         let (room, mut events) = join(&stage.url, &stage.recorder_token()).await.unwrap();
         let tracks = hear(&room, &mut events).await.unwrap();
         let (rec, meeting) = (RecordingId("rec".into()), RoomId(stage.room.clone()));
-        let recording = Recording::create(dir.path().into(), rec, meeting, UnixMillis(0)).unwrap();
+        let recording =
+            Recording::create(dir.path().into(), rec, meeting, tracks.people()).unwrap();
         let (stop, stopped) = oneshot::channel();
         let break_connection = async {
             for scenario in [
@@ -403,7 +410,8 @@ mod tests {
         let (room, mut events) = join(&stage.url, &stage.recorder_token()).await.unwrap();
         let tracks = hear(&room, &mut events).await.unwrap();
         let (rec, meeting) = (RecordingId("rec".into()), RoomId(stage.room.clone()));
-        let recording = Recording::create(dir.path().into(), rec, meeting, UnixMillis(0)).unwrap();
+        let recording =
+            Recording::create(dir.path().into(), rec, meeting, tracks.people()).unwrap();
         let (stop, stopped) = oneshot::channel();
         let until = |second| sleep((zero + Duration::from_secs(second)) - Instant::now());
         let stand_still = async {
