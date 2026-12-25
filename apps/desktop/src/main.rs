@@ -4,11 +4,10 @@ use clowdermeet_desktop::api::Api;
 use clowdermeet_desktop::backend::Online;
 use clowdermeet_desktop::options::{Options, USAGE};
 use clowdermeet_desktop::ui::lobby::Prefill;
-use clowdermeet_desktop::ui::{Meeting, menu};
+use clowdermeet_desktop::ui::{Meeting, frame, menu, theme};
 use gpui_kit::assets::Assets;
-use gpui_kit::component::Theme;
 use gpui_kit::prelude::*;
-use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, WindowingRequest, px, size};
+use gpui_kit::{Bounds, WindowBounds, WindowOptions, WindowingRequest, px, size};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
@@ -39,7 +38,8 @@ fn main() -> anyhow::Result<()> {
         name: options.name,
         join_when_ready: options.join,
         lost: None,
-        notice: None,
+        ended: None,
+        assistant: None,
     };
 
     let background = options.background;
@@ -51,7 +51,7 @@ fn main() -> anyhow::Result<()> {
     application.run(move |cx| {
         gpui_kit::init(cx);
         gpui_kit::component::set_locale("ja");
-        Theme::sync_system_appearance(None, cx);
+        theme::apply(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         menu::set_up(cx);
         let window = WindowOptions {
@@ -63,14 +63,12 @@ fn main() -> anyhow::Result<()> {
             window_min_size: Some(size(px(640.), px(480.))),
             show: !background,
             focus: !background,
-            titlebar: Some(TitlebarOptions {
-                title: Some("clowdermeet".into()),
-                ..Default::default()
-            }),
+            titlebar: Some(frame::titlebar("clowdermeet")),
             ..Default::default()
         };
         gpui_kit::open_window(window, cx, |window, cx| {
-            cx.new(|cx| Meeting::new(backend, prefill, window, cx))
+            let meeting = cx.new(|cx| Meeting::new(backend, prefill, window, cx));
+            cx.new(|_| frame::Frame::new(meeting))
         })
         .detach_and_log_err(cx);
         if !background {

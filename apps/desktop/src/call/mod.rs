@@ -21,7 +21,7 @@ pub enum CallError {
     Unreachable,
     #[error("通話サーバーに参加を拒否されました。招待リンクから参加し直してください。")]
     Rejected,
-    #[error("通話に接続できませんでした。もう一度お試しください。")]
+    #[error("接続できませんでした。もう一度お試しください。")]
     Other,
 }
 
@@ -99,6 +99,12 @@ pub struct Member {
     pub video: Option<VideoFeed>,
 }
 
+impl Member {
+    pub fn shares_screen(&self) -> bool {
+        self.video.as_ref().is_some_and(|feed| feed.is_screen)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Voice {
     /// Sends no audio at all.
@@ -112,6 +118,9 @@ pub enum Voice {
 #[derive(Clone, Debug)]
 pub struct VideoFeed {
     pub track: String,
+    /// What somebody shares of their screen, which has to be seen up to its edges. Otherwise it is
+    /// their camera.
+    pub is_screen: bool,
     pub pictures: watch::Receiver<Option<Picture>>,
     pub meter: Arc<PictureMeter>,
 }

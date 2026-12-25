@@ -1,0 +1,9 @@
+/* The order counts: later files win over earlier ones with selectors of the same weight. Each screen changes only its
+   own file. `parts` holds what several screens share. */
+@import "./base.css";
+@import "./parts.css";
+@import "./outside.css";
+@import "./prejoin.css";
+@import "./room.css";
+@import "./ai.css";
+@import "./records.css";

@@ -85,7 +85,7 @@ describe(`${minutes} minutes with three people and video`, () => {
     }
 
     const asked = Date.now();
-    await host.press("録画を停止");
+    await host.stopRecording();
     await allAreTold([host, coHost, desktop], "", 150);
     say(`everybody can go on ${round((Date.now() - asked) / 1000)} s after stop`);
     assert.ok(Date.now() - asked < 10_000, "a stop does not take longer the longer the recording is");
@@ -144,8 +144,7 @@ describe(`${minutes} minutes with three people and video`, () => {
 
   it("the MP4 plays from the server at once, at any place", async () => {
     const size = statSync(files.video().path).size;
-    await host.press("録画一覧");
-    const list = host.page.getByRole("region", { name: "録画一覧" });
+    const list = await host.openRecordings();
     const pressed = Date.now();
     await list.getByRole("button", { name: "映像（全員）を再生" }).click();
     const player = list.locator("video");

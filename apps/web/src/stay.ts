@@ -11,6 +11,8 @@ export type Stay = Choices & {
   roomId: RoomId;
   participantId: ParticipantId;
   session: SessionToken;
+  /** On the server's clock. Coming back is not joining anew. */
+  joinedAt: number;
 };
 
 const key = "clowdermeet:stay";

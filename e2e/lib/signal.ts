@@ -53,7 +53,10 @@ export function pretendDevices(look: Look) {
   }, 100);
 
   function voice(): MediaStreamTrack {
-    const audio = new AudioContext();
+    // Without a loudspeaker. A context that has one stops for a moment when the Mac changes to another one, for example
+    // to earphones that somebody puts on, and no real microphone does that. TypeScript does not know the option yet.
+    const nowhere = { latencyHint: "interactive", sinkId: { type: "none" } } as const;
+    const audio = new AudioContext(nowhere);
     const tone = new OscillatorNode(audio, { frequency: look.hertz });
     // Never quite silent, like a real microphone.
     const hush = 0.002;

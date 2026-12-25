@@ -1,6 +1,16 @@
 // Who may see the recordings, the guest link, and the files themselves.
 import type { Page } from "@playwright/test";
-import { expect, createRoom, join, test } from "./fixtures";
+import {
+  chooseRecording,
+  createRoom,
+  expect,
+  join,
+  openPeople,
+  openRecords,
+  people,
+  recordingMark,
+  test,
+} from "./fixtures";
 
 const listButton = (page: Page) => page.getByRole("button", { name: "録画一覧" });
 const list = (page: Page) => page.getByRole("region", { name: "録画一覧" });
@@ -8,10 +18,9 @@ const everyone = (page: Page) => page.getByRole("radio", { name: "参加者全�
 const hostsOnly = (page: Page) => page.getByRole("radio", { name: "ホストと共同ホストのみ" });
 
 async function recordAudio(host: Page) {
-  await host.getByRole("button", { name: "録画を開始" }).click();
-  await host.getByRole("menuitem", { name: "音声のみ" }).click();
-  await host.getByRole("button", { name: "録画を停止" }).click();
-  await expect(host.getByRole("button", { name: "録画を開始" })).toBeVisible();
+  await chooseRecording(host, "音声のみ");
+  await chooseRecording(host, "録画を停止");
+  await expect(recordingMark(host)).toHaveAccessibleName("録画を開始");
 }
 
 test("only the host decides whether guests see the recordings, and it shows at once", async ({ person }) => {
@@ -23,15 +32,18 @@ test("only the host decides whether guests see the recordings, and it shows at o
   await join(coHost, links.coHost, "相方");
   await join(guest, links.guest, "ゲスト太郎");
 
+  await openRecords(host);
   await expect(hostsOnly(host)).toBeChecked();
-  await expect(listButton(coHost)).toBeVisible();
+  await openPeople(guest);
+  await expect(people(guest, 3)).toBeVisible();
   await expect(listButton(guest)).toHaveCount(0);
   // A co-host reads the setting and has nothing to change it with.
-  const shown = coHost.getByRole("region", { name: "招待と公開範囲" });
+  await openRecords(coHost);
+  const shown = coHost.getByRole("complementary", { name: "サイドパネル" });
   await expect(shown).toContainText("録画を見たり保存したりできる人: ホストと共同ホストのみ");
   await expect(shown).toContainText("変更できるのはホストだけです");
   await expect(coHost.getByRole("radio")).toHaveCount(0);
-  await expect(guest.getByRole("region", { name: "招待と公開範囲" })).toHaveCount(0);
+  await expect(guest.getByText("録画を見たり保存したりできる人")).toHaveCount(0);
 
   // By keyboard: the arrow keys move between the two choices.
   await hostsOnly(host).focus();
@@ -50,11 +62,14 @@ test("only the host decides whether guests see the recordings, and it shows at o
   await hostsOnly(host).check();
   await expect(listButton(guest)).toHaveCount(0, { timeout: 2000 });
   await expect(list(guest)).toHaveCount(0);
-  await expect(guest.locator("audio[controls]")).toHaveCount(0);
+  await expect(guest.locator(".player")).toHaveCount(0);
   await guest.unroute("**/recordings");
 
   await everyone(host).check();
-  await expect(listButton(guest)).toBeVisible({ timeout: 2000 });
+  await guest.getByRole("button", { name: "その他の操作" }).click();
+  await expect(guest.getByRole("menuitem", { name: "録画一覧" })).toBeVisible({ timeout: 2000 });
+  // It does not open by itself.
+  await expect(list(guest)).toHaveCount(0);
 });
 
 test("a meeting created for everybody has the list for guests from the start", async ({ person }) => {
@@ -66,8 +81,9 @@ test("a meeting created for everybody has the list for guests from the start", a
   await host.getByLabel("ホストの名前").fill("司会");
   await everyone(host).check();
   await host.getByRole("button", { name: "作成してリンクを発行" }).click();
-  const link = await host.getByRole("textbox", { name: "ゲスト（全員共通）" }).inputValue();
+  const link = await host.getByRole("textbox", { name: "ゲストのリンク" }).inputValue();
   await join(guest, link, "ゲスト太郎");
+  await openPeople(guest);
   await expect(listButton(guest)).toBeVisible();
 });
 
@@ -81,10 +97,11 @@ test("a guest who has left sees the list only while the host allows it", async (
   const refused = guest.waitForResponse((r) => r.url().endsWith("/recordings") && r.status() === 403);
   await guest.getByRole("button", { name: "退出" }).click();
   await refused;
-  await expect(guest.getByRole("heading", { name: "ミーティングから退出しました。" })).toBeVisible();
+  await expect(guest.getByRole("heading", { name: "会議から退出しました" })).toBeVisible();
   await expect(list(guest)).toHaveCount(0);
   await expect(guest.getByRole("alert")).toHaveCount(0);
 
+  await openRecords(host);
   await everyone(host).check();
   await expect(list(guest).getByText("音声のみ")).toBeVisible();
   await hostsOnly(host).check();
@@ -96,7 +113,7 @@ test("files are played and saved from their own address, with seeking", async ({
   const links = await createRoom(host);
   await join(host, links.host, "司会");
   await recordAudio(host);
-  await listButton(host).click();
+  await openRecords(host);
   expect(mock.fileRequests).toEqual([]);
 
   await list(host).getByRole("button", { name: "全員の音声（ミックス）を再生" }).click();
@@ -119,7 +136,8 @@ test("files are played and saved from their own address, with seeking", async ({
   expect((await download).suggestedFilename()).toBe("host.wav");
   // Saving is not leaving the page, which would end the call.
   await expect(host.getByRole("button", { name: "退出" })).toBeVisible();
-  await expect(host.getByRole("region", { name: "参加者（1人）" })).toBeVisible();
+  await openPeople(host);
+  await expect(people(host, 1)).toBeVisible();
 });
 
 test("a recording that broke off says so, and a file that cannot be played is explained", async ({ person, mock }) => {
@@ -129,7 +147,7 @@ test("a recording that broke off says so, and a file that cannot be played is ex
   await recordAudio(host);
   mock.interruptNext = true;
   await recordAudio(host);
-  await listButton(host).click();
+  await openRecords(host);
   const items = list(host).locator("li:has(h3)");
   await expect(items).toHaveCount(2);
   // The newest is on top.
@@ -138,7 +156,7 @@ test("a recording that broke off says so, and a file that cannot be played is ex
 
   mock.forgetSessions();
   await items.first().getByRole("button", { name: "全員の音声（ミックス）を再生" }).click();
-  await expect(items.first().getByRole("alert")).toContainText("再生できませんでした");
+  await expect(items.first().getByRole("alert")).toContainText("ファイルを開けませんでした");
 });
 
 test("the host and co-hosts copy a guest link during the call", async ({ person }) => {
@@ -149,6 +167,7 @@ test("the host and co-hosts copy a guest link during the call", async ({ person 
   const links = await createRoom(host);
   await join(host, links.host, "司会");
   await join(coHost, links.coHost, "相方");
+  for (const page of [host, coHost]) await openPeople(page);
   const copy = (page: Page) => page.getByRole("button", { name: "ゲストの招待リンクをコピー" });
   const clipboard = () => host.evaluate(() => navigator.clipboard.readText());
 
@@ -162,7 +181,9 @@ test("the host and co-hosts copy a guest link during the call", async ({ person 
   expect(await clipboard()).toBe(link);
 
   await join(guest, link, "ゲスト太郎");
-  await expect(guest.getByText("あなたはゲストです")).toBeVisible();
+  await expect(guest.locator("footer").getByText("ゲスト", { exact: true })).toBeVisible();
+  await openPeople(guest);
+  await expect(people(guest, 3)).toBeVisible();
   await expect(copy(guest)).toHaveCount(0);
 
   // Without the clipboard the link is there to copy by hand.

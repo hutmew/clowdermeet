@@ -1,30 +1,15 @@
 import { readFile } from "node:fs/promises";
-import type { Page } from "@playwright/test";
-import { expect, createRoom, join, test } from "./fixtures";
-
-/** A short real video for the mock to serve: nothing on this machine can encode one outside a browser. */
-async function recordCanvas(page: Page): Promise<Buffer> {
-  const base64 = await page.evaluate(async () => {
-    const canvas = Object.assign(document.createElement("canvas"), { width: 320, height: 180 });
-    const draw = canvas.getContext("2d")!;
-    const recorder = new MediaRecorder(canvas.captureStream(10), { mimeType: "video/webm" });
-    const chunks: Blob[] = [];
-    recorder.ondataavailable = (e) => chunks.push(e.data);
-    recorder.start();
-    for (let i = 0; i < 10; i++) {
-      draw.fillStyle = i % 2 ? "#963" : "#369";
-      draw.fillRect(0, 0, 320, 180);
-      await new Promise((done) => setTimeout(done, 100));
-    }
-    await new Promise((done) => {
-      recorder.onstop = done;
-      recorder.stop();
-    });
-    const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
-    return btoa(String.fromCharCode(...bytes));
-  });
-  return Buffer.from(base64, "base64");
-}
+import {
+  chooseRecording,
+  createRoom,
+  expect,
+  join,
+  openRecords,
+  recordCanvas,
+  recordingMark,
+  recordingTime,
+  test,
+} from "./fixtures";
 
 test("keyboard: audio recording, upgrade to video, stop, list and playback", async ({ person, mock }) => {
   const host = await person();
@@ -34,51 +19,56 @@ test("keyboard: audio recording, upgrade to video, stop, list and playback", asy
   await join(host, links.host, "司会");
   await join(guest, links.guest, "ゲスト太郎");
   // So that the guest may see the list later on.
+  await openRecords(host);
   await host.getByRole("radio", { name: "参加者全員" }).check();
 
-  const record = host.getByRole("button", { name: "録画を開始" });
-  await record.focus();
+  const mark = recordingMark(host);
+  await expect(mark).toHaveAccessibleName("録画を開始");
+  await mark.focus();
   await host.keyboard.press("Enter");
   await expect(host.getByRole("menuitem", { name: "音声のみ" })).toBeFocused();
   await host.keyboard.press("ArrowDown");
   await expect(host.getByRole("menuitem", { name: "映像あり" })).toBeFocused();
   await host.keyboard.press("Escape");
   await expect(host.getByRole("menu")).toHaveCount(0);
-  await expect(record).toBeFocused();
+  await expect(mark).toBeFocused();
   await host.keyboard.press("Enter");
   await host.keyboard.press("Enter");
 
-  const stop = host.getByRole("button", { name: "録画を停止" });
-  await expect(stop).toBeFocused();
-  await expect(host.getByTestId("elapsed")).toHaveText(/0:0[1-9]/);
-  await expect(stop).toHaveAccessibleDescription(/0:0\d/);
+  await expect(mark).toHaveAccessibleName(/^音声のみを録音中0:0\d$/);
+  await expect(mark).toBeFocused();
   for (const page of [host, guest]) {
-    await expect(page.getByTestId("recording-notice")).toHaveText("このミーティングは録音中です（音声のみ）");
-    await expect(page.getByRole("timer")).toHaveText(/0:0\d/);
+    await expect(page.getByTestId("recording-notice")).toHaveText("音声のみを録音中");
+    await expect(recordingTime(page)).toHaveText(/0:0[1-9]/);
   }
-  await expect(guest.getByRole("button", { name: /録画を/ })).toHaveCount(0);
+  await expect(recordingMark(guest)).toHaveCount(0);
 
   // A late joiner is told before joining.
   const late = await person();
   await late.goto(links.coHost);
-  await expect(late.getByText("このミーティングは現在録画（録音）中です")).toBeVisible();
+  await expect(late.getByText("この会議は録画中です。")).toBeVisible();
   await late.getByLabel("表示名").fill("相方");
-  await late.getByRole("button", { name: "録画中のミーティングに参加" }).click();
+  await late.getByRole("button", { name: "録画中の会議に参加" }).click();
   await expect(late.getByTestId("recording-notice")).toContainText("録音中");
-  await expect(late.getByRole("button", { name: "録画を停止" })).toBeVisible();
-
-  await host.getByRole("button", { name: "映像も録画する" }).press("Enter");
-  await expect(guest.getByTestId("recording-notice")).toContainText("映像の録画を準備しています");
-  await expect(guest.getByTestId("recording-notice")).toHaveText("このミーティングは録画中です（映像と音声）");
-  await expect(host.getByRole("button", { name: "映像も録画する" })).toHaveCount(0);
-  await expect(stop).toBeFocused();
+  await recordingMark(late).click();
+  await expect(late.getByRole("menuitem", { name: "録画を停止" })).toBeVisible();
 
   await host.keyboard.press("Enter");
-  await expect(record).toBeVisible();
-  await expect(record).toBeFocused();
+  await expect(host.getByRole("menuitem", { name: "映像も録画する" })).toBeFocused();
+  await host.keyboard.press("Enter");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("録音中・映像準備中");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("映像と音声を録画中");
+  await expect(mark).toBeFocused();
+
+  await host.keyboard.press("Enter");
+  await expect(host.getByRole("menuitem")).toHaveText(["録画を停止"]);
+  await host.keyboard.press("Enter");
+  await expect(mark).toHaveAccessibleName("録画を開始");
+  await expect(mark).toBeFocused();
+  await expect(host.getByText("録画を停止しました")).toBeVisible();
   for (const page of [host, guest, late]) await expect(page.getByTestId("recording-notice")).toHaveText("");
 
-  await guest.getByRole("button", { name: "録画一覧" }).click();
+  await openRecords(guest);
   const list = guest.getByRole("region", { name: "録画一覧" });
   await expect(list.getByText("映像あり")).toBeVisible({ timeout: 10_000 });
   await list.getByRole("button", { name: "全員の音声（ミックス）を再生" }).click();
@@ -106,17 +96,18 @@ test("an open list gets the video as soon as a stop that was answered early is f
   mock.holdVideo = true;
   await join(host, links.host, "司会");
   await join(guest, links.guest, "ゲスト太郎");
+  await openRecords(host);
   await host.getByRole("radio", { name: "参加者全員" }).check();
-  await host.getByRole("button", { name: "録画を開始" }).click();
-  await host.getByRole("menuitem", { name: "映像あり" }).click();
-  await expect(guest.getByTestId("recording-notice")).toHaveText("このミーティングは録画中です（映像と音声）");
-  await guest.getByRole("button", { name: "録画一覧" }).click();
+  await chooseRecording(host, "映像あり");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("映像と音声を録画中");
+  await openRecords(guest);
   const list = guest.getByRole("region", { name: "録画一覧" });
 
-  await host.getByRole("button", { name: "録画を停止" }).click();
-  await expect(guest.getByTestId("recording-notice")).toHaveText("録画を停止しています");
-  await expect(host.getByRole("button", { name: "停止しています" })).toHaveAttribute("aria-disabled", "true");
-  await expect(list.getByText("映像を処理しています")).toBeVisible();
+  await chooseRecording(host, "録画を停止");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("録画停止中");
+  await expect(recordingMark(host)).toHaveAccessibleName("録画停止中");
+  await expect(recordingMark(host)).toHaveAttribute("aria-disabled", "true");
+  await expect(list.getByText("映像を処理中")).toBeVisible();
   const manifest = async () => {
     const download = guest.waitForEvent("download");
     await list.getByRole("link", { name: "録画情報（manifest）を保存" }).click();
@@ -129,7 +120,7 @@ test("an open list gets the video as soon as a stop that was answered early is f
   await mock.finishVideo();
   await expect(list.getByText("映像あり")).toBeVisible({ timeout: 2000 });
   await expect(list.getByRole("button", { name: "映像（全員）を再生" })).toBeVisible();
-  await expect(host.getByRole("button", { name: "録画を開始" })).toBeVisible();
+  await expect(recordingMark(host)).toHaveAccessibleName("録画を開始");
   // Not the copy that was loaded before the video was added.
   expect(await manifest()).toEqual({ videos: ["composite.webm"] });
 });
@@ -140,22 +131,50 @@ test("lost video is announced while audio goes on, and explained after the stop"
   const links = await createRoom(host);
   await join(host, links.host, "司会");
   await join(guest, links.guest, "ゲスト太郎");
-  await host.getByRole("button", { name: "録画を開始" }).click();
-  await host.getByRole("menuitem", { name: "映像あり" }).click();
-  await expect(guest.getByTestId("recording-notice")).toHaveText("このミーティングは録画中です（映像と音声）");
+  await chooseRecording(host, "映像あり");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("映像と音声を録画中");
 
   await mock.loseVideo();
   for (const page of [host, guest]) {
-    await expect(page.getByTestId("recording-notice")).toHaveText(
-      "このミーティングは録音中です（音声のみ）。失われた映像があります。音声の録音は続いています",
-    );
-    await expect(page.getByRole("timer")).toBeVisible();
+    await expect(page.getByTestId("recording-notice")).toHaveText("音声のみを録音中");
+    await expect(page.getByRole("alert")).toHaveText("失われた映像があります。音声の録音は続いています。");
+    await expect(recordingTime(page)).toBeVisible();
   }
-  await expect(host.getByRole("button", { name: "映像も録画する" })).toBeVisible();
+  await recordingMark(host).click();
+  await expect(host.getByRole("menuitem", { name: "映像も録画する" })).toBeVisible();
 
-  await host.getByRole("button", { name: "録画を停止" }).click();
-  await expect(guest.getByTestId("recording-notice")).toContainText("音声はすべて保存されています");
-  await expect(host.getByRole("button", { name: "録画を開始" })).toBeVisible();
+  await host.getByRole("menuitem", { name: "録画を停止" }).click();
+  for (const page of [host, guest]) {
+    await expect(page.getByTestId("recording-notice")).toHaveText("録画失敗");
+    await expect(page.getByRole("alert")).toContainText("音声はすべて保存されています");
+  }
+  await recordingMark(host).click();
+  await expect(host.getByRole("menuitem", { name: "音声のみ" })).toBeVisible();
+});
+
+test("the parts of a video that was lost and added again can be told apart", async ({ person, mock }) => {
+  const host = await person();
+  const links = await createRoom(host);
+  mock.videoFile = await recordCanvas(host);
+  await join(host, links.host, "司会");
+  await chooseRecording(host, "映像あり");
+  await expect(host.getByTestId("recording-notice")).toHaveText("映像と音声を録画中");
+  await mock.loseVideo();
+  await chooseRecording(host, "映像も録画する");
+  await expect(host.getByTestId("recording-notice")).toHaveText("映像と音声を録画中");
+  await chooseRecording(host, "録画を停止");
+  // The list, and not one of the notice's own.
+  await host.getByRole("alert").getByRole("button", { name: "録画一覧" }).click();
+  const list = host.getByRole("region", { name: "録画一覧" });
+  await expect(list.getByText("映像に欠けあり")).toBeVisible();
+  const parts = ["映像（全員）その1", "映像（全員）その2"];
+  await expect(list.getByText(/^映像（全員）/)).toHaveText(parts);
+  for (const [i, part] of parts.entries()) {
+    await expect(list.getByRole("button", { name: `${part}を再生` })).toBeVisible();
+    const download = host.waitForEvent("download");
+    await list.getByRole("link", { name: `${part}を保存` }).click();
+    expect((await download).suggestedFilename()).toBe(["composite-rescued.webm", "composite-2.webm"][i]);
+  }
 });
 
 test("the elapsed time does not depend on this computer's clock", async ({ person }) => {
@@ -172,10 +191,27 @@ test("the elapsed time does not depend on this computer's clock", async ({ perso
   await join(behind, links.host, "司会");
   await join(ahead, links.guest, "ゲスト太郎");
 
-  await behind.getByRole("button", { name: "録画を開始" }).click();
-  await behind.getByRole("menuitem", { name: "音声のみ" }).click();
-  for (const page of [behind, ahead]) await expect(page.getByRole("timer")).toHaveText(/^0:0[1-9]$/);
-  await expect(behind.getByTestId("elapsed")).toHaveText(/^0:0[1-9]$/);
+  await chooseRecording(behind, "音声のみ");
+  for (const page of [behind, ahead]) {
+    for (const time of [recordingTime(page), page.getByRole("timer", { name: "通話時間" })]) {
+      await expect(time).toHaveText(/^0:(0[1-9]|[1-5]\d)$/);
+    }
+  }
+});
+
+test("a state that nobody understands does not look like no recording", async ({ person, mock }) => {
+  const host = await person();
+  const guest = await person();
+  const links = await createRoom(host);
+  await join(host, links.host, "司会");
+  await join(guest, links.guest, "ゲスト太郎");
+  await mock.garble();
+  for (const page of [host, guest]) {
+    await expect(page.getByTestId("recording-notice")).toHaveText("録画状態不明");
+    await expect(page.getByRole("alert")).toHaveText("録画の状態を確認できません。");
+    await expect(page.locator("header .rec")).toBeVisible();
+    await expect(recordingMark(page)).toHaveCount(0);
+  }
 });
 
 test("a refusal by the server is shown", async ({ person, mock }) => {
@@ -183,8 +219,7 @@ test("a refusal by the server is shown", async ({ person, mock }) => {
   const links = await createRoom(host);
   await join(host, links.host, "司会");
   mock.refuseRecording = true;
-  await host.getByRole("button", { name: "録画を開始" }).click();
-  await host.getByRole("menuitem", { name: "映像あり" }).click();
+  await chooseRecording(host, "映像あり");
   await expect(host.getByRole("alert").filter({ hasText: "この操作は許可されていません" })).toBeVisible();
   await expect(host.getByTestId("recording-notice")).toHaveText("");
 });

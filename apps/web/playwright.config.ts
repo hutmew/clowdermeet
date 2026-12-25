@@ -25,7 +25,12 @@ export default defineConfig({
   webServer: realServer ? undefined : {
     command: `pnpm exec vite --port ${WEB_PORT} --strictPort`,
     url: WEB_ORIGIN,
-    env: { API_PROXY_TARGET: `http://127.0.0.1:${API_PORT}` },
+    env: {
+      API_PROXY_TARGET: `http://127.0.0.1:${API_PORT}`,
+      // So that the tests run beside a dev server, and beside somebody at work.
+      VITE_CACHE_DIR: `node_modules/.vite-e2e-${WEB_PORT}`,
+      VITE_NO_WATCH: "1",
+    },
     reuseExistingServer: false,
   },
 });

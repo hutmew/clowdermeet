@@ -1,28 +1,18 @@
-//! The recording button and the notice. What they show is decided by plain functions; the server
-//! decides again whether a request is allowed.
+//! What is said about the recording and who can do what with it, decided by plain functions. The
+//! server decides again whether a request is allowed.
 
-use std::rc::Rc;
 use std::time::Duration;
 
 use clowdermeet_protocol::{FailureReason, RecordingMode, RecordingState, Role, UnixMillis};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, h_flex};
-use gpui_kit::prelude::*;
-use gpui_kit::{Anchor, AnyElement, App, Window, div, px};
 
-use super::recording_red;
 use crate::backend::RecordingRequest;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Control {
-    /// The red circle.
     Start,
     /// Nothing can be asked for until the server is done.
-    Wait(&'static str),
+    Wait,
     Stop {
-        /// None while the recording is still starting.
-        elapsed: Option<Duration>,
         can_add_video: bool,
     },
 }
@@ -33,7 +23,6 @@ pub fn control(
     role: Role,
     state: Option<&RecordingState>,
     asked: Option<RecordingRequest>,
-    now: UnixMillis,
 ) -> Option<Control> {
     let state = state?;
     if !role.can_control_recording() {
@@ -41,24 +30,97 @@ pub fn control(
     }
     let starting = matches!(asked, Some(RecordingRequest::Start(_)));
     Some(match state {
-        RecordingState::Stopping => Control::Wait("停止しています"),
-        _ if asked == Some(RecordingRequest::Stop) => Control::Wait("停止しています"),
-        RecordingState::Idle | RecordingState::Failed { .. } if starting => {
-            Control::Wait("開始しています")
-        }
+        RecordingState::Stopping => Control::Wait,
+        _ if asked == Some(RecordingRequest::Stop) => Control::Wait,
+        RecordingState::Idle | RecordingState::Failed { .. } if starting => Control::Wait,
         RecordingState::Idle | RecordingState::Failed { .. } => Control::Start,
         // A start that takes long must not keep anybody from stopping.
         RecordingState::Starting => Control::Stop {
-            elapsed: None,
             can_add_video: false,
         },
-        RecordingState::Recording {
-            mode, started_at, ..
-        } => Control::Stop {
-            elapsed: Some(since(*started_at, now)),
+        RecordingState::Recording { mode, .. } => Control::Stop {
             can_add_video: *mode == RecordingMode::Audio && !starting,
         },
     })
+}
+
+/// How far the recording is, as the top bar shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Starting,
+    Audio,
+    /// The sound is recorded and the picture is not yet.
+    Preparing,
+    Video,
+    Stopping,
+    Failed,
+    /// Which must not look like `Idle`.
+    Unknown,
+}
+
+impl Phase {
+    /// What we have asked for ourselves counts as under way.
+    pub fn of(state: Option<&RecordingState>, asked: Option<RecordingRequest>) -> Self {
+        let Some(state) = state else {
+            return Self::Unknown;
+        };
+        match state {
+            RecordingState::Stopping => Self::Stopping,
+            _ if asked == Some(RecordingRequest::Stop) => Self::Stopping,
+            RecordingState::Idle | RecordingState::Failed { .. } if asked.is_some() => {
+                Self::Starting
+            }
+            RecordingState::Idle => Self::Idle,
+            RecordingState::Failed { .. } => Self::Failed,
+            RecordingState::Starting => Self::Starting,
+            RecordingState::Recording {
+                mode: RecordingMode::Audio,
+                ..
+            } => Self::Audio,
+            RecordingState::Recording {
+                video_started_at: None,
+                ..
+            } => Self::Preparing,
+            RecordingState::Recording { .. } => Self::Video,
+        }
+    }
+
+    /// Whether people may be recorded right now.
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Idle | Self::Failed | Self::Unknown)
+    }
+
+    pub fn shown(self) -> &'static str {
+        match self {
+            Self::Idle => "録画",
+            Self::Starting => "録画開始中",
+            Self::Audio => "録音中",
+            Self::Preparing => "録音中・映像準備中",
+            Self::Video => "録画中",
+            Self::Stopping => "録画停止中",
+            Self::Failed => "録画失敗",
+            Self::Unknown => "録画状態不明",
+        }
+    }
+
+    /// For those who do not see where it stands.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "録画を開始",
+            Self::Audio => "音声のみを録音中",
+            Self::Video => "映像と音声を録画中",
+            _ => self.shown(),
+        }
+    }
+}
+
+/// How long the recording has been running. None while it does not.
+pub fn elapsed(state: Option<&RecordingState>, now: UnixMillis) -> Option<Duration> {
+    match state? {
+        RecordingState::Recording { started_at, .. } => Some(since(*started_at, now)),
+        _ => None,
+    }
 }
 
 /// The two clocks may disagree a little, so the start can lie in the future.
@@ -66,63 +128,17 @@ fn since(start: UnixMillis, now: UnixMillis) -> Duration {
     Duration::from_millis(now.0.saturating_sub(start.0))
 }
 
-/// What everybody in the room has to know.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Notice {
-    /// People may be recorded right now.
-    On {
-        text: String,
-        elapsed: Option<Duration>,
-    },
-    /// They are not, although somebody wanted it, or we cannot tell.
-    Problem { text: &'static str },
-}
-
-impl Notice {
-    pub fn text(&self) -> &str {
-        match self {
-            Self::On { text, .. } => text,
-            Self::Problem { text } => text,
-        }
-    }
-}
-
-pub fn notice(state: Option<&RecordingState>, now: UnixMillis) -> Option<Notice> {
-    let on = |text: &str, elapsed| {
-        Some(Notice::On {
-            text: text.into(),
-            elapsed,
-        })
-    };
-    let problem = |text| Some(Notice::Problem { text });
+/// What went wrong with it, for everybody in the room.
+pub fn problem(state: Option<&RecordingState>) -> Option<&'static str> {
     let Some(state) = state else {
-        return problem("録画の状態を確認できません");
+        return Some("録画の状態を確認できません。");
     };
     match state {
-        RecordingState::Idle => None,
-        RecordingState::Starting => on("録画を開始しています", None),
-        RecordingState::Stopping => on("録画を停止しています", None),
         RecordingState::Recording {
-            mode,
-            started_at,
-            video_started_at,
-            video_lost,
-        } => {
-            let recorded = match (mode, video_started_at) {
-                (RecordingMode::Audio, _) => "このミーティングは録音中です（音声のみ）",
-                (RecordingMode::Video, None) => {
-                    "このミーティングは録音中です（映像の録画を準備しています）"
-                }
-                (RecordingMode::Video, Some(_)) => "このミーティングは録画中です（映像と音声）",
-            };
-            let lost = match video_lost {
-                true => "。失われた映像があります。音声の録音は続いています",
-                false => "",
-            };
-            on(&format!("{recorded}{lost}"), Some(since(*started_at, now)))
-        }
+            video_lost: true, ..
+        } => Some("失われた映像があります。音声の録音は続いています。"),
         // Without the web client's hint at the list of recordings, which this client does not have.
-        RecordingState::Failed { reason } => problem(match reason {
+        RecordingState::Failed { reason } => Some(match reason {
             FailureReason::CouldNotStart => "録画を開始できませんでした。何も記録されていません。",
             FailureReason::AudioIncomplete => {
                 "音声の一部が保存できませんでした。今は録画されていません。"
@@ -132,6 +148,7 @@ pub fn notice(state: Option<&RecordingState>, now: UnixMillis) -> Option<Notice>
                 "映像の一部または全部が保存できませんでした。音声はすべて保存されています。今は録画されていません。"
             }
         }),
+        _ => None,
     }
 }
 
@@ -141,62 +158,6 @@ pub fn clock(elapsed: Duration) -> String {
     match hours {
         0 => format!("{minutes}:{seconds:02}"),
         _ => format!("{hours}:{minutes:02}:{seconds:02}"),
-    }
-}
-
-pub type OnRequest = Rc<dyn Fn(RecordingRequest, &mut Window, &mut App)>;
-
-pub fn recording_control(control: Control, ask: OnRequest) -> AnyElement {
-    match control {
-        Control::Start => Button::new("record")
-            .accessibility_label("録画を開始")
-            .child(div().size(px(16.)).rounded_full().bg(recording_red()))
-            .child("録画")
-            .dropdown_menu_with_anchor(Anchor::BottomCenter, move |menu, _, _| {
-                let choice = |label: &'static str, mode| {
-                    let ask = ask.clone();
-                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        ask(RecordingRequest::Start(mode), window, cx);
-                    })
-                };
-                menu.item(choice("音声のみ", RecordingMode::Audio))
-                    .item(choice("映像あり", RecordingMode::Video))
-            })
-            .into_any_element(),
-        Control::Wait(label) => Button::new("record-wait")
-            .label(label)
-            .loading(true)
-            .disabled(true)
-            .into_any_element(),
-        Control::Stop {
-            elapsed,
-            can_add_video,
-        } => h_flex()
-            .gap_2()
-            .child(
-                Button::new("record-stop")
-                    .danger()
-                    .accessibility_label("録画を停止")
-                    .child(div().size(px(12.)).rounded(px(2.)).bg(gpui_kit::white()))
-                    .child(match elapsed {
-                        Some(elapsed) => format!("録画を停止 {}", clock(elapsed)),
-                        None => "録画を停止".into(),
-                    })
-                    .on_click({
-                        let ask = ask.clone();
-                        move |_, window, cx| ask(RecordingRequest::Stop, window, cx)
-                    }),
-            )
-            .when(can_add_video, |this| {
-                this.child(
-                    Button::new("record-video")
-                        .label("映像も録画する")
-                        .on_click(move |_, window, cx| {
-                            ask(RecordingRequest::Start(RecordingMode::Video), window, cx);
-                        }),
-                )
-            })
-            .into_any_element(),
     }
 }
 
@@ -217,10 +178,7 @@ mod tests {
     }
 
     fn stop(can_add_video: bool) -> Option<Control> {
-        Some(Control::Stop {
-            elapsed: Some(Duration::from_secs(65)),
-            can_add_video,
-        })
+        Some(Control::Stop { can_add_video })
     }
 
     fn every_state() -> [RecordingState; 7] {
@@ -240,7 +198,7 @@ mod tests {
     #[test]
     fn only_hosts_and_co_hosts_get_a_control() {
         for state in every_state() {
-            let shown = |role| control(role, Some(&state), None, LATER);
+            let shown = |role| control(role, Some(&state), None);
             assert_eq!(shown(Role::Guest), None);
             assert!(shown(Role::Host).is_some());
             assert!(shown(Role::CoHost).is_some());
@@ -249,13 +207,14 @@ mod tests {
 
     #[test]
     fn an_unreadable_state_is_not_taken_for_no_recording() {
-        assert_eq!(control(Role::Host, None, None, LATER), None);
-        assert!(matches!(notice(None, LATER), Some(Notice::Problem { .. })));
+        assert_eq!(control(Role::Host, None, None), None);
+        assert_ne!(Phase::of(None, None), Phase::Idle);
+        assert!(problem(None).is_some());
     }
 
     #[test]
     fn only_an_audio_recording_can_get_video() {
-        let shown = |mode| control(Role::Host, Some(&recording(mode, None)), None, LATER);
+        let shown = |mode| control(Role::Host, Some(&recording(mode, None)), None);
         assert_eq!(shown(RecordingMode::Audio), stop(true));
         assert_eq!(shown(RecordingMode::Video), stop(false));
     }
@@ -264,7 +223,7 @@ mod tests {
     fn a_failed_recording_can_be_started_again() {
         let [.., failed] = every_state();
         assert_eq!(
-            control(Role::Host, Some(&failed), None, LATER),
+            control(Role::Host, Some(&failed), None),
             Some(Control::Start)
         );
     }
@@ -272,28 +231,39 @@ mod tests {
     #[test]
     fn a_waiting_start_blocks_a_second_start_but_not_stopping() {
         let asked = Some(RecordingRequest::Start(RecordingMode::Video));
-        let shown = |state: &RecordingState| control(Role::Host, Some(state), asked, LATER);
-        assert!(matches!(
-            shown(&RecordingState::Idle),
-            Some(Control::Wait(_))
-        ));
-        assert!(matches!(
-            shown(&RecordingState::Starting),
-            Some(Control::Stop { elapsed: None, .. })
-        ));
+        let shown = |state: &RecordingState| control(Role::Host, Some(state), asked);
+        assert_eq!(shown(&RecordingState::Idle), Some(Control::Wait));
+        assert_eq!(shown(&RecordingState::Starting), stop(false));
         assert_eq!(shown(&recording(RecordingMode::Audio, None)), stop(false));
     }
 
     #[test]
     fn a_waiting_stop_blocks_everything() {
         let state = recording(RecordingMode::Audio, None);
-        let shown = control(
-            Role::Host,
-            Some(&state),
-            Some(RecordingRequest::Stop),
-            LATER,
+        let asked = Some(RecordingRequest::Stop);
+        let shown = control(Role::Host, Some(&state), asked);
+        assert_eq!(shown, Some(Control::Wait));
+        assert_eq!(Phase::of(Some(&state), asked), Phase::Stopping);
+    }
+
+    #[test]
+    fn each_state_has_a_phase_of_its_own() {
+        use Phase::*;
+        let shown = every_state().map(|state| Phase::of(Some(&state), None));
+        assert_eq!(
+            shown,
+            [Idle, Starting, Audio, Preparing, Video, Stopping, Failed]
         );
-        assert!(matches!(shown, Some(Control::Wait(_))));
+        assert_eq!(Phase::of(None, None), Unknown);
+        let asked = Some(RecordingRequest::Start(RecordingMode::Audio));
+        assert_eq!(Phase::of(Some(&RecordingState::Idle), asked), Starting);
+    }
+
+    #[test]
+    fn time_passes_only_while_something_is_recorded() {
+        let running = Some(Duration::from_secs(65));
+        let shown = every_state().map(|state| elapsed(Some(&state), LATER));
+        assert_eq!(shown, [None, None, running, running, running, None, None]);
     }
 
     #[test]
@@ -301,12 +271,12 @@ mod tests {
         assert_eq!(since(LATER, START), Duration::ZERO);
     }
 
-    /// The notice has to say so whenever somebody may be recorded, and only then.
+    /// The top bar has to say so whenever somebody may be recorded, and only then.
     #[test]
-    fn the_notice_follows_the_protocol() {
+    fn the_phase_follows_the_protocol() {
         for state in every_state() {
-            let on = matches!(notice(Some(&state), LATER), Some(Notice::On { .. }));
-            assert_eq!(on, state.is_active(), "{state:?}");
+            let phase = Phase::of(Some(&state), None);
+            assert_eq!(phase.is_active(), state.is_active(), "{state:?}");
         }
     }
 

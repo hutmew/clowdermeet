@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { joinRoom, rejoinRoom, toApiFailure } from "../api";
+import { useEffect, useState } from "react";
+import { joinRoom, serverNow, toApiFailure } from "../api";
 import type { JoinResponse } from "../generated/protocol";
-import { apiMessage, connectMessage, endMessage, mediaMessage } from "../logic/messages";
-import { CallSession, connectFailure, type EndReason } from "../media";
+import { apiMessage, awayTooLong, connectMessage } from "../logic/messages";
+import { CallSession, connectFailure, type EndReason, type MediaFailure } from "../media";
 import {
   claim,
   forgetStay,
@@ -13,23 +13,27 @@ import {
   type Choices,
   type Stay,
 } from "../stay";
-import { CallView } from "./CallView";
-import { useFocusOnMount } from "./hooks";
-import { Prejoin } from "./Prejoin";
-import { Recordings } from "./Recordings";
-
-export type JoinChoices = Choices & { displayName: string };
+import { Ended } from "./ended/Ended";
+import { PrejoinPage } from "./prejoin/PrejoinPage";
+import { Returning } from "./prejoin/Returning";
+import { RoomPage } from "./room/RoomPage";
 
 type Phase =
   | { kind: "prejoin"; joining: boolean; error: string | null }
   /** Coming back as the participant this tab was. */
   | { kind: "returning"; stay: Stay }
-  | { kind: "call"; join: JoinResponse; session: CallSession; joinProblem: Promise<string | null> }
+  | {
+      kind: "call";
+      join: JoinResponse;
+      session: CallSession;
+      cameraAtJoin: Promise<MediaFailure | null>;
+      joinedAt: number;
+    }
   | { kind: "ended"; join: JoinResponse; reason: EndReason };
 
 const prejoin = (error: string | null = null): Phase => ({ kind: "prejoin", joining: false, error });
-const awayTooLong = "長い間接続できませんでした。もう一度参加してください。";
 
+/** What happens to somebody with an invite, from one screen to the next. Each screen has its own folder. */
 export function JoinPage({ invite }: { invite: string }) {
   const comeBack = (): Phase | null => {
     const stay = readStay(invite);
@@ -56,13 +60,13 @@ export function JoinPage({ invite }: { invite: string }) {
     };
   }, [session]);
 
-  function showCall(join: JoinResponse, session: CallSession, choices: Choices) {
+  function showCall(join: JoinResponse, session: CallSession, { joinedAt, ...choices }: Choices & { joinedAt: number }) {
     // Not awaited: the person is in the room from here on and needs its controls and its recording
     // notice, however long the browser's permission prompt stays unanswered.
-    setPhase({ kind: "call", join, session, joinProblem: turnOn(session, choices) });
+    setPhase({ kind: "call", join, session, cameraAtJoin: turnOn(session, choices), joinedAt });
   }
 
-  async function enter({ displayName, ...choices }: JoinChoices) {
+  async function enter(displayName: string, chosen: () => Choices) {
     setPhase({ kind: "prejoin", joining: true, error: null });
 
     let join: JoinResponse;
@@ -72,13 +76,16 @@ export function JoinPage({ invite }: { invite: string }) {
       return setPhase(prejoin(apiMessage(toApiFailure(e))));
     }
 
-    const session = new CallSession(choices.devices);
+    const { devices } = chosen();
+    const session = new CallSession(devices);
     try {
       await session.connect(join.livekit_url, join.livekit_token);
     } catch (e) {
       return setPhase(prejoin(connectMessage(connectFailure(e))));
     }
 
+    // Somebody may have muted themselves while it was connecting.
+    const choices = { ...chosen(), devices, joinedAt: serverNow() };
     void claim(join.participant_id);
     saveStay({
       ...choices,
@@ -99,7 +106,7 @@ export function JoinPage({ invite }: { invite: string }) {
 
   switch (phase.kind) {
     case "prejoin":
-      return <Prejoin invite={invite} joining={phase.joining} error={phase.error} onJoin={enter} />;
+      return <PrejoinPage invite={invite} joining={phase.joining} error={phase.error} onJoin={enter} />;
     case "returning":
       return (
         <Returning
@@ -116,10 +123,11 @@ export function JoinPage({ invite }: { invite: string }) {
       );
     case "call":
       return (
-        <CallView
+        <RoomPage
           join={phase.join}
           session={phase.session}
-          joinProblem={phase.joinProblem}
+          cameraAtJoin={phase.cameraAtJoin}
+          joinedAt={phase.joinedAt}
           onEnded={(reason) => ended(phase.join, reason)}
         />
       );
@@ -134,95 +142,10 @@ export function JoinPage({ invite }: { invite: string }) {
  * Turns on what was asked for and says what is wrong with the camera. Neither waits for the other, because the
  * browser may ask the person about each. The session itself goes on telling about the microphone.
  */
-async function turnOn(session: CallSession, { microphone, camera }: Choices): Promise<string | null> {
+async function turnOn(session: CallSession, { microphone, camera }: Choices): Promise<MediaFailure | null> {
   session.setMicrophone(microphone);
   const failure = camera ? await session.setCamera(true) : null;
   // After a reload nobody has pressed anything yet. Some browsers let a page play once it records.
   await session.startAudio();
-  return failure && mediaMessage("camera", failure);
-}
-
-type ReturningProps = {
-  stay: Stay;
-  onBack: (join: JoinResponse, session: CallSession) => void;
-  onGiveUp: (error: string | null) => void;
-};
-
-/** Tries until it works, or until there is no point. */
-function Returning({ stay, onBack, onGiveUp }: ReturningProps) {
-  const [problem, setProblem] = useState<string | null>(null);
-  const heading = useFocusOnMount<HTMLHeadingElement>();
-  const done = useRef({ onBack, onGiveUp });
-  done.current = { onBack, onGiveUp };
-
-  useEffect(() => {
-    let cancelled = false;
-    const wait = () => new Promise((resume) => setTimeout(resume, 3000));
-    void (async () => {
-      // Another tab is this participant: this one is a copy of it.
-      if (!(await claim(stay.participantId))) {
-        if (!cancelled) done.current.onGiveUp(null);
-        return;
-      }
-      while (!cancelled) {
-        if (!readStay(stay.invite)) {
-          return done.current.onGiveUp(awayTooLong);
-        }
-        let join: JoinResponse;
-        try {
-          join = await rejoinRoom(stay.roomId, stay.session);
-        } catch (e) {
-          const failure = toApiFailure(e);
-          if (failure.kind === "api" && ["unauthorized", "forbidden", "not_found"].includes(failure.code)) {
-            if (!cancelled) done.current.onGiveUp(apiMessage(failure));
-            return;
-          }
-          setProblem(apiMessage(failure));
-          await wait();
-          continue;
-        }
-        if (cancelled) return;
-        const session = new CallSession(stay.devices);
-        try {
-          await session.connect(join.livekit_url, join.livekit_token);
-        } catch (e) {
-          setProblem(connectMessage(connectFailure(e)));
-          await wait();
-          continue;
-        }
-        if (cancelled) return void session.leave();
-        return done.current.onBack(join, session);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [stay]);
-
-  return (
-    <main className="page">
-      <h1 ref={heading} tabIndex={-1}>
-        ミーティングに戻っています
-      </h1>
-      <p role="status">{problem ? `${problem} 自動でもう一度試します。` : "接続しています"}</p>
-      <button type="button" onClick={() => onGiveUp(null)}>
-        戻るのをやめる
-      </button>
-    </main>
-  );
-}
-
-function Ended({ join, reason, onRejoin }: { join: JoinResponse; reason: EndReason; onRejoin: () => void }) {
-  const heading = useFocusOnMount<HTMLHeadingElement>();
-  return (
-    <main className="page">
-      <h1 ref={heading} tabIndex={-1}>
-        {endMessage(reason)}
-      </h1>
-      <button type="button" className="primary" onClick={onRejoin}>
-        もう一度参加する
-      </button>
-      <Recordings roomId={join.room_id} session={join.session_token} role={join.role} />
-    </main>
-  );
+  return failure;
 }

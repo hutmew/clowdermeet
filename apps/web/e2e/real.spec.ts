@@ -3,13 +3,24 @@
 import { stat } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
 import type { RecordingManifest } from "../src/generated/protocol";
-import { createRoom, expectPlaying, join, newPage, voiceOf } from "./fixtures";
+import {
+  chooseRecording,
+  createRoom,
+  expectPlaying,
+  join,
+  newPage,
+  openPeople,
+  openRecords,
+  people,
+  voiceOf,
+} from "./fixtures";
 
 /** Three in the room, each with their role, and no recorder among them. */
 async function expectRoles(page: Page) {
-  const people = page.getByRole("region", { name: "参加者（3人）" });
+  await openPeople(page);
+  const everybody = people(page, 3).getByRole("listitem");
   for (const [name, role] of [["司会", "ホスト"], ["相方", "共同ホスト"], ["ゲスト太郎", "ゲスト"]] as const) {
-    await expect(people.getByRole("listitem").filter({ hasText: name }).getByText(role, { exact: true })).toBeVisible();
+    await expect(everybody.filter({ hasText: name }).getByText(role, { exact: true })).toBeVisible();
   }
 }
 
@@ -34,33 +45,29 @@ test("real server: record, come back after a reload, share, play, seek and save"
   for (const page of [host, coHost, guest]) await expectRoles(page);
   await expect(listButton(guest)).toHaveCount(0);
 
-  await host.getByRole("button", { name: "録画を開始" }).click();
-  await host.getByRole("menuitem", { name: "音声のみ" }).click();
-  await expect(guest.getByTestId("recording-notice")).toHaveText("このミーティングは録音中です（音声のみ）", {
-    timeout: 30_000,
-  });
+  await chooseRecording(host, "音声のみ");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("音声のみを録音中", { timeout: 30_000 });
   await host.waitForTimeout(3000);
 
   // The same participant again, without being asked for a name.
   await guest.reload();
   await expect(guest.getByTestId("recording-notice")).toContainText("録音中", { timeout: 30_000 });
+  await openPeople(guest);
   await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   await expect(guest.getByRole("button", { name: "カメラを切る" })).toBeVisible();
   await expectPlaying(host, "ゲスト太郎の映像");
   await expectRoles(host);
 
-  await host.getByRole("button", { name: "映像も録画する" }).click();
-  await expect(guest.getByTestId("recording-notice")).toHaveText("このミーティングは録画中です（映像と音声）", {
-    timeout: 60_000,
-  });
+  await chooseRecording(host, "映像も録画する");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("映像と音声を録画中", { timeout: 60_000 });
   await expectRoles(guest);
   await host.waitForTimeout(8000);
 
-  await listButton(host).click();
+  await openRecords(host);
   const list = host.getByRole("region", { name: "録画一覧" });
   await expect(list.getByText("完了した録画はまだありません。")).toBeVisible();
   // A co-host named in advance may stop what the host started.
-  await coHost.getByRole("button", { name: "録画を停止" }).click();
+  await chooseRecording(coHost, "録画を停止");
   await expect(guest.getByTestId("recording-notice")).toHaveText("", { timeout: 90_000 });
   await expect(list.getByText("映像あり")).toBeVisible({ timeout: 60_000 });
 
@@ -105,7 +112,8 @@ test("real server: record, come back after a reload, share, play, seek and save"
   expect(await asGuest()).toBe(403);
   await host.getByRole("radio", { name: "参加者全員" }).check();
   await expect(listButton(guest)).toBeVisible({ timeout: 2000 });
-  await expect(coHost.getByRole("region", { name: "招待と公開範囲" })).toContainText("参加者全員");
+  await openRecords(coHost);
+  await expect(coHost.getByText("録画を見たり保存したりできる人")).toContainText("参加者全員");
   expect(await asGuest()).toBe(206);
   await listButton(guest).click();
   const guests = guest.getByRole("region", { name: "録画一覧" });
@@ -113,19 +121,21 @@ test("real server: record, come back after a reload, share, play, seek and save"
   await expect.poll(async () => (await guests.locator("video").evaluate(media)).time).toBeGreaterThan(0.5);
   await host.getByRole("radio", { name: "ホストと共同ホストのみ" }).check();
   await expect(listButton(guest)).toHaveCount(0, { timeout: 2000 });
-  await expect(guest.locator("video[controls]")).toHaveCount(0);
+  await expect(guests).toHaveCount(0);
+  await expect(guest.locator(".player")).toHaveCount(0);
   expect(await asGuest()).toBe(403);
 
   // A guest link made during the call works.
   await coHost.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await openPeople(coHost);
   await coHost.getByRole("button", { name: "ゲストの招待リンクをコピー" }).click();
   await expect(coHost.getByText("コピーしました")).toBeVisible();
   const invited = await newPage(browser);
   await join(invited, await coHost.evaluate(() => navigator.clipboard.readText()), "後から");
-  await expect(invited.getByText("あなたはゲストです")).toBeVisible();
+  await expect(invited.locator("footer").getByText("ゲスト", { exact: true })).toBeVisible();
 
   await invited.goto("/join/abc%ZZ");
-  await expect(invited.getByRole("alert")).toContainText("この招待リンクは使えません");
+  await expect(invited.getByRole("heading", { name: "この招待リンクは使えません" })).toBeVisible();
 
   for (const page of [host, coHost, guest, invited]) await page.context().close();
 });

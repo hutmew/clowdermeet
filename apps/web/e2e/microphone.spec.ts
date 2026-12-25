@@ -1,6 +1,6 @@
 // Somebody whose microphone is meant to be on is heard, or knows that they are not.
 import type { Page } from "@playwright/test";
-import { expect, createRoom, expectPlaying, join, test, voiceOf } from "./fixtures";
+import { expect, createRoom, expectPlaying, join, openPeople, test, voiceOf } from "./fixtures";
 import { SIGNAL_PROXY_PORT } from "./ports";
 
 type Kind = "audio" | "video";
@@ -84,22 +84,23 @@ async function meet(person: () => Promise<Page>, answers: Answers, microphone = 
   await guest.goto(links.guest);
   await guest.getByLabel("表示名").fill("ゲスト太郎");
   // The page asks once by itself for the names of the devices. That has to be over first.
-  await expect(guest.getByRole("combobox", { name: "マイク" }).locator("option:not([disabled])")).toHaveCount(3);
-  if (!microphone) await guest.getByLabel("マイクをオンにして参加").uncheck();
+  await expect(guest.getByLabel("マイク", { exact: true }).locator("option:not([disabled])")).toHaveCount(3);
+  if (!microphone) await guest.getByRole("button", { name: "マイクをオフ" }).click();
   if (answers.video) {
-    await guest.getByLabel("カメラをオンにして参加").check();
+    await guest.getByRole("button", { name: "カメラをオン" }).click();
     await expectPlaying(guest, "カメラのプレビュー");
   }
   for (const [kind, what] of Object.entries(answers)) await answer(guest, kind as Kind, what);
   await guest.getByRole("button", { name: "参加する" }).click();
   await expect(guest.getByRole("button", { name: "退出" })).toBeVisible();
+  for (const page of [host, guest]) await openPeople(page);
   return { host, guest };
 }
 
 async function expectHeard(host: Page, guest: Page) {
   await expect(voiceOf(host, "ゲスト太郎")).toContainText("マイクON");
   await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
-  await expect(notice(guest)).toBeEmpty();
+  await expect(notice(guest)).toHaveCount(0);
 }
 
 test("a microphone that does not open is tried again, and the notice stays until it is heard", async ({ person }) => {
@@ -118,7 +119,7 @@ test("a microphone that does not open is tried again, and the notice stays until
 });
 
 for (const [error, reason] of [
-  ["NotAllowedError", "マイクの使用が許可されていません。今は聞くことだけができます"],
+  ["NotAllowedError", "マイクが使えません。設定でマイクを許可してください。"],
   ["NotFoundError", "マイクが見つからないため、あなたの声は誰にも届いていません"],
 ] as const) {
   test(`after ${error} the person is told what to do and tries again`, async ({ person }) => {
@@ -179,19 +180,87 @@ test("the device settings show the microphones once one could be opened", async 
     const before = opened.length;
     navigator.mediaDevices.enumerateDevices = async () => (opened.length > before ? real() : []);
   });
-  await guest.getByText("機器の設定").click();
+  const settings = guest.getByRole("button", { name: "機器の設定" });
+  await settings.click();
   const choice = guest.getByRole("combobox", { name: "マイク" });
   await expect(choice).toContainText("使える機器がありません");
+  await guest.getByRole("button", { name: "完了" }).click();
   await answer(guest, "audio", "yes");
   await again(guest).click();
+  await settings.click();
   await expect(choice.locator("option:not([disabled])")).toHaveCount(3);
+});
+
+test("a microphone that cannot be switched to is told about where it was chosen", async ({ person }) => {
+  const { guest } = await meet(person, {});
+  await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
+  await guest.getByRole("button", { name: "機器の設定" }).click();
+  const dialog = guest.getByRole("dialog", { name: "機器の設定" });
+  const choice = dialog.getByRole("combobox", { name: "マイク" });
+  await expect(choice.locator("option:not([disabled])")).toHaveCount(3);
+  const problem = "マイクを使えません。ほかのアプリが使用中かもしれません。";
+  await answer(guest, "audio", "NotReadableError");
+  await choice.selectOption({ index: 2 });
+  await expect(dialog.getByRole("alert")).toHaveText(problem);
+  // Still there once the dialog no longer lies over the page.
+  await dialog.getByRole("button", { name: "完了" }).click();
+  await expect(guest.getByTestId("problem-notice")).toContainText(problem);
+});
+
+test("the device settings show how loud one's own microphone is", async ({ person }) => {
+  const { guest } = await meet(person, {});
+  await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
+  const loud = guest.getByRole("dialog").locator(".meter .hot");
+  const settings = guest.getByRole("button", { name: "機器の設定" });
+  await settings.click();
+  // The browser's own microphone beeps once a second.
+  await expect.poll(() => loud.count(), { intervals: [50] }).toBeGreaterThan(5);
+  await expect.poll(() => loud.count(), { intervals: [50] }).toBeLessThan(3);
+  await expect.poll(() => loud.count(), { intervals: [50] }).toBeGreaterThan(5);
+  await guest.getByRole("button", { name: "完了" }).click();
+
+  await mute(guest).click();
+  await settings.click();
+  await guest.waitForTimeout(500);
+  for (let i = 0; i < 30; i++) {
+    expect(await loud.count()).toBe(0);
+    await guest.waitForTimeout(50);
+  }
+});
+
+test("another microphone and camera out of the short menus", async ({ person }) => {
+  const { host, guest } = await meet(person, { video: "yes" });
+  await expectPlaying(host, "ゲスト太郎の映像");
+  const changed = guest.getByText("機器を変更しました");
+  for (const [kind, name] of [
+    ["audio", "マイク"],
+    ["video", "カメラ"],
+  ] as const) {
+    const arrow = guest.getByRole("button", { name: `${name}を選択` });
+    const menu = guest.getByRole("menu", { name });
+    const choices = menu.getByRole("menuitemradio");
+    await arrow.press("Enter");
+    await expect(choices.first()).toBeFocused();
+    const opened = await timesAsked(guest, kind);
+    await choices.last().press("Enter");
+    await expect(menu).toHaveCount(0);
+    await expect(arrow).toBeFocused();
+    await expect(changed).toBeVisible();
+    await expect(changed).toBeHidden();
+    expect(await timesAsked(guest, kind)).toBeGreaterThan(opened);
+    await arrow.click();
+    await expect(choices.last()).toBeChecked();
+    await guest.keyboard.press("Escape");
+  }
+  await expectHeard(host, guest);
+  await expectPlaying(host, "ゲスト太郎の映像");
 });
 
 test("whoever mutes before the prompt is answered is not heard afterwards", async ({ person }) => {
   const { host, guest } = await meet(person, { audio: "not yet" });
   await expect(notice(guest)).toContainText("ブラウザの確認画面で許可するまで");
   await mute(guest).click();
-  await expect(notice(guest)).toBeEmpty();
+  await expect(notice(guest)).toHaveCount(0);
   const before = await microphones(guest);
   await answer(guest, "audio", "yes");
   await expect.poll(() => microphones(guest)).toEqual([...before, "ended"]);
@@ -259,7 +328,7 @@ test("whoever is muted on purpose is left alone", async ({ person }) => {
     const asked = await timesAsked(guest, "audio");
     // Longer than the pause before a warning and before a new attempt.
     await guest.waitForTimeout(4000);
-    await expect(notice(guest)).toBeEmpty();
+    await expect(notice(guest)).toHaveCount(0);
     await expect(voiceOf(guest, "（あなた）")).toContainText("ミュート中");
     await expect(unmute(guest)).toBeVisible();
     expect(await timesAsked(guest, "audio")).toBe(asked);
@@ -284,5 +353,6 @@ test("a microphone that did not work is still meant to be on after a reload", as
   await unmute(guest).click();
   await expect(again(guest)).toBeVisible();
   await guest.reload();
+  await openPeople(guest);
   await expectHeard(host, guest);
 });

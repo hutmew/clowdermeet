@@ -1,15 +1,14 @@
 use std::time::Instant;
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, SharedString, Task, Window, canvas, div, surface};
+use gpui_kit::{Context, ObjectFit, Task, Window, canvas, div, surface};
 
+use super::theme;
 use crate::call::{Picture, VideoFeed};
 
-/// Shows the newest picture of one person. It is a view of its own, so that a new picture does not
-/// have to go through the room.
+/// Shows the newest picture of one person, and nothing before the first. It is a view of its own, so
+/// that a new picture does not have to go through the room.
 pub struct VideoTile {
-    name: SharedString,
     feed: VideoFeed,
     picture: Option<Picture>,
     last_painted: Option<(u64, Instant)>,
@@ -17,8 +16,9 @@ pub struct VideoTile {
 }
 
 impl VideoTile {
-    pub fn new(name: String, feed: VideoFeed, cx: &mut Context<Self>) -> Self {
+    pub fn new(feed: VideoFeed, cx: &mut Context<Self>) -> Self {
         let mut pictures = feed.pictures.clone();
+        let picture = pictures.borrow_and_update().clone();
         let updates = cx.spawn(async move |this, cx| {
             while pictures.changed().await.is_ok() {
                 let picture = pictures.borrow_and_update().clone();
@@ -31,9 +31,8 @@ impl VideoTile {
             }
         });
         Self {
-            name: name.into(),
             feed,
-            picture: None,
+            picture,
             last_painted: None,
             _pictures: updates,
         }
@@ -55,16 +54,24 @@ impl VideoTile {
 impl Render for VideoTile {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tile = cx.entity();
+        // A camera fills its place, and what does not fit is cut off.
+        let fit = match self.feed.is_screen {
+            true => ObjectFit::Contain,
+            false => ObjectFit::Cover,
+        };
         div()
-            .relative()
             .size_full()
-            .overflow_hidden()
-            .bg(gpui_kit::black())
             .children(self.picture.as_ref().map(|picture| {
                 let number = picture.number;
                 div()
                     .size_full()
-                    .child(surface(picture.pixels.for_drawing()).size_full())
+                    .overflow_hidden()
+                    .bg(theme::PAPER)
+                    .child(
+                        surface(picture.pixels.for_drawing())
+                            .object_fit(fit)
+                            .size_full(),
+                    )
                     .child(
                         canvas(
                             |_, _, _| {},
@@ -74,18 +81,5 @@ impl Render for VideoTile {
                         .size_0(),
                     )
             }))
-            .child(
-                div()
-                    .absolute()
-                    .bottom_2()
-                    .left_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(cx.theme().radius)
-                    .bg(gpui_kit::black().opacity(0.6))
-                    .text_color(gpui_kit::white())
-                    .text_sm()
-                    .child(self.name.clone()),
-            )
     }
 }

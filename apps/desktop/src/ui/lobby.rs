@@ -5,29 +5,36 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use clowdermeet_protocol::{ErrorCode, InviteInfo, InviteToken};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, v_flex};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, EventEmitter, FontWeight, Role, SharedString, Subscription, Task,
+    App, Context, Div, Entity, EventEmitter, Pixels, Role, ScrollHandle, Subscription, Task,
     TestSupportExt as _, Window, div, px,
 };
 
-use super::clause::clause_line;
-use super::role_name;
+use super::assistant::{Assistant, joining_card};
+use super::backdrop::{Place, backdrop, frosted};
+use super::button::{Button, Skin};
+use super::field::field;
+use super::icon::{self, Icon};
+use super::parts::{Tone, brand, eyebrow, notice, tag};
+use super::text::spaced;
+use super::theme::{self, Type, Typed as _};
+use super::toast::Toast;
+use super::{role_name, room};
 use crate::api::Failure;
 use crate::backend::{Backend, Joined, LostCall};
+use crate::call::EndReason;
 
 /// Waits until typing pauses before asking the server about a link.
 const TYPING_PAUSE: Duration = Duration::from_millis(300);
 /// A recording may start while somebody is still typing their name.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
 
-const RECORDING_WARNING: &str =
-    "このミーティングは現在録画（録音）中です。参加すると、あなたの音声も記録されます。";
-const UNKNOWN_LINK: &str =
-    "この招待リンクは使えません。リンクが正しいか、送ってくれた人に確認してください。";
+const TITLE: &str = "ミーティングに参加";
+const RECORDING_WARNING: &str = "録画中です。参加すると、あなたの音声も記録されます。";
+const UNKNOWN_LINK: &str = "招待リンクが無効です。送信者に確認してください。";
 
 pub struct Lobby {
     backend: Rc<dyn Backend>,
@@ -38,8 +45,20 @@ pub struct Lobby {
     joining: Joining,
     join_when_ready: bool,
     lost: Option<LostCall>,
-    notice: Option<SharedString>,
+    ended: Option<EndReason>,
+    /// Somebody wanted to join without having filled it in.
+    missing: Option<Missing>,
+    assistant: Option<Assistant>,
+    toast: Entity<Toast>,
+    place: Place,
+    scroll: ScrollHandle,
     _input_events: [Subscription; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    Link,
+    Name,
 }
 
 /// What the lobby starts with.
@@ -51,7 +70,9 @@ pub struct Prefill {
     /// Joining goes on with this call, unless the person changes the link or the name first.
     pub lost: Option<LostCall>,
     /// Why the last call ended.
-    pub notice: Option<SharedString>,
+    pub ended: Option<EndReason>,
+    /// There is none in the product yet.
+    pub assistant: Option<Assistant>,
 }
 
 enum Invite {
@@ -87,12 +108,12 @@ impl Lobby {
         let first_input_is_done = prefill.link.is_some();
         let link = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("http://…/join/…")
+                .placeholder("https://meet.example/join/…")
                 .default_value(prefill.link.unwrap_or_default())
         });
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("例：山田 花子")
+                .placeholder("表示名を入力")
                 .default_value(prefill.name.unwrap_or_default())
         });
         let focused = if first_input_is_done { &name } else { &link };
@@ -101,6 +122,7 @@ impl Lobby {
             cx.subscribe_in(&link, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => {
                     this.lost = None;
+                    this.missing = None;
                     this.ask_about_link(cx);
                 }
                 InputEvent::PressEnter { .. } => this.submit(window, cx),
@@ -109,6 +131,7 @@ impl Lobby {
             cx.subscribe_in(&name, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => {
                     this.lost = None;
+                    this.missing = None;
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.submit(window, cx),
@@ -124,7 +147,12 @@ impl Lobby {
             joining: Joining::No,
             join_when_ready: prefill.join_when_ready,
             lost: prefill.lost,
-            notice: prefill.notice,
+            ended: prefill.ended,
+            missing: None,
+            assistant: prefill.assistant,
+            toast: cx.new(|_| Toast::new()),
+            place: Place::default(),
+            scroll: ScrollHandle::new(),
             _input_events: input_events,
         };
         lobby.ask_about_link(cx);
@@ -137,6 +165,10 @@ impl Lobby {
 
     pub fn name_input(&self) -> &Entity<InputState> {
         &self.name
+    }
+
+    pub fn assistant(&self) -> Option<&Assistant> {
+        self.assistant.as_ref()
     }
 
     fn ask_about_link(&mut self, cx: &mut Context<Self>) {
@@ -178,8 +210,24 @@ impl Lobby {
         if self.link.read(cx).is_composing() || self.name.read(cx).is_composing() {
             return;
         }
-        if self.display_name(cx).is_empty() {
-            self.name.update(cx, |name, cx| name.focus(window, cx));
+        let empty = |input: &Entity<InputState>, cx: &App| input.read(cx).value().trim().is_empty();
+        let missing = if empty(&self.link, cx) {
+            Some((Missing::Link, &self.link))
+        } else if empty(&self.name, cx) {
+            Some((Missing::Name, &self.name))
+        } else {
+            None
+        };
+        if let Some((missing, input)) = missing {
+            self.missing = Some(missing);
+            input.update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        if let Invite::Missing | Invite::Unusable(_) = self.invite {
+            self.toast.update(cx, |toast, cx| {
+                toast.say("招待リンクを確認してください", cx);
+            });
             return;
         }
         self.join(cx);
@@ -209,7 +257,7 @@ impl Lobby {
                 cx.notify();
             });
         }));
-        self.notice = None;
+        self.ended = None;
         cx.notify();
     }
 
@@ -221,111 +269,251 @@ impl Lobby {
         self.name.read(cx).value().trim().to_owned()
     }
 
-    fn render_invite(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
+    fn render_invite(&self) -> Div {
+        // One line of the page, though the words in it are smaller.
         let quiet = |text: &'static str| {
             div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
+                .typed(Type {
+                    line: 14. * 1.6 / 12.,
+                    ..theme::SMALL
+                })
+                .text_color(theme::QUIET)
                 .child(text)
-                .into_any_element()
         };
         match &self.invite {
-            Invite::Missing => quiet("招待リンクを貼り付けてください"),
+            Invite::Missing => quiet("招待リンクを貼り付けてください。"),
             Invite::Asking => quiet("招待を確認しています…"),
-            Invite::Unusable(failure) => div()
-                .text_sm()
-                .text_color(theme.danger)
-                .child(match failure {
+            Invite::Unusable(failure) => div().child(problem(
+                "invite-problem",
+                match failure {
                     Failure::Refused(ErrorCode::NotFound) => UNKNOWN_LINK.into(),
                     failure => failure.to_string(),
-                })
-                .into_any_element(),
-            Invite::Known { info, .. } => v_flex()
-                .gap_1()
+                },
+            )),
+            Invite::Known { info, .. } => div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(info.room_title.clone()),
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(Icon::Done.view(icon::NORMAL, theme::GOOD))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .typed(theme::BODY_STRONG)
+                                .child(info.room_title.clone()),
+                        )
+                        .child(tag(role_name(info.role))),
                 )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{}として参加します", role_name(info.role))),
-                )
+                .children(self.assistant.as_ref().map(joining_card))
                 .when(info.recording_active, |this| {
-                    this.child(
-                        div()
-                            .id("recording-warning")
-                            .role(Role::Alert)
-                            .aria_label(RECORDING_WARNING)
-                            .test_support()
-                            .text_sm()
-                            .text_color(theme.danger)
-                            .child(RECORDING_WARNING),
-                    )
-                })
-                .into_any_element(),
+                    this.child(problem("recording-warning", RECORDING_WARNING.into()))
+                }),
         }
+    }
+
+    fn render_form(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let width = window.viewport_size().width;
+        let (padding_y, padding_x) = match width {
+            width if width <= px(655.) => (20., 20.),
+            width if width <= px(940.) => (24., 24.),
+            _ => (30., 34.),
+        };
+        let radius = theme::radius(window);
+        let recording = matches!(
+            &self.invite,
+            Invite::Known { info, .. } if info.recording_active
+        );
+        let joining = self.is_joining();
+        let join = match recording {
+            _ if joining => "接続しています…",
+            true => "録画中の会議に参加",
+            false => "参加する",
+        };
+        let missing = |input| self.missing == Some(input);
+        div()
+            .relative()
+            .rounded(radius)
+            .shadow(theme::shadow())
+            .child(frosted(&self.place, radius).absolute().inset_0())
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .gap(px(if width <= px(1100.) { 18. } else { 22. }))
+                    .px(px(padding_x))
+                    .py(px(padding_y))
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(theme::LINE)
+                    .bg(theme::FORM)
+                    .children(self.ended.map(ending))
+                    .child(field(
+                        "link",
+                        "招待リンク",
+                        &self.link,
+                        missing(Missing::Link),
+                        window,
+                        cx,
+                    ))
+                    .child(self.render_invite())
+                    .child(field(
+                        "name",
+                        "表示名",
+                        &self.name,
+                        missing(Missing::Name),
+                        window,
+                        cx,
+                    ))
+                    .children(match &self.joining {
+                        Joining::Failed(failure) => {
+                            Some(problem("join-problem", failure.to_string()))
+                        }
+                        _ => None,
+                    })
+                    .child(
+                        Button::new("join", join, Skin::PRIMARY)
+                            .w_full()
+                            .h(px(46.))
+                            .enabled(matches!(self.invite, Invite::Known { .. }))
+                            .busy(joining)
+                            .child(join)
+                            .when(!joining, |button| button.icon(Icon::Right, icon::SMALL))
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    ),
+            )
     }
 }
 
-impl Render for Lobby {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let joining = self.is_joining();
-        let can_join = matches!(self.invite, Invite::Known { .. })
-            && !self.display_name(cx).is_empty()
-            && !joining;
-        let field = |label: &'static str, input: Input, state: &Entity<InputState>| {
-            v_flex().gap_1().child(div().text_sm().child(label)).child(
-                div()
-                    .relative()
-                    .overflow_hidden()
-                    .child(input.aria_label(label))
-                    .child(clause_line(state)),
-            )
-        };
-        let problem = match &self.joining {
-            Joining::Failed(failure) => Some(SharedString::from(failure.to_string())),
-            _ => self.notice.clone(),
-        };
-        v_flex().size_full().items_center().justify_center().child(
-            v_flex()
-                .w(px(420.))
-                .gap_5()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("ミーティングに参加"),
-                )
-                .children(
-                    problem.map(|text| div().text_sm().text_color(cx.theme().danger).child(text)),
-                )
-                .child(field(
-                    "招待リンク",
-                    Input::new(&self.link).id("link"),
-                    &self.link,
-                ))
-                .child(self.render_invite(cx))
-                .child(field(
-                    "表示名",
-                    Input::new(&self.name).id("name"),
-                    &self.name,
-                ))
-                .child(
-                    Button::new("join")
-                        .primary()
-                        .label(if joining {
-                            "参加しています…"
-                        } else {
-                            "参加"
-                        })
-                        .loading(joining)
-                        .disabled(!can_join)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
+fn problem(id: &'static str, text: String) -> impl IntoElement {
+    notice(text.clone(), Tone::Problem)
+        .id(id)
+        .role(Role::Alert)
+        .aria_label(text)
+        .test_support()
+}
+
+fn ending(reason: EndReason) -> impl IntoElement {
+    let tone = match reason {
+        EndReason::WeLeft | EndReason::RoomClosed => Tone::Calm,
+        EndReason::JoinedElsewhere | EndReason::Removed | EndReason::ConnectionLost => {
+            Tone::Problem
+        }
+    };
+    let text = room::explain(reason);
+    notice(text, tone)
+        .id("ending")
+        .role(Role::Status)
+        .aria_label(text)
+        .test_support()
+}
+
+/// What the page is and what to do on it.
+fn intro(narrow: bool) -> Div {
+    let (title, words) = match narrow {
+        true => (Type::new(24., 700., 1.4), Type::new(13., 400., 1.7)),
+        false => (Type::new(30., 700., 1.4), Type::new(14., 400., 1.9)),
+    };
+    let (above_title, below_title) = if narrow { (10., 8.) } else { (14., 9.) };
+    let text = div()
+        .max_w(px(words.size * 32.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(eyebrow(Icon::Link, "デスクトップ版"))
+        .child(
+            div()
+                // The letters are drawn one by one, which says nothing to a screen reader.
+                .id("title")
+                .role(Role::Heading)
+                .aria_label(TITLE)
+                .mt(px(above_title))
+                .mb(px(below_title))
+                .typed(title)
+                .child(spaced(TITLE, px(title.size * theme::HEADING_SPACING))),
         )
+        .child(
+            div()
+                // A line less than the page is wide would leave two letters alone on the next one.
+                .max_w(px(words.size * 31.5))
+                .typed(words)
+                .text_center()
+                .text_color(theme::LEAD_TEXT)
+                .child("招待リンクを貼り付けて、参加する会議と自分の役割を確認してください。"),
+        );
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .map(|intro| match narrow {
+            true => intro.px(px(4.)).pt(px(4.)).pb(px(22.)),
+            false => intro.pt(px(8.)).pb(px(26.)),
+        })
+        .child(text)
+}
+
+impl Render for Lobby {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = theme::page_size(window, cx);
+        let narrow = theme::is_narrow(window);
+        let share = |of: Pixels, share: f32| of * share;
+        let small_brand = page.width <= px(655.);
+        let (mark, words) = if small_brand { (27., 21.) } else { (32., 24.) };
+        let mast = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .h(px(if narrow { 68. } else { 86. }))
+            .when(narrow, |mast| mast.mb(px(12.)))
+            .px(theme::fluid(22., share(page.width, 0.04), 76.))
+            .child(brand(px(mark), words))
+            .child(
+                div()
+                    .typed(theme::SMALL)
+                    .text_color(theme::QUIET)
+                    .child("デスクトップ版"),
+            );
+        let (margins, widest) = if narrow { (36., 530.) } else { (44., 540.) };
+        let landing = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w((page.width - px(margins)).min(px(widest)))
+            .m_auto()
+            .child(intro(narrow))
+            .child(self.render_form(window, cx));
+        theme::page()
+            .relative()
+            .child(
+                div()
+                    .id("lobby")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .relative()
+                            .min_h_full()
+                            .flex()
+                            .flex_col()
+                            .child(backdrop(&self.place).absolute().inset_0())
+                            .child(mast)
+                            .child(landing)
+                            .child(div().flex_none().h(theme::fluid(
+                                24.,
+                                share(page.height, 0.07),
+                                85.,
+                            ))),
+                    ),
+            )
+            // Also moves what Tab leads to into view.
+            .vertical_scrollbar(&self.scroll)
+            .child(self.toast.clone())
     }
 }

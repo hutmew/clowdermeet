@@ -2,6 +2,7 @@
 import {
   ConnectionError,
   ConnectionErrorReason,
+  ConnectionQuality,
   ConnectionState,
   DisconnectReason,
   MediaDeviceFailure,
@@ -11,6 +12,7 @@ import {
   TrackEvent,
   VideoPreset,
   VideoPresets,
+  createLocalAudioTrack,
   createLocalVideoTrack,
   type LocalAudioTrack,
   type Participant,
@@ -43,27 +45,28 @@ export type Person = {
   /** Absent: sends no sound at all, which is not always on purpose. */
   voice: "on" | "muted" | "absent";
   speaking: boolean;
-};
-
-export type Tile = {
-  key: string;
-  name: string;
-  isLocal: boolean;
-  source: "camera" | "screen";
-  video: VideoHandle | null;
-  speaking: boolean;
+  /** Null while it is off. */
+  camera: VideoHandle | null;
+  /** The screen that they share. */
+  screen: VideoHandle | null;
 };
 
 export type CallSnapshot = {
   status: CallStatus;
+  /** Oneself first. */
   people: Person[];
-  tiles: Tile[];
+  /** How well the media server reaches this browser, from 0 to 4. */
+  signal: number;
   /** What the person wants. */
   micOn: boolean;
   /** Whether the others can hear it. */
   micSent: boolean;
   /** Set until it is sent, or no longer meant to be. */
   micProblem: MicrophoneProblem | null;
+  /** How often the microphone was refused so far. One more refusal after another try changes nothing else. */
+  micRefusals: number;
+  /** The opened microphone, to show how loud it is. */
+  micTrack: MediaStreamTrack | null;
   cameraOn: boolean;
   screenOn: boolean;
   /** The browser refuses to play sound until the user presses something. */
@@ -118,8 +121,32 @@ export async function openCameraPreview(deviceId: string | undefined) {
   const track = await createLocalVideoTrack(deviceId ? { deviceId: { exact: deviceId } } : {});
   return {
     video: { attach: (element: HTMLVideoElement) => attach(track, element) } satisfies VideoHandle,
+    deviceId: track.mediaStreamTrack.getSettings().deviceId,
     stop: () => track.stop(),
   };
+}
+
+/** Only to show how loud it is. Nobody else hears it. */
+export async function openMicrophonePreview(deviceId: string | undefined) {
+  const track = await createLocalAudioTrack({ deviceId });
+  return { track: track.mediaStreamTrack, stop: () => track.stop() };
+}
+
+/** Whether the browser refuses it without asking the person. Not every browser tells. */
+export async function isRefused(device: "microphone" | "camera"): Promise<boolean> {
+  try {
+    return (await navigator.permissions.query({ name: device })).state === "denied";
+  } catch {
+    return false;
+  }
+}
+
+/** When the person allows or refuses the microphone in the browser itself. */
+export function onMicrophonePermission(listener: () => void): () => void {
+  const status = Promise.resolve(navigator.permissions?.query({ name: "microphone" }));
+  // A browser that does not tell is one where the person has to press the button again.
+  status.then((status) => status?.addEventListener("change", listener)).catch(() => {});
+  return () => void status.then((status) => status?.removeEventListener("change", listener)).catch(() => {});
 }
 
 function attach(track: Track, element: HTMLMediaElement): () => void {
@@ -131,6 +158,15 @@ function roleOf(participant: Participant): Role | null {
   const { role } = participant.attributes as Partial<ParticipantAttributes>;
   return role === "host" || role === "co_host" || role === "guest" ? role : null;
 }
+
+/** Full until the media server has said something else. */
+const signalOf: Record<ConnectionQuality, number> = {
+  [ConnectionQuality.Unknown]: 4,
+  [ConnectionQuality.Excellent]: 4,
+  [ConnectionQuality.Good]: 3,
+  [ConnectionQuality.Poor]: 1,
+  [ConnectionQuality.Lost]: 0,
+};
 
 function endReason(reason: DisconnectReason | undefined): EndReason {
   switch (reason) {
@@ -173,6 +209,7 @@ class Microphone {
   /** What the person wants. */
   on = false;
   problem: MicrophoneProblem | null = null;
+  refusals = 0;
   private readonly room: Room;
   private readonly changed: () => void;
   /** The one that is sent, or that we are trying to send. */
@@ -195,6 +232,10 @@ class Microphone {
   get isSent(): boolean {
     const track = this.publication?.audioTrack;
     return !!track && !track.isMuted && !track.isUpstreamPaused && track.mediaStreamTrack.readyState === "live";
+  }
+
+  get mediaTrack(): MediaStreamTrack | null {
+    return this.publication?.audioTrack?.mediaStreamTrack ?? null;
   }
 
   private get isMissing(): boolean {
@@ -255,6 +296,7 @@ class Microphone {
       await this.send();
     } catch (error) {
       this.problem = mediaFailure(error);
+      if (this.problem === "denied") this.refusals++;
     }
     this.trying = false;
     this.changed();
@@ -435,6 +477,7 @@ export class CallSession {
       RoomEvent.LocalTrackPublished,
       RoomEvent.LocalTrackUnpublished,
       RoomEvent.ActiveSpeakersChanged,
+      RoomEvent.ConnectionQualityChanged,
       RoomEvent.ParticipantNameChanged,
       RoomEvent.ParticipantAttributesChanged,
       RoomEvent.RoomMetadataChanged,
@@ -503,45 +546,37 @@ export class CallSession {
 
   private read(): CallSnapshot {
     const local = this.room.localParticipant;
-    const people: Person[] = [];
-    const cameras: Tile[] = [];
-    const screens: Tile[] = [];
+    // The media server names them in any order to somebody who comes in. It tells the time to the second, so the
+    // identity decides between two who came together, the same way for everybody.
+    const others = [...this.room.remoteParticipants.values()].sort(
+      (a, b) =>
+        (a.joinedAt?.getTime() ?? 0) - (b.joinedAt?.getTime() ?? 0) || (a.identity < b.identity ? -1 : 1),
+    );
 
-    for (const participant of [local, ...this.room.remoteParticipants.values()]) {
-      const isLocal = participant === local;
-      const id = participant.identity;
-      const name = participant.name || id;
-      const speaking = participant.isSpeaking;
-      people.push({
-        id,
-        name,
-        isLocal,
+    const people = [local, ...others].map((participant): Person => {
+      const voice = this.voiceOf(participant);
+      return {
+        id: participant.identity,
+        name: participant.name || participant.identity,
+        isLocal: participant === local,
         role: roleOf(participant),
-        voice: this.voiceOf(participant),
-        speaking,
-      });
-      const video = this.videoOf(participant, Track.Source.Camera);
-      cameras.push({ key: `${id}:camera`, name, isLocal, source: "camera", video, speaking });
-      const screen = this.videoOf(participant, Track.Source.ScreenShare);
-      if (screen) {
-        screens.push({
-          key: `${id}:screen`,
-          name,
-          isLocal,
-          source: "screen",
-          video: screen,
-          speaking: false,
-        });
-      }
-    }
+        voice,
+        // The media server goes on saying so for a moment after somebody has muted themselves.
+        speaking: participant.isSpeaking && voice === "on",
+        camera: this.videoOf(participant, Track.Source.Camera),
+        screen: this.videoOf(participant, Track.Source.ScreenShare),
+      };
+    });
 
     return {
       status: this.status,
       people,
-      tiles: [...screens, ...cameras],
+      signal: this.status.kind === "connected" ? signalOf[local.connectionQuality] : 0,
       micOn: this.microphone.on,
       micSent: this.microphone.isSent,
       micProblem: this.status.kind === "connected" ? this.microphone.problem : null,
+      micRefusals: this.microphone.refusals,
+      micTrack: this.microphone.mediaTrack,
       cameraOn: local.isCameraEnabled,
       screenOn: local.isScreenShareEnabled,
       audioBlocked: !this.room.canPlaybackAudio,

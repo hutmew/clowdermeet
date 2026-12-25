@@ -6,7 +6,7 @@ clowdermeet のソースコードは AGPL-3.0-or-later です（[LICENSE](LICENS
 
 ## このリポジトリに入っているもの
 
-- 他者のソースコード、フォント、音声ファイルは入っていません。`docs/design` の図のアイコンのうち、マイクなどいくつかは Lucide や Feather のものと同じ形です。ライセンス文は「Lucide のアイコン」の節にあります。ライブラリは `cargo` と `pnpm` が、コンテナイメージは Docker が、それぞれの配布元から取ってきます。使う版は `Cargo.lock`、`pnpm-lock.yaml`、`infra/compose.yaml` にあります。
+- 他者のソースコード、フォント、音声ファイルは入っていません。`docs/design` の図、Web クライアント（`apps/web/src/ui/parts/Icon.tsx`）、デスクトップアプリ（`apps/desktop/src/ui/icon.rs`）のアイコンのうち、マイクなどいくつかは Lucide や Feather のものと同じ形です。ライセンス文は「Lucide のアイコン」の節にあります。ライブラリは `cargo` と `pnpm` が、コンテナイメージは Docker が、それぞれの配布元から取ってきます。使う版は `Cargo.lock`、`pnpm-lock.yaml`、`infra/compose.yaml` にあります。
 - `crates/recorder/tests/data` の動画は、合成した参加者を Egress で録ったものです。音声は入っていません。
 
 ソースコードをそのまま渡すときは、`LICENSE` とこの文書を一緒に渡してください。
@@ -21,7 +21,7 @@ clowdermeet のソースコードは AGPL-3.0-or-later です（[LICENSE](LICENS
 4. Rust の標準ライブラリの表示を付ける。`$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html` にあります。
 5. MPL-2.0 のライブラリのソースコードがどこにあるかを知らせる。
 
-ビルドした Web クライアントには、ライブラリの表示が残りません。Vite の設定 `build.license` を `true` にすると `dist/.vite/license.md` に書き出されますが、`livekit-client` が中に含むライブラリはそこに載りません。`pnpm` の一覧にあるものを足してください。
+Web クライアントの 2 の表示は、ビルドが `apps/web/dist/third-party-licenses.txt` に書き出します（`apps/web/licenses.ts`）。`livekit-client` が中に含むライブラリと、アイコンの分も入っています。`dist` のほかのファイルと一緒に渡してください。サーバーはこのファイルも配り、`index.html` は `rel="license"` でその場所を示します。画面の中にリンクはありません。
 
 ## 一覧の出し方
 
@@ -119,6 +119,8 @@ SOFTWARE.
 ### Lucide のアイコン
 
 デスクトップアプリに入る `gpui-kit-assets` は、Lucide のアイコンを含みます。ISC で、一部は Feather から来ていて MIT です。Feather から来ているアイコンの一覧は、クレートの `LICENSE-LUCIDE` にあります。
+
+Web クライアントとデスクトップアプリが自分で描くアイコンにも、同じ形のものがあります。どちらをビルドして渡すときも、次の文を付けてください。Web クライアントでは `third-party-licenses.txt` に入っています。
 
 ```text
 ISC License

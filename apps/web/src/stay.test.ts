@@ -6,6 +6,7 @@ const stay: Stay = {
   roomId: "r",
   participantId: "p",
   session: "s",
+  joinedAt: 1000,
   microphone: true,
   camera: false,
   devices: { audioinput: "mic-1" },

@@ -20,14 +20,17 @@ export const tones = { 司会: 660, 相方: 1000, 机上: desktopHertz, 遅刻: 
 export type Links = { host: string; coHost: string; guest: string };
 
 export const notices = {
-  audio: "このミーティングは録音中です（音声のみ）",
-  video: "このミーティングは録画中です（映像と音声）",
-  videoLost: "このミーティングは録音中です（音声のみ）。失われた映像があります。音声の録音は続いています",
+  audio: "音声のみを録音中",
+  video: "映像と音声を録画中",
+  /** Comes after one of the two above. */
+  videoLost: " / 失われた映像があります。音声の録音は続いています。",
+  /** What the mark in the top bar of the web client says to the two below. */
+  failed: "録画失敗 / ",
   // Whoever may see the list of recordings is told more, and the desktop client has none.
   failedVideo: "映像の一部または全部が保存できませんでした。音声はすべて保存されています。今は録画されていません。",
-  failedVideoInList: "録画一覧で確認できます。",
+  failedVideoInList: "録画一覧から確認できます。",
   interrupted: "録画が途中で終了しました。今は録画されていません。",
-  interruptedInList: "そこまでの音声は録画一覧で確認できます。",
+  interruptedInList: "そこまでの音声は録画一覧から確認できます。",
 };
 
 export async function createMeeting({ page }: WebPerson, hostName: string, coHostName: string): Promise<Links> {
@@ -37,11 +40,11 @@ export async function createMeeting({ page }: WebPerson, hostName: string, coHos
   await page.getByRole("button", { name: "共同ホストを追加" }).click();
   await page.getByLabel("共同ホスト1の名前").fill(coHostName);
   await page.getByRole("button", { name: "作成してリンクを発行" }).click();
-  const link = (label: string) => page.getByRole("textbox", { name: label }).inputValue();
+  const link = (label: string) => page.getByRole("textbox", { name: label, exact: true }).inputValue();
   return {
-    host: await link(`ホスト: ${hostName}`),
-    coHost: await link(`共同ホスト: ${coHostName}`),
-    guest: await link("ゲスト（全員共通）"),
+    host: await link(`ホスト ${hostName}のリンク`),
+    coHost: await link(`共同ホスト ${coHostName}のリンク`),
+    guest: await link("ゲストのリンク"),
   };
 }
 

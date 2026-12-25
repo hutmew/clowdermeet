@@ -1,0 +1,1292 @@
+/* A call: the bar on top, the pictures, the side panel, and the controls. */
+
+.room {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 430px;
+  position: relative;
+}
+
+.roof {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 var(--gut);
+  flex: none;
+  min-height: clamp(64px, 8.4vh, 84px);
+}
+
+.roof h1 {
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.roof .rule {
+  height: 23px;
+  margin: 0 2px;
+}
+
+.roof .info {
+  gap: 14px;
+  flex: 1;
+}
+
+.signal {
+  display: flex;
+  gap: 2px;
+  align-items: end;
+  height: 13px;
+  color: var(--good);
+}
+
+.signal i {
+  width: 3px;
+  background: currentColor;
+  border-radius: 2px;
+}
+
+.signal i:nth-child(1) {
+  height: 4px;
+}
+
+.signal i:nth-child(2) {
+  height: 7px;
+}
+
+.signal i:nth-child(3) {
+  height: 10px;
+}
+
+.signal i:nth-child(4) {
+  height: 13px;
+}
+
+.duration {
+  gap: 7px;
+  font-size: 13px;
+  color: var(--quiet);
+}
+
+.rec {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--red);
+  background: var(--redbg);
+  padding: 7px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  font-weight: 600;
+  white-space: nowrap;
+  border-radius: 24px;
+}
+
+.rec .dot {
+  color: #ff545d;
+  box-shadow: 0 0 0 3px #ff545d15;
+}
+
+.rec .time {
+  font-weight: 500;
+}
+
+.tools {
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.tools .ico {
+  color: var(--text);
+}
+
+.arrow svg {
+  height: 14px;
+  width: 14px;
+}
+
+.room > .notice {
+  margin: 0 var(--gut) 10px;
+  align-items: center;
+  padding: 6px 14px;
+}
+
+.room > .notice button {
+  min-height: 28px;
+  margin-left: auto;
+  flex: none;
+}
+
+/* The design has one button at most. */
+.room > .notice button + button {
+  margin-left: 0;
+}
+
+.floor {
+  display: flex;
+  gap: var(--gap);
+  min-height: 0;
+  flex: 1;
+  padding: 0 var(--gut);
+}
+
+.stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  gap: var(--gap);
+}
+
+.videos {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  gap: var(--gap);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: minmax(0, 1fr);
+}
+
+/* Any number of people but four. --long and --short say how many stand along each side of the area. */
+.stage:has(> .fitted) {
+  container-type: size;
+}
+
+.fitted {
+  --between: clamp(10px, 1vw, 16px);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.fitted > .tile {
+  --across: var(--long);
+  --down: var(--short);
+  width: calc((100% - (var(--across) - 1) * var(--between)) / var(--across));
+  height: calc((100% - (var(--down) - 1) * var(--between)) / var(--down));
+}
+
+@container (orientation: portrait) {
+  .fitted > .tile {
+    --across: var(--short);
+    --down: var(--long);
+  }
+}
+
+.tile {
+  background: var(--paper);
+  border-radius: var(--radius);
+  isolation: isolate;
+  overflow: hidden;
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  min-height: 0;
+  color: white;
+}
+
+.tile::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px #ffffff12;
+  border-radius: inherit;
+  z-index: 1;
+}
+
+.tile.active::before {
+  box-shadow: inset 0 0 0 3px var(--accent);
+}
+
+.tile::after {
+  content: "";
+  position: absolute;
+  inset: 62% 0 0;
+  background: linear-gradient(transparent, #0005);
+  pointer-events: none;
+}
+
+/* A camera picture fills its frame. */
+.tile video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Only there to hold a video that moves from place to place. */
+.picture {
+  display: contents;
+}
+
+/* The browser puts pictures on whole pixels, but not mirrored ones. Without the spare pixel their edge would show. */
+.tile .mirrored {
+  left: -1px;
+  width: calc(100% + 2px);
+}
+
+.nameplate {
+  max-width: calc(100% - 24px);
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.4;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: #11131ac2;
+  backdrop-filter: blur(16px);
+  z-index: 2;
+}
+
+.nameplate svg {
+  width: 15px;
+  height: 15px;
+}
+
+.nameplate.short {
+  max-width: calc(100% - 68px);
+}
+
+.self {
+  color: #ffffffbc;
+  font-size: 0.9em;
+}
+
+/* A long name gives way instead. */
+.whole {
+  flex: none;
+  white-space: nowrap;
+}
+
+.tile .pin {
+  position: absolute;
+  right: 13px;
+  top: 13px;
+  background: #11131a8f;
+  color: #fff;
+  opacity: 0;
+  z-index: 2;
+}
+
+.tile:hover .pin,
+.pin:focus-visible {
+  opacity: 1;
+}
+
+.tile .pinned {
+  opacity: 1;
+  background: var(--action);
+  color: var(--ink);
+}
+
+.offcam {
+  background: linear-gradient(130deg, #30384c, #232635);
+}
+
+.big {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  position: relative;
+}
+
+.big > .tile {
+  flex: 1;
+}
+
+.strip {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: var(--gap);
+  min-height: 0;
+}
+
+.strip .nameplate,
+.film .nameplate {
+  left: 8px;
+  bottom: 8px;
+  padding: 5px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+.strip .pin,
+.film .pin {
+  top: 7px;
+  right: 7px;
+  width: 30px;
+  height: 30px;
+}
+
+.stackstage {
+  flex-direction: column;
+}
+
+.stackstage > .strip {
+  height: clamp(88px, 17vh, 22%);
+  flex: none;
+}
+
+.film {
+  width: clamp(194px, 21vw, 350px);
+  display: grid;
+  gap: var(--gap);
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  container-type: size;
+}
+
+/* One or two small pictures are as large as three would be, and more than four never get too small to be of use. */
+.strip.few {
+  grid-auto-columns: calc((100% - 2 * var(--gap)) / 3);
+  justify-content: center;
+}
+
+.strip.many {
+  grid-auto-columns: minmax(79px, 1fr);
+}
+
+.strip.many,
+.film.many {
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+
+.strip.many .self {
+  display: none;
+}
+
+.stage:not(.stackstage) {
+  gap: 14px;
+}
+
+.big > .tile.active::before {
+  box-shadow: inset 0 0 0 1px #fff2;
+}
+
+.wait {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  text-align: center;
+  gap: 14px;
+  border-radius: var(--radius);
+  background: var(--paper);
+  flex: 1;
+  padding: 16px;
+}
+
+.wait .avatar {
+  width: 88px;
+  height: 88px;
+}
+
+.wait .flex .avatar {
+  width: clamp(46px, 14vw, 76px);
+  height: auto;
+  aspect-ratio: 1;
+}
+
+/* A shared screen. All of it has to be seen, so it is never cut to fill the space. */
+.slides {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--paper);
+}
+
+.slides video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.slides .nameplate {
+  color: white;
+  font-size: 11px;
+}
+
+/* A second one, in the row of the small pictures. */
+.tile.screen video {
+  object-fit: contain;
+}
+
+.panel {
+  width: clamp(324px, 26.6vw, 438px);
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  overflow: hidden;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  --pad: clamp(16px, 1.4vw, 24px);
+}
+
+.panel > .heading {
+  padding: 14px var(--pad) 10px;
+  flex: none;
+}
+
+.tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 22px;
+  font-size: 13px;
+  margin: 0 var(--pad);
+  border-bottom: 1px solid var(--line);
+  min-height: 53px;
+  flex: none;
+}
+
+.tabs button:not(.ico) {
+  border-radius: 0;
+  color: var(--quiet);
+  border-bottom: 2px solid transparent;
+  padding: 3px 0 0;
+}
+
+.tabs button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.tabs .ico {
+  align-self: center;
+  margin: 0 -6px 0 auto;
+}
+
+.tabs svg {
+  width: 18px;
+  height: 18px;
+}
+
+.scroller {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  padding: var(--pad);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+
+.scroller:focus-visible {
+  outline-offset: -3px;
+}
+
+/* Not in the design: what the host and co-hosts can do about the list above it. */
+.panel > .foot {
+  display: grid;
+  gap: 10px;
+  flex: none;
+  padding: 14px var(--pad) var(--pad);
+  border-top: 1px solid var(--line);
+}
+
+.floor:has(.panel) .film {
+  width: clamp(176px, 17vw, 275px);
+}
+
+.floor:has(.panel) .film .actions button svg {
+  display: none;
+}
+
+.big > .tile .nameplate {
+  background: #080f18ae;
+  bottom: auto;
+  top: 18px;
+  left: 18px;
+  border-radius: 30px;
+  padding: 8px 15px;
+}
+
+.dock {
+  height: clamp(82px, 11.2vh, 113px);
+  padding: 0 var(--gut);
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+
+.dock .my {
+  gap: 10px;
+}
+
+.dock .my b {
+  display: block;
+  font-size: 13px;
+  line-height: 1.5;
+  max-width: 15vw;
+}
+
+.dock .my small {
+  font-size: 11px;
+  display: block;
+}
+
+.dock .my .avatar {
+  width: 36px;
+  height: 36px;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  border-radius: 40px;
+  border: 1px solid var(--line);
+  padding: 7px 9px;
+  background: var(--paper);
+}
+
+.controls .control {
+  background: var(--float);
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  padding: 0 13px;
+  position: relative;
+  flex-shrink: 0;
+  border-radius: 40px;
+  height: 44px;
+  min-width: 44px;
+}
+
+.split {
+  background: var(--float);
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  gap: 0;
+  flex-shrink: 0;
+  border-radius: 40px;
+  height: 44px;
+}
+
+.controls .control svg {
+  height: 21px;
+  width: 21px;
+}
+
+.controls .count {
+  font-size: 12px;
+}
+
+.split .control {
+  background: none;
+  padding: 0 9px 0 14px;
+}
+
+.split .arrow {
+  height: 100%;
+  padding: 0 9px 0 4px;
+  color: var(--quiet);
+}
+
+.split .control:hover,
+.split .arrow:hover {
+  background: var(--over);
+}
+
+.control:hover,
+.split:hover {
+  background: color-mix(in srgb, var(--float), var(--text) 8%);
+}
+
+.control.selected,
+.control.selected:hover {
+  color: var(--accent);
+  background: var(--soft);
+}
+
+.control.off,
+.split:has(.off) {
+  background: var(--redbg);
+  color: var(--red);
+}
+
+.split .control.off {
+  background: none;
+}
+
+.control .ping {
+  position: absolute;
+  right: 7px;
+  top: 7px;
+  border-radius: 50%;
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+}
+
+.leave {
+  flex-shrink: 0;
+  background: #e64e54;
+  color: white;
+  font-weight: 600;
+  padding: 0 22px;
+  gap: 9px;
+  justify-self: end;
+  border-radius: 40px;
+  height: 48px;
+}
+
+.leave:hover {
+  background: #d64049;
+}
+
+.leave svg {
+  width: 22px;
+  height: 22px;
+}
+
+/* Holds the texts for screen readers. */
+.people {
+  position: relative;
+}
+
+.person {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.person .avatar,
+.person .orb {
+  width: 38px;
+  height: 38px;
+}
+
+.person small {
+  display: block;
+}
+
+.person .ic {
+  height: 17px;
+  width: 17px;
+}
+
+.person .name {
+  font-weight: 600;
+}
+
+.rec.idle {
+  background: var(--over);
+  color: var(--text);
+}
+
+.strip .initial,
+.film .initial {
+  width: 44px;
+  font-size: 18px;
+}
+
+.view-choice {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  align-items: center;
+  padding: 3px;
+  border-radius: 24px;
+  background: #111e2c;
+  border: 1px solid var(--line);
+  margin-right: 8px;
+}
+
+.view-choice button {
+  height: 32px;
+  padding: 0 14px;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--quiet);
+  border-radius: 18px;
+}
+
+.view-choice svg {
+  width: 16px;
+  height: 16px;
+}
+
+.view-choice button[aria-pressed="true"] {
+  background: var(--action);
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.view-grid .floor {
+  gap: clamp(12px, 1.2vw, 24px);
+}
+
+.view-grid .videos {
+  gap: clamp(10px, 1vw, 16px);
+}
+
+.view-grid .stage {
+  gap: 12px;
+}
+
+.view-grid .panel {
+  width: clamp(328px, 27vw, 436px);
+}
+
+.view-grid .panel .tabs {
+  gap: 26px;
+}
+
+.big.presenting {
+  flex-direction: column;
+  gap: 8px;
+}
+
+@container (height < 460px) or (width < 180px) {
+  .film .nameplate {
+    bottom: 5px;
+    left: 7px;
+    padding: 3px 6px;
+  }
+}
+
+@media (min-width: 801px) and (max-height: 850px) {
+  .view-grid .panel {
+    --pad: 15px;
+  }
+
+  .view-grid .panel .tabs {
+    min-height: 48px;
+  }
+
+  .view-grid .panel .orb {
+    width: 36px;
+  }
+}
+
+@media (min-width: 801px) and (max-height: 750px) {
+  .view-grid .panel {
+    --pad: 13px;
+  }
+
+  .view-grid .panel .tabs {
+    min-height: 42px;
+  }
+}
+
+@media (min-width: 801px) and (max-height: 740px) {
+  .stackstage > .strip {
+    height: clamp(78px, 15vh, 22%);
+  }
+}
+
+@media (max-width: 1100px) {
+  .roof {
+    gap: 11px;
+  }
+
+  .floor:has(.panel) .film {
+    width: 164px;
+  }
+
+  .floor:has(.panel) .stage {
+    gap: 9px;
+  }
+
+  .nameplate {
+    font-size: 12px;
+    left: 10px;
+    bottom: 10px;
+  }
+
+  .dock .my .avatar {
+    width: 32px;
+    height: 32px;
+  }
+
+  .dock .my b {
+    max-width: 11vw;
+  }
+}
+
+@media (max-width: 1060px) {
+  .view-choice button {
+    padding: 0 10px;
+  }
+
+  .roof {
+    gap: 9px;
+  }
+
+  .roof .duration {
+    display: none;
+  }
+}
+
+@media (max-width: 940px) {
+  .tools .fullscreen {
+    display: none;
+  }
+
+  .controls {
+    gap: 7px;
+  }
+
+  .strip .nameplate,
+  .film .nameplate {
+    max-width: calc(100% - 10px);
+    left: 5px;
+    bottom: 5px;
+    padding: 4px 6px;
+    font-size: 10px;
+    gap: 4px;
+  }
+
+  .strip .self,
+  .film .self {
+    display: none;
+  }
+
+  .roof .info {
+    gap: 6px;
+  }
+
+  .controls .control {
+    min-width: 40px;
+    padding: 0 10px;
+  }
+
+  .controls .split .control {
+    padding-right: 5px;
+  }
+}
+
+@media (max-width: 930px) {
+  .view-choice button span {
+    display: none;
+  }
+
+  .view-choice button {
+    width: 40px;
+    height: 31px;
+    padding: 0;
+  }
+
+  .view-choice svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .view-choice {
+    margin-right: 4px;
+  }
+}
+
+@media (max-width: 800px) {
+  .room {
+    min-height: 412px;
+  }
+
+  .roof {
+    min-height: 60px;
+    gap: 9px;
+  }
+
+  .roof h1 {
+    font-size: 14px;
+  }
+
+  .roof .brand {
+    font-size: 18px;
+    gap: 6px;
+  }
+
+  .roof .brand svg {
+    width: 26px;
+    height: 26px;
+  }
+
+  .roof .rule {
+    margin: 0;
+  }
+
+  .roof .rec {
+    font-size: 11px;
+    padding: 6px 9px;
+    gap: 6px;
+  }
+
+  .roof .tools {
+    gap: 2px;
+  }
+
+  .floor {
+    position: relative;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .floor .panel {
+    width: auto;
+    position: absolute;
+    inset: 0 var(--gut);
+    z-index: 6;
+    --pad: 16px;
+    box-shadow: var(--shadow);
+  }
+
+  .floor .panel .scroller {
+    padding: 14px 16px;
+  }
+
+  .panel .tabs {
+    min-height: 44px;
+  }
+
+  .stage:not(.stackstage) {
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .floor .stage .film {
+    grid-template-rows: minmax(0, 1fr) !important;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    height: clamp(80px, 17vh, 26%);
+    width: auto;
+    gap: 8px;
+  }
+
+  .floor .stage .film.few {
+    grid-auto-columns: calc((100% - 16px) / 3);
+    justify-content: center;
+  }
+
+  .floor .stage .film.many {
+    grid-auto-columns: minmax(79px, 1fr);
+  }
+
+  .big > .tile .nameplate {
+    left: 10px;
+    top: 10px;
+    padding: 6px 9px;
+  }
+
+  .dock {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 76px;
+    gap: 8px;
+  }
+
+  .dock .my {
+    display: none;
+  }
+
+  .dock .controls {
+    padding: 0;
+    border: none;
+    background: none;
+  }
+
+  .dock .controls .control,
+  .dock .split {
+    height: 44px;
+  }
+
+  .dock .leave {
+    height: 44px;
+    padding: 0 18px;
+  }
+
+  .view-grid .videos,
+  .view-grid .stage {
+    gap: 8px;
+  }
+
+  .fitted {
+    --between: 8px;
+  }
+
+  .controls .count {
+    font-size: 11px;
+  }
+
+  .view-stage .film {
+    container-type: normal;
+  }
+
+  .big.presenting {
+    gap: 4px;
+  }
+}
+
+@media (max-width: 655px) {
+  .roof .rule,
+  .controls .count,
+  .controls .rule,
+  .controls .arrow,
+  .controls .captions,
+  .roof .tools > button {
+    display: none;
+  }
+
+  .roof .brand {
+    font-size: 0;
+    gap: 0;
+  }
+
+  .roof .info {
+    overflow: hidden;
+    flex: 1;
+  }
+
+  .roof {
+    min-height: 56px;
+    gap: 7px;
+  }
+
+  .roof .rec .ic:last-child {
+    display: none;
+  }
+
+  .nameplate {
+    padding: 5px 7px;
+    left: 8px;
+    bottom: 9px;
+    font-size: 11px;
+    gap: 5px;
+    max-width: calc(100% - 15px);
+  }
+
+  .nameplate svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .film .nameplate,
+  .strip .nameplate {
+    font-size: 10px;
+  }
+
+  .tile .pin {
+    top: 7px;
+    right: 7px;
+    width: 26px;
+    height: 26px;
+  }
+
+  .strip .nameplate svg,
+  .film .nameplate svg {
+    display: none;
+  }
+
+  .floor .stage .film,
+  .stackstage > .strip {
+    height: clamp(82px, 14vh, 25%);
+  }
+
+  .dock {
+    height: 72px;
+    gap: 8px;
+  }
+
+  .controls {
+    gap: 8px;
+  }
+
+  .dock .controls .control,
+  .dock .controls .split {
+    height: clamp(37px, 10.5vw, 46px);
+    width: clamp(37px, 10.5vw, 46px);
+    min-width: 0;
+    flex: none;
+    padding: 0;
+  }
+
+  .dock .leave {
+    height: clamp(37px, 10.5vw, 46px);
+    min-width: 0;
+    flex: none;
+    padding: 0;
+    width: clamp(50px, 13.3vw, 72px);
+    font-size: 0;
+    gap: 0;
+    border-radius: 12px;
+  }
+
+  .dock .controls .split .control {
+    height: clamp(37px, 10.5vw, 46px);
+    width: clamp(37px, 10.5vw, 46px);
+    min-width: 0;
+    flex: none;
+    padding: 0;
+  }
+
+  .controls .control svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .controls .split {
+    border-radius: 12px;
+  }
+
+  .room > .notice {
+    font-size: 11px;
+    padding: 5px 8px;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+
+  .room > .notice button {
+    font-size: 11px;
+    padding: 0 6px;
+  }
+
+  .room > .notice svg {
+    width: 15px;
+  }
+
+  .view-choice {
+    margin: 0;
+    padding: 2px;
+    gap: 0;
+  }
+
+  .view-choice button {
+    width: 35px;
+    height: 30px;
+  }
+
+  .view-choice button svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .roof h1 {
+    font-size: 13px;
+  }
+
+  .roof .rec {
+    padding: 5px 7px;
+    font-weight: 500;
+  }
+
+  .roof .brand svg {
+    width: 22px;
+  }
+
+  .roof .rec .dot {
+    width: 6px;
+    height: 6px;
+  }
+}
+
+@media (max-width: 475px) {
+  .roof .rec {
+    font-size: 10px;
+  }
+
+  .nameplate .self {
+    font-size: 10px;
+  }
+
+  .dock .controls {
+    gap: clamp(4px, 1.65vw, 8px);
+  }
+}
+
+@media (max-width: 440px) {
+  .roof .rec .time {
+    display: none;
+  }
+
+  .view-choice button {
+    width: 33px;
+  }
+
+  .roof h1 {
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 370px) {
+  .roof .brand {
+    display: none;
+  }
+
+  .dock .controls .control,
+  .dock .controls .split,
+  .dock .controls .split .control {
+    width: 10.4vw;
+    height: 10.4vw;
+  }
+
+  .dock .leave {
+    width: 13vw;
+    height: 10.4vw;
+  }
+}
+
+@media (max-height: 610px) {
+  .room {
+    min-height: 340px;
+  }
+
+  .room .roof {
+    min-height: 46px;
+    margin-bottom: 5px;
+  }
+
+  .room .dock {
+    height: 62px;
+  }
+
+  .room .controls .control,
+  .room .split,
+  .room .leave {
+    height: 38px;
+  }
+
+  .room .controls {
+    padding: 0;
+    border: 0;
+  }
+
+  .stage.stackstage > .strip,
+  .stage .film {
+    max-height: 21vh;
+  }
+}
+
+@media (max-height: 610px) and (min-width: 801px) {
+  .stage .film {
+    max-height: none;
+  }
+}

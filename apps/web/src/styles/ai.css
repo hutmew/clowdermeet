@@ -1,0 +1,968 @@
+/* What the AI is, says and writes. Nothing here is shown unless there is something to show. */
+
+/* Captions. Over the pictures, or under a shared screen (.presenting). */
+.caption {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 10%;
+  width: max-content;
+  max-width: 85%;
+  text-align: center;
+  z-index: 3;
+  font-size: clamp(15px, 1.38vw, 23px);
+  letter-spacing: 0.025em;
+  text-wrap: balance;
+  pointer-events: none;
+}
+
+.caption span {
+  background: #060d15cf;
+  color: #fff;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  line-height: 1.95;
+  padding: 6px 12px;
+  border-radius: 7px;
+}
+
+/* The AI's card. Its state is one more class: hand, talk, listen or stopped. It stands in the side panel, under the
+   pictures (.stackstage), in the column of the stage (.film), or in a strip of its own on narrow screens (.mobile-ai). */
+.suggestion {
+  position: relative;
+  isolation: isolate;
+  flex: none;
+  padding: 15px;
+  border: 1px solid #ffb97a38;
+  border-radius: 13px;
+  background:
+    radial-gradient(ellipse at 7% 0, #ff99651c, transparent 76%),
+    linear-gradient(128deg, #2e2830, #1d2330);
+}
+
+.panel > .suggestion {
+  margin: var(--pad) var(--pad) 0;
+}
+
+.suggestion .about {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  flex: none;
+}
+
+.suggestion .about strong {
+  font-size: 14px;
+  letter-spacing: 0.01em;
+  font-weight: 620;
+}
+
+.suggestion .about .tag {
+  font: 600 10px/1.3 -apple-system, sans-serif;
+  padding: 2px 5px;
+  margin-left: 1px;
+}
+
+.suggestion .about .row {
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.suggestion .about small {
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 1px;
+}
+
+.suggestion small svg {
+  width: 14px;
+  height: 14px;
+}
+
+.suggestion p {
+  line-height: 1.7;
+  font-size: 13px;
+  margin: 11px 0 13px;
+  text-wrap: pretty;
+}
+
+.suggestion .actions {
+  gap: 8px;
+}
+
+.suggestion .actions button {
+  min-height: 34px;
+  font-size: 12px;
+  padding: 0 12px;
+  border-radius: 8px;
+}
+
+.suggestion .actions button:first-child {
+  flex: 1;
+}
+
+.suggestion .actions button:not(.primary) {
+  background: var(--over);
+}
+
+.suggestion .actions button:hover {
+  filter: brightness(1.13);
+}
+
+.suggestion .actions svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* The notes and the transcript of the side panel */
+.notes {
+  display: grid;
+  align-content: start;
+  gap: 23px;
+  font-size: 13px;
+  line-height: 1.8;
+}
+
+.notes h3 {
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 650;
+  margin-bottom: 9px;
+}
+
+.notes h3 svg {
+  width: 18px;
+  height: 18px;
+}
+
+.notes h3 small {
+  font-size: 11px;
+  font-weight: 450;
+  margin-left: auto;
+}
+
+.notes p {
+  color: color-mix(in srgb, var(--text) 88%, var(--quiet));
+}
+
+.notes li {
+  color: color-mix(in srgb, var(--text) 88%, var(--quiet));
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.message p {
+  color: color-mix(in srgb, var(--text) 88%, var(--quiet));
+  line-height: 1.75;
+  margin-top: 4px;
+}
+
+.notes ul {
+  display: grid;
+  gap: 7px;
+  list-style: none;
+  padding: 0;
+}
+
+.notes li::before {
+  content: "";
+  height: 5px;
+  width: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--quiet);
+  margin: 9px 2px 0 4px;
+}
+
+.notes .task {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+  font-weight: 400;
+  padding: 4px 0;
+  width: 100%;
+  line-height: 1.6;
+}
+
+.task i {
+  height: 14px;
+  width: 14px;
+  flex: none;
+  border: 1.4px solid var(--quiet);
+  border-radius: 4px;
+}
+
+.task.done {
+  text-decoration: line-through;
+  color: var(--quiet);
+}
+
+.task.done i {
+  background: var(--good);
+  border-color: var(--good);
+}
+
+.task .avatar {
+  margin-left: auto;
+}
+
+.ask {
+  margin: 0 var(--pad) var(--pad);
+  border: 1px solid var(--line);
+  padding: 7px;
+  display: flex;
+  gap: 6px;
+  background: var(--tint);
+  border-radius: 12px;
+  align-items: center;
+}
+
+.ask:focus-within {
+  border-color: var(--accent);
+}
+
+.ask input {
+  background: transparent;
+  border: 0;
+  outline: none;
+  font-size: 13px;
+  padding: 3px 5px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ask input::placeholder {
+  color: var(--quiet);
+}
+
+.ask button {
+  width: 30px;
+  height: 30px;
+  align-self: center;
+  color: var(--ink);
+  background: var(--action);
+  border-radius: 8px;
+}
+
+.ask button svg {
+  width: 17px;
+}
+
+.qna {
+  padding: 12px 13px;
+  background: var(--soft);
+  border-radius: var(--small);
+  overflow-wrap: anywhere;
+  margin-bottom: 15px;
+  font-size: 13px;
+}
+
+.qna b {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.log {
+  display: grid;
+  gap: 20px;
+}
+
+.message {
+  display: grid;
+  grid-template-columns: 32px 1fr;
+  gap: 0 10px;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.message > div {
+  min-width: 0;
+}
+
+.message b {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.message time {
+  font-size: 11px;
+  color: var(--quiet);
+  margin-left: 5px;
+}
+
+.message .orb {
+  width: 32px;
+}
+
+mark {
+  color: inherit;
+  background: var(--soft);
+  border-radius: 4px;
+}
+
+.film .suggestion {
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  min-height: 0;
+  background: radial-gradient(ellipse at 25% 20%, #48312b, transparent 70%), #1f202a;
+  border: 1px solid #ffb67835;
+  border-radius: var(--radius);
+}
+
+.film .suggestion p {
+  font-size: 12px;
+  margin: 0;
+  text-align: center;
+  line-height: 1.5;
+}
+
+.film .suggestion .orb {
+  width: 39px;
+}
+
+.film .suggestion .actions {
+  width: min(98%, 245px);
+  margin: 0 auto;
+  flex-shrink: 0;
+}
+
+.film .suggestion .actions button {
+  min-height: 31px;
+  padding: 0 8px;
+}
+
+.floor:has(.panel) .film .suggestion p {
+  display: none;
+}
+
+.stage.stackstage > .suggestion {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 10px 14px;
+}
+
+.stage.stackstage > .suggestion p {
+  margin: 0;
+  font-size: 12px;
+  flex: 1;
+}
+
+.mobile-ai,
+.room:has(.stage .wait) .mobile-ai {
+  display: none;
+}
+
+.film .suggestion .about small {
+  white-space: nowrap;
+}
+
+.film .suggestion .about .row {
+  flex-wrap: nowrap;
+}
+
+.stage.stackstage .suggestion .actions {
+  flex: none;
+}
+
+.stage.stackstage .suggestion .actions button:first-child {
+  flex: auto;
+}
+
+.panel .ask {
+  flex: none;
+}
+
+.panel .scroller:has(.log) {
+  scroll-padding: 16px;
+}
+
+.view-grid .panel .ask {
+  border-radius: 15px;
+}
+
+.view-grid .panel .ask button {
+  border-radius: 50%;
+}
+
+/* In the panel the card keeps its surface, whatever the state. */
+.view-grid .panel .voice {
+  border-color: #ffb97a38;
+  background:
+    radial-gradient(ellipse at 7% 0, #ff99651c, transparent 76%),
+    linear-gradient(128deg, #2e2830, #1d2330);
+}
+
+.voice .actions .btn {
+  border-radius: 40px;
+}
+
+.voice.talk {
+  border-color: #ffb478;
+  box-shadow: inset 0 0 0 1px #ffb478, 0 0 24px #fbb67a0e;
+}
+
+.voice.talk .orb {
+  animation: breathe 1.2s ease-in-out infinite alternate;
+}
+
+.voice.talk .actions button {
+  background: var(--action);
+  color: var(--ink);
+}
+
+.voice.stopped {
+  background: var(--tint);
+  border-color: var(--line);
+}
+
+.voice.stopped .orb {
+  filter: grayscale(1);
+  opacity: 0.68;
+  box-shadow: none;
+}
+
+.voice.stopped small,
+.voice.listen small {
+  color: var(--quiet);
+}
+
+.voice .about .row {
+  gap: 7px;
+}
+
+.voice .about .row .tag {
+  background: #ffbf8c20;
+  color: #ffc290;
+}
+
+.voice-meter {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  color: var(--accent);
+  height: 29px;
+  opacity: 0.53;
+  pointer-events: none;
+}
+
+.voice-meter i {
+  background: currentColor;
+  width: 2px;
+  height: var(--level);
+  border-radius: 10px;
+}
+
+.panel .voice .voice-meter {
+  display: flex;
+  position: absolute;
+  right: 16px;
+  top: 23px;
+}
+
+.voice.talk .voice-meter {
+  opacity: 1;
+}
+
+.voice.talk .voice-meter i {
+  animation: audio-level 0.52s alternate infinite ease-in-out;
+  animation-delay: var(--delay);
+}
+
+.voice.stopped .voice-meter {
+  opacity: 0.18;
+  color: var(--quiet);
+}
+
+.voice.listen .voice-meter i,
+.voice.stopped .voice-meter i {
+  height: 12%;
+}
+
+.voice.listen .voice-meter i:nth-child(3n) {
+  height: 20%;
+}
+
+.view-grid .panel .voice .actions {
+  margin-top: 12px;
+}
+
+.voice p {
+  line-height: 1.6;
+}
+
+.voice.talk p,
+.caption b {
+  font-weight: 500;
+}
+
+.view-grid .stage > .caption {
+  bottom: 12%;
+}
+
+.view-grid .stage:has(> .voice) > .caption {
+  bottom: 28%;
+}
+
+.view-grid .stage:not(:has(.panel)) > .voice .voice-meter {
+  display: none;
+}
+
+.big.presenting .caption {
+  position: static;
+  transform: none;
+  align-self: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-height: 38px;
+  font-size: 14px;
+  color: var(--accent);
+}
+
+.big.presenting .caption span {
+  color: var(--accent);
+  background: transparent;
+  line-height: 1.5;
+  padding: 0 4px;
+}
+
+.big.presenting .caption b {
+  color: var(--text);
+}
+
+.room:has(.caption) .film .voice.talk p {
+  display: none;
+}
+
+.modal-stop {
+  width: 100%;
+  margin-bottom: 16px;
+}
+
+.room:has(.caption) .film .voice.talk .voice-meter {
+  display: flex;
+  height: 19px;
+  margin: 1px auto;
+  color: var(--accent);
+}
+
+@container (height < 704px) {
+  .film .voice.talk p {
+    display: none;
+  }
+}
+
+@container (height < 670px) {
+  .room:has(.caption) .film .voice.talk .voice-meter {
+    display: none;
+  }
+}
+
+@container (height < 662px) {
+  .stage:has(.slides) .film .voice p {
+    display: none;
+  }
+}
+
+@container (height < 590px) or (width < 232px) {
+  .film .suggestion p {
+    display: none;
+  }
+
+  .film .suggestion {
+    gap: 6px;
+    padding: 6px 8px;
+  }
+
+  .film .suggestion .orb {
+    width: 32px;
+  }
+
+  .film .suggestion .about .row {
+    font-size: 12px;
+  }
+
+  .film .suggestion .about strong {
+    font-size: 13px;
+  }
+
+  .film .suggestion .actions button {
+    font-size: 11px;
+    min-height: 28px;
+    padding: 0 7px;
+  }
+}
+
+@container (height < 460px) or (width < 180px) {
+  .film .suggestion .about small {
+    margin: 0;
+  }
+
+  .film .suggestion .about > div {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .film .suggestion .about .tag,
+  .film .suggestion .actions svg {
+    display: none;
+  }
+
+  .film .suggestion .orb {
+    width: 21px;
+  }
+
+  .film .suggestion .about {
+    gap: 6px;
+  }
+}
+
+@media (min-width: 801px) and (max-height: 850px) {
+  .view-grid .panel .voice {
+    padding: 12px;
+  }
+
+  .view-grid .panel .voice-meter {
+    top: 17px;
+  }
+
+  .view-grid .panel .notes {
+    gap: 16px;
+  }
+
+  .view-grid .panel .notes h3 {
+    margin-bottom: 6px;
+  }
+
+  .view-grid .panel .notes ul {
+    gap: 4px;
+  }
+
+  .view-grid .panel .voice .actions {
+    margin-top: 8px;
+  }
+
+  .view-grid .panel .voice p {
+    margin: 8px 0;
+  }
+}
+
+@media (min-width: 801px) and (max-height: 750px) {
+  .view-grid .panel .notes {
+    gap: 11px;
+  }
+
+  .view-grid .panel .notes p,
+  .view-grid .panel .notes li {
+    line-height: 1.65;
+  }
+
+  .view-grid .panel .ask {
+    padding: 4px;
+  }
+
+  .view-grid .panel .voice .about > div {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+  }
+
+  .view-grid .panel .voice .orb {
+    width: 29px;
+  }
+
+  .view-grid .panel .voice-meter {
+    top: 12px;
+    right: 12px;
+  }
+
+  .view-grid .panel .voice {
+    padding: 10px 12px;
+  }
+
+  .view-grid .panel .voice p {
+    font-size: 12px;
+  }
+
+  .view-grid .panel .notes .task {
+    padding: 2px 0;
+  }
+}
+
+@media (max-width: 1100px) {
+  .stage.stackstage > .suggestion {
+    gap: 10px;
+    padding: 11px;
+  }
+
+  .stage.stackstage .suggestion .orb {
+    width: 35px;
+  }
+
+  .stage.stackstage .suggestion .actions button {
+    padding: 0 10px;
+  }
+
+  .stage.stackstage .suggestion p {
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 940px) {
+  .stage.stackstage .suggestion p {
+    display: none;
+  }
+}
+
+@media (max-width: 800px) {
+  .floor .panel .suggestion,
+  .floor .stage .suggestion {
+    display: none !important;
+  }
+
+  .panel .ask {
+    padding: 4px;
+  }
+
+  .room .mobile-ai {
+    display: block;
+    margin: 10px var(--gut) 0;
+    flex: none;
+  }
+
+  .mobile-ai .suggestion {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    justify-content: space-between;
+    padding: 10px 12px;
+  }
+
+  .mobile-ai .suggestion .actions {
+    flex: none;
+    margin: 0;
+  }
+
+  .mobile-ai .suggestion p {
+    flex: 1;
+    font-size: 12px;
+    margin: 0;
+  }
+
+  .mobile-ai .suggestion .orb {
+    width: 36px;
+  }
+
+  .mobile-ai .voice.listen,
+  .mobile-ai .voice.stopped {
+    display: flex;
+  }
+
+  .mobile-ai .voice .about {
+    gap: 8px;
+  }
+
+  .view-grid .stage > .caption {
+    bottom: 19%;
+  }
+
+  .mobile-ai .voice p {
+    font-size: 12px;
+  }
+
+  .view-grid .stage:has(> .voice) > .caption {
+    bottom: 18%;
+  }
+
+  .mobile-ai .voice .btn {
+    font-size: 12px;
+  }
+
+  .room:has(.caption):not(:has(.panel)) .mobile-ai .voice.talk p {
+    display: none;
+  }
+
+  .room:has(.caption):not(:has(.panel)) .mobile-ai .voice.talk .voice-meter {
+    display: flex;
+    grid-row: 2;
+    grid-column: 1/3;
+    justify-content: center;
+    width: 100%;
+    height: 18px;
+    margin: 2px 0;
+  }
+
+  .view-stage .caption {
+    font-size: 13px;
+  }
+
+  .big.presenting .caption {
+    font-size: 12px;
+    min-height: 36px;
+  }
+}
+
+@media (max-width: 655px) {
+  .mobile-ai .suggestion {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 6px;
+    padding: 10px 12px;
+  }
+
+  .mobile-ai .suggestion p {
+    grid-column: 1/3;
+    grid-row: 2;
+    margin-top: 2px;
+  }
+
+  .mobile-ai .suggestion .actions {
+    grid-column: 2;
+    grid-row: 1;
+    gap: 6px;
+  }
+
+  .mobile-ai .suggestion .actions button {
+    padding: 0 9px;
+  }
+
+  .mobile-ai .about {
+    gap: 8px;
+  }
+
+  .mobile-ai .about strong {
+    font-size: 13px;
+  }
+
+  .caption {
+    font-size: 13px;
+    bottom: 7%;
+    width: 86%;
+  }
+
+  .caption span {
+    padding: 4px 7px;
+  }
+}
+
+@media (max-width: 440px) {
+  .room .mobile-ai .voice {
+    padding: 10px 11px;
+  }
+}
+
+@media (max-width: 370px) {
+  .mobile-ai .suggestion .actions svg,
+  .mobile-ai .about .tag {
+    display: none;
+  }
+
+  .mobile-ai .suggestion .orb {
+    width: 30px;
+  }
+
+  .mobile-ai .voice .btn {
+    padding: 0 9px;
+  }
+
+  .room .mobile-ai .voice {
+    padding: 8px;
+  }
+
+  .mobile-ai .voice .actions button svg {
+    display: none;
+  }
+
+  .room .mobile-ai .voice .about {
+    gap: 6px;
+  }
+}
+
+@media (min-width: 441px) and (max-height: 610px) {
+  .room .mobile-ai .suggestion {
+    padding: 6px 12px;
+  }
+}
+
+@media (max-height: 610px) {
+  .room .mobile-ai .suggestion p,
+  .stage.stackstage > .suggestion p,
+  .panel > .suggestion p {
+    display: none;
+  }
+
+  .panel > .suggestion {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    justify-content: space-between;
+  }
+
+  .panel > .suggestion .about .orb,
+  .panel > .suggestion .actions svg {
+    display: none;
+  }
+
+  .panel > .suggestion .about > div {
+    flex-direction: column;
+    gap: 0 !important;
+  }
+
+  .view-grid .panel .voice-meter {
+    display: none;
+  }
+
+  .view-grid .panel .voice .actions {
+    margin-top: 0;
+  }
+
+  .room .mobile-ai .voice .actions {
+    grid-row: 1;
+  }
+}
+
+@media (max-width: 800px) and (max-height: 610px) {
+  .room:has(.caption):not(:has(.panel)) .mobile-ai .voice.talk .voice-meter {
+    display: none;
+  }
+}
+
+@keyframes breathe {
+  from {
+    box-shadow: 0 0 0 2px #ffa96332, 0 0 14px #ffb87044;
+  }
+  to {
+    box-shadow: 0 0 0 5px #ffa96312, 0 0 0 10px #ff964909, 0 0 30px #ffb87088;
+  }
+}
+
+@keyframes audio-level {
+  0% {
+    transform: scaleY(0.2);
+  }
+  70% {
+    transform: scaleY(1);
+  }
+  100% {
+    transform: scaleY(0.63);
+  }
+}

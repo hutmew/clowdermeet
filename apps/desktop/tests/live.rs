@@ -394,6 +394,11 @@ fn a_lost_connection_does_not_make_somebody_another_participant() {
         };
         let speaking = guest_is(|voice| voice == Voice::Speaking);
         until(&mut hosts_view, "the guest is heard", &speaking).await;
+        let somebody_speaks = |state: &CallState| {
+            let mut voices = state.members.iter().map(|member| member.voice);
+            voices.any(|voice| voice == Voice::Speaking)
+        };
+        until_state(&mut guest.state, "somebody is heard", somebody_speaks).await;
 
         // Short enough for livekit to come back by itself, with a new connection.
         way.send_replace(Way::Closed);
@@ -401,6 +406,7 @@ fn a_lost_connection_does_not_make_somebody_another_participant() {
             state.connection == Connection::Reconnecting
         })
         .await;
+        assert!(!somebody_speaks(&guest.state.borrow()));
         sleep(Duration::from_secs(1)).await;
         way.send_replace(Way::Open);
         until_state(&mut guest.state, "online", |state| {

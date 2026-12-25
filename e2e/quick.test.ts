@@ -104,18 +104,22 @@ describe("a meeting with the real clients", () => {
     await late.page.goto(links.guest);
     await until("the guest link to be ready", async () => (await late.warning()) === "現在、録画はしていません。");
     const outside = new DesktopPerson(stack, "廊下", links.guest, false);
-    await until("the desktop client to know the link", async () => (await outside.text()).includes("ゲストとして参加します"));
+    await until("the desktop client to know the link", async () => {
+      const text = (await outside.text()).join(" ");
+      return text.includes("通し確認") && text.includes("ゲスト");
+    });
     assert.equal(await outside.shows("recording-warning"), false);
     await allAreTold([host, coHost, desktop], "");
 
     await coHost.record("音声のみ");
     await allAreTold([host, coHost, desktop], notices.audio);
+    for (const person of [host, coHost, desktop]) assert.match(await person.seesOfRecording(), /録音中/, person.name);
     await until("a warning for who has not joined yet", async () =>
-      (await late.warning()).startsWith("このミーティングは現在録画（録音）中です。"),
+      (await late.warning()).startsWith("この会議は録画中です。"),
     );
     await until("the same warning in the desktop client", () => outside.shows("recording-warning"));
     await outside.quit();
-    const elapsed = async () => Number((await host.page.getByTestId("elapsed").innerText()).replace("0:", ""));
+    const elapsed = async () => Number((await host.recordingMark.getByRole("timer").innerText()).replace("0:", ""));
     const before = await elapsed();
     await sleep(3000);
     assert.ok((await elapsed()) >= before + 2, "the time runs");
@@ -127,13 +131,13 @@ describe("a meeting with the real clients", () => {
   it("a guest has no recording button", async () => {
     // The driver of the desktop client can press what is there.
     await until("the desktop to have its other buttons", () => desktop.shows("mute"));
-    for (const id of ["record", "record-stop", "record-video", "record-wait"]) {
+    for (const id of ["record", "recording", "record-stop", "record-video", "record-wait"]) {
       assert.equal(await desktop.shows(id), false, id);
     }
-    const buttons = await late.page.getByRole("button").allInnerTexts();
-    assert.ok(buttons.includes("退出"));
-    assert.deepEqual(buttons.filter((text) => /録画|停止/.test(text)), []);
-    assert.equal(await host.page.getByRole("button", { name: "録画を停止" }).count(), 1);
+    const controls = await late.controls();
+    for (const name of ["退出", "レイアウト"]) assert.ok(controls.includes(name), name);
+    assert.deepEqual(controls.filter((name) => /録画|録音|停止/.test(name)), []);
+    assert.deepEqual(await host.recordingChoices(), ["映像も録画する", "録画を停止"]);
   });
 
   it("the server refuses a guest who asks all the same", async () => {
@@ -150,16 +154,17 @@ describe("a meeting with the real clients", () => {
 
   it("the co-host adds video and stops", async () => {
     first.videoAsked = Date.now();
-    await coHost.press("映像も録画する");
+    await coHost.record("映像も録画する");
     await allAreTold([host, coHost, late, desktop], notices.video);
     first.videoTold = Date.now();
+    for (const person of [host, late, desktop]) assert.match(await person.seesOfRecording(), /録画中/, person.name);
     await sleep(9000);
     // Without a pause, so that the last moment can be heard.
     await late.perform("music");
     await sleep(1000);
     first.left = await late.leave();
     await sleep(8000);
-    await coHost.press("録画を停止");
+    await coHost.stopRecording();
     await allAreTold([host, coHost, desktop], "");
     assert.equal((await recordings(stack, host)).length, 1);
   });
@@ -177,7 +182,7 @@ describe("a meeting with the real clients", () => {
     await sleep(6000);
     await Promise.all([...everybody.map((person) => person.perform("talk")), desktop.press("unmute")]);
     await sleep(6000);
-    await host.press("録画を停止");
+    await host.stopRecording();
     await allAreTold([...everybody, desktop], "");
     assert.equal((await recordings(stack, host)).length, 2);
   });
@@ -188,8 +193,8 @@ describe("a meeting with the real clients", () => {
 
   it("the co-host reloads the page, and later loses the network for a while", async () => {
     const isThereOnce = async () => {
-      const everybody = await host.page.locator("ul.people li .name").allInnerTexts();
-      return everybody.length === 3 && everybody.filter((name) => name === "相方").length === 1;
+      const everybody = await host.peopleListed();
+      return everybody.length === 3 && everybody.filter(({ name }) => name === "相方").length === 1;
     };
     await host.record("映像あり");
     await allAreTold([host, coHost, desktop], notices.video);
@@ -286,14 +291,11 @@ describe("a meeting with the real clients", () => {
 
   it("the recordings are listed and play for somebody who comes back through the link", async () => {
     await host.join(links.host);
-    await host.press("録画一覧");
-    const list = host.page.getByRole("region", { name: "録画一覧" });
+    const recorded = (await host.openRecordings()).locator("li:has(h3)");
+    const withVideo = recorded.filter({ has: host.page.getByText("映像あり", { exact: true }) });
+    await until("three recordings with video", async () => (await withVideo.count()) === 3);
     // The newest is on top.
-    const headings = list.locator("li:has(h3) h3");
-    await until("three recordings with video", async () =>
-      (await headings.allInnerTexts()).filter((text) => text.includes("映像あり")).length === 3,
-    );
-    const second = list.locator("li:has(h3)").nth(1);
+    const second = recorded.nth(1);
     await second.getByRole("button", { name: "全員の音声（ミックス）を再生" }).click();
     await until("the mix to be heard", async () => (await host.hears([1000]))[1000]! > 0.05);
     await second.locator("audio").evaluate((audio: HTMLAudioElement) => audio.pause());
@@ -328,7 +330,7 @@ describe("a meeting with the real clients", () => {
     await until("the desktop client to be in the room", () => latecomer.shows("leave"));
     await allAreTold([latecomer], notices.audio);
     await latecomer.quit();
-    await host.press("録画を停止");
+    await host.stopRecording();
     await allAreTold([host], "");
   });
 });
@@ -346,7 +348,6 @@ describe("who may see the recordings", () => {
   };
   const change = (person: WebPerson, access: string) =>
     askServer(stack, person, "PUT", "recording-access", { recording_access: access }, host.joined!.room_id);
-  const listButton = (person: WebPerson) => person.page.getByRole("button", { name: "録画一覧" });
   const choose = (name: string) => host.page.getByRole("radio", { name }).check();
 
   before(async () => {
@@ -354,6 +355,7 @@ describe("who may see the recordings", () => {
     const others = await createMeeting(stranger, "他人", "別人");
     await coHost.newTab();
     await Promise.all([coHost.join(links.coHost), late.join(links.guest), stranger.join(others.host)]);
+    await host.openRecordings();
     address = (await host.page.getByRole("link", { name: "全員の音声（ミックス）を保存" }).last().getAttribute("href"))!;
   });
 
@@ -361,35 +363,38 @@ describe("who may see the recordings", () => {
     assert.deepEqual([await answers(host), await answers(coHost)], [[200, 206], [200, 206]]);
     assert.deepEqual([await answers(late), await answers(stranger)], [[403, 403], [403, 401]]);
     assert.equal((await fetch(stack.api + address)).status, 401);
-    assert.deepEqual([await listButton(coHost).count(), await listButton(late).count()], [1, 0]);
+    assert.deepEqual([await coHost.mayOpenRecordings(), await late.mayOpenRecordings()], [true, false]);
     // The host of another meeting finds the list of that one, which has nothing in it.
-    await stranger.press("録画一覧");
-    await stranger.page.getByText("録画はまだありません").waitFor();
-    assert.equal(await stranger.page.getByRole("region", { name: "録画一覧" }).locator("h3").count(), 0);
+    const list = await stranger.openRecordings();
+    await list.getByText("録画はまだありません").waitFor();
+    assert.equal(await list.locator("h3").count(), 0);
   });
 
   it("only the host can change that", async () => {
     for (const person of [coHost, late, stranger]) assert.equal((await change(person, "everyone")).status, 403);
-    assert.equal(await coHost.page.getByRole("radio").count(), 0);
+    // The choice is below the list.
+    for (const [person, choices] of [[host, 2], [coHost, 0]] as const) {
+      await person.openRecordings();
+      await person.page.getByText("録画を見たり保存したりできる人").waitFor();
+      assert.equal(await person.page.getByRole("radio").count(), choices, person.name);
+    }
     assert.deepEqual(await answers(late), [403, 403]);
   });
 
   it("a change takes effect at once for a guest in the call, in both directions", async () => {
     for (const time of ["the first time", "the second time"]) {
       await choose("参加者全員");
-      await until("the guest to have the button", async () => (await listButton(late).count()) === 1, 2);
+      await until("the guest to have the button", () => late.mayOpenRecordings(), 2);
       assert.deepEqual([await answers(late), await answers(stranger)], [[200, 206], [403, 401]]);
-      assert.equal(await listButton(coHost).count(), 1);
-      const list = late.page.getByRole("region", { name: "録画一覧" });
-      // It comes back by itself for somebody who had it open.
-      if ((await list.count()) === 0) await late.press("録画一覧");
+      assert.equal(await coHost.mayOpenRecordings(), true);
+      const list = await late.openRecordings();
       await list.getByRole("button", { name: "映像（全員）を再生" }).first().click();
       const player = list.locator("video");
       await until("the video to play", () => player.evaluate((video: HTMLVideoElement) => video.currentTime > 0.5));
 
       await choose("ホストと共同ホストのみ");
       await until("the guest to have nothing left", async () =>
-        (await listButton(late).count()) + (await list.count()) + (await player.count()) === 0, 2);
+        (await list.count()) + (await player.count()) === 0 && !(await late.mayOpenRecordings()), 2);
       assert.deepEqual([await answers(late), await answers(coHost)], [[403, 403], [200, 206]], time);
     }
     // The very next request after the answer.
@@ -427,10 +432,10 @@ describe("somebody uses it for the first time", () => {
     await page.getByLabel("ホストの名前").fill("花子");
     await page.getByRole("radio", { name: "参加者全員" }).check();
     await hana.press("作成してリンクを発行");
-    await hana.press("ゲスト（全員共通）のリンクをコピー");
+    await hana.press("ゲストのリンクをコピー");
     await page.getByText("コピーしました").waitFor();
     link = await page.evaluate(() => (window as unknown as { copied: string }).copied);
-    await hana.newTab(() => page.getByRole("link", { name: "ホストとして参加する（新しいタブ）" }).click());
+    await hana.newTab(() => page.getByRole("link", { name: "ホストとして参加（新しいタブ）" }).click());
     await hana.enter();
     await taro.join(link);
   });
@@ -443,7 +448,7 @@ describe("somebody uses it for the first time", () => {
     await hana.record("映像あり");
     await allAreTold([hana, taro], notices.video);
     await sleep(10_000);
-    await hana.press("録画を停止");
+    await hana.stopRecording();
     await allAreTold([hana, taro], "");
     await Promise.all([hana.leave(), taro.leave()]);
     await recordings(stack, hana);
@@ -456,10 +461,10 @@ describe("somebody uses it for the first time", () => {
     await back.page.goto(link);
     await until("the link to work", async () => (await back.warning()) === "現在、録画はしていません。");
     await back.enter();
-    await back.press("録画一覧");
-    const list = back.page.getByRole("region", { name: "録画一覧" });
+    const list = await back.openRecordings();
     await list.locator("h3").waitFor();
-    assert.match(await list.locator("h3").innerText(), /映像あり、0:1\d$/);
+    assert.match(await list.locator("h3").innerText(), /・ 1\d秒$/);
+    await list.getByText("映像あり", { exact: true }).waitFor();
     for (const [label, element] of [["全員の音声（ミックス）", "audio"], ["映像（全員）", "video"]] as const) {
       await list.getByRole("button", { name: `${label}を再生` }).click();
       const player = list.locator(element);

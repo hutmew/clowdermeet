@@ -15,6 +15,7 @@ use clowdermeet_desktop::backend::{
     Backend, Joined, LostCall, RecordingRequest, Reply, RoomAccess,
 };
 use clowdermeet_desktop::ui::lobby::{Lobby, Prefill};
+use clowdermeet_desktop::ui::theme;
 use clowdermeet_protocol::{InviteInfo, InviteToken, RecordingState, Role};
 use futures_util::future::LocalBoxFuture;
 use gpui_kit::prelude::*;
@@ -64,6 +65,7 @@ fn main() {
     let application = gpui_kit::application().with_windowing(WindowingRequest::Headless);
     application.run(move |cx| {
         gpui_kit::init(cx);
+        theme::apply(cx);
         let backend = Rc::new(CountJoins::default());
         let lobby_backend = backend.clone();
         let hidden = WindowOptions {
@@ -151,9 +153,9 @@ async fn check(
                 let clause = clause.expect("the clause is shown");
                 let at = |length: Pixels| (length.as_f32() * scale) as u32;
                 let row = at(clause.bottom() - px(1.));
-                let dark = |x: &u32| image.get_pixel(*x, row).0[..3].iter().all(|c| *c < 100);
+                let light = |x: &u32| image.get_pixel(*x, row).0[..3].iter().all(|c| *c > 150);
                 let columns = at(clause.left()) + 1..at(clause.right()) - 1;
-                columns.clone().filter(dark).count() as f32 / columns.len() as f32
+                columns.clone().filter(light).count() as f32 / columns.len() as f32
             })
             .unwrap()
     };

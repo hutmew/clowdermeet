@@ -49,7 +49,7 @@ async function everybodyHearsEverybody() {
 /** What is said about a recording that went wrong. The list of recordings is only for who may see it. */
 async function allHearOf(what: "failedVideo" | "interrupted") {
   await Promise.all([
-    allAreTold([host, coHost], notices[what] + notices[`${what}InList`], 90),
+    allAreTold([host, coHost], notices.failed + notices[what] + notices[`${what}InList`], 90),
     allAreTold([desktop], notices[what], 90),
   ]);
 }
@@ -101,7 +101,7 @@ describe("something breaks during a recording", () => {
     await sleep(10_000);
     for (const person of [host, coHost, desktop]) assert.equal(await person.connection(), "");
     await allAreTold([host, coHost, desktop], notices.video, 1);
-    await host.press("録画を停止");
+    await host.stopRecording();
     await allAreTold([host, coHost, desktop], "", 90);
   });
 
@@ -133,10 +133,7 @@ describe("something breaks during a recording", () => {
   });
 
   it("the co-host is without network for a minute and comes back as the same person", async () => {
-    const timesInList = async () => {
-      const everybody = await host.page.locator("ul.people li .name").allInnerTexts();
-      return everybody.filter((name) => name === "相方").length;
-    };
+    const timesInList = async () => (await host.peopleListed()).filter(({ name }) => name === "相方").length;
     await host.record("映像あり");
     await allAreTold([host, coHost, desktop], notices.video);
     await sleep(6000);
@@ -146,8 +143,7 @@ describe("something breaks during a recording", () => {
     await until("the others to see that the co-host is gone", async () => (await timesInList()) === 0, 40);
     say(`the others see it after ${round((Date.now() - broke) / 1000)} s`);
     // Longer than LiveKit's client tries, so that our own page has to do it.
-    await until("the page to go on trying", async () =>
-      (await coHost.page.getByRole("status").allInnerTexts()).some((text) => text.includes("自動でもう一度試します")), 90);
+    await until("the page to go on trying", async () => (await coHost.connection()).includes("自動でもう一度試します"), 90);
     say(`the page takes over after ${round((Date.now() - broke) / 1000)} s`);
     await cable.mend();
     back = Date.now();
@@ -156,7 +152,7 @@ describe("something breaks during a recording", () => {
     say(`back ${round((Date.now() - back) / 1000)} s after the network`);
     await sleep(10_000);
     assert.equal(await timesInList(), 1);
-    await host.press("録画を停止");
+    await host.stopRecording();
     await allAreTold([host, coHost, desktop], "");
 
     const files = await filesOf(1);
@@ -190,17 +186,17 @@ describe("something breaks during a recording", () => {
     const { stdout } = await run("docker", ["diff", id]);
     const left = stdout.split("\n").filter((line) => line.endsWith(".mp4"));
     say(`the unfinished video is in the container: ${left.join(", ") || "no"}`);
-    await allAreTold([host, coHost, desktop], notices.videoLost, 90);
+    await allAreTold([host, coHost, desktop], notices.audio + notices.videoLost, 90);
     const known = (Date.now() - broke) / 1000;
     say(`everybody knew after ${round(known)} s`);
     assert.ok(known < 20, "nobody believes for long that video is being recorded");
 
     await run("docker", ["start", id]);
     await stack.healthy("egress");
-    await host.press("映像も録画する");
-    await allAreTold([host, coHost, desktop], `${notices.video}${notices.videoLost.slice(notices.audio.length)}`);
+    await host.record("映像も録画する");
+    await allAreTold([host, coHost, desktop], notices.video + notices.videoLost);
     await sleep(15_000);
-    await host.press("録画を停止");
+    await host.stopRecording();
     await allHearOf("failedVideo");
   });
 
@@ -239,7 +235,7 @@ describe("something breaks during a recording", () => {
     await run("docker", ["unpause", id]);
     await sleep(10_000);
     await allAreTold([host, coHost, desktop], notices.video, 1);
-    await host.press("録画を停止");
+    await host.stopRecording();
     await allAreTold([host, coHost, desktop], "", 90);
 
     const files = await filesOf(3);
@@ -285,8 +281,7 @@ describe("something breaks during a recording", () => {
     isWhole(files, 0.5, files.mixed.end - 0.2);
     await videoIsRight(files, 0, [{ person: host }, { person: coHost }]);
 
-    await host.press("録画一覧");
-    const newest = host.page.getByRole("region", { name: "録画一覧" }).locator("li:has(h3)").first();
+    const newest = (await host.openRecordings()).locator("li:has(h3)").first();
     await until("the list to say so", async () => (await newest.innerText()).includes("この録画は途中で中断されました"), 10);
   });
 
@@ -294,7 +289,7 @@ describe("something breaks during a recording", () => {
     await host.record("映像あり");
     await allAreTold([host, coHost, desktop], notices.video);
     await sleep(8000);
-    await host.press("録画を停止");
+    await host.stopRecording();
     await allAreTold([host, coHost, desktop], "");
     const files = await filesOf(5);
     isWhole(files, 0.5, files.mixed.end - 0.5);
@@ -309,7 +304,7 @@ describe("something breaks during a recording", () => {
     // Some pictures are needed by none of the others, but never four in a row.
     await host.losePictures(4);
     await sleep(6000);
-    await host.press("録画を停止");
+    await host.stopRecording();
     await allAreTold([host, coHost, desktop], "");
 
     const files = await filesOf(6);

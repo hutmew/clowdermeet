@@ -426,13 +426,14 @@ impl Session {
     }
 
     fn members(&self) -> Vec<Member> {
+        let online = self.connection == Connection::Online;
         let us = self.room.local_participant();
         let ourselves = Member {
             id: ParticipantId(us.identity().0),
             name: us.name(),
             role: Some(self.role),
             is_self: true,
-            voice: voice(&Participant::Local(us)),
+            voice: voice(&Participant::Local(us), online),
             video: None,
         };
         let mut others: Vec<_> = self.room.remote_participants().into_values().collect();
@@ -444,13 +445,16 @@ impl Session {
             name: other.name(),
             role: role(&other),
             is_self: false,
+            // Whoever shows both wants the screen to be seen.
             video: other
                 .track_publications()
                 .values()
                 .filter(|publication| !publication.is_muted())
-                .find_map(|publication| self.feeds.get(&publication.sid()))
-                .map(|(_, feed)| feed.clone()),
-            voice: voice(&Participant::Remote(other)),
+                .filter_map(|publication| self.feeds.get(&publication.sid()))
+                .map(|(_, feed)| feed)
+                .max_by_key(|feed| feed.is_screen)
+                .cloned(),
+            voice: voice(&Participant::Remote(other), online),
         });
         std::iter::once(ourselves).chain(others).collect()
     }
@@ -478,7 +482,8 @@ impl Session {
     }
 }
 
-fn voice(participant: &Participant) -> Voice {
+/// Without a connection livekit keeps the marks of whoever spoke last, though nobody is heard.
+fn voice(participant: &Participant, online: bool) -> Voice {
     let audio = participant
         .track_publications()
         .into_values()
@@ -486,7 +491,7 @@ fn voice(participant: &Participant) -> Voice {
     match audio {
         None => Voice::Absent,
         Some(audio) if audio.is_muted() => Voice::Muted,
-        Some(_) if participant.is_speaking() => Voice::Speaking,
+        Some(_) if online && participant.is_speaking() => Voice::Speaking,
         Some(_) => Voice::Quiet,
     }
 }
@@ -512,6 +517,7 @@ fn open_feed(track: &RemoteVideoTrack, publication: RemoteTrackPublication) -> V
     let (sender, pictures) = watch::channel(None);
     let feed = VideoFeed {
         track: track.sid().to_string(),
+        is_screen: publication.source() == TrackSource::Screenshare,
         pictures,
         meter: Default::default(),
     };

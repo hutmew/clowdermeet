@@ -1,23 +1,37 @@
 //! The window: first the lobby, then the room.
 
+pub mod assistant;
+mod backdrop;
+pub mod button;
+pub mod captions;
 mod clause;
+mod field;
+pub mod frame;
+pub mod icon;
 pub mod lobby;
 pub mod menu;
+pub mod notes;
+pub mod parts;
+pub mod popup;
 pub mod recording;
 pub mod room;
+mod space;
+mod text;
+pub mod theme;
+mod toast;
 mod video;
 
 use std::rc::Rc;
 use std::time::Duration;
 
 use clowdermeet_protocol::Role;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, Hsla, Subscription, Window, div, rgb};
+use gpui_kit::{App, Context, Entity, Subscription, Window};
 
 use crate::backend::{Backend, Joined};
 use crate::call::EndReason;
+use assistant::Assistant;
 use lobby::{Lobby, LobbyEvent, Prefill};
 use room::{RoomEvent, RoomView};
 
@@ -81,15 +95,22 @@ impl Meeting {
                 let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
                 let lobby = lobby.read(cx);
                 this.last = Some((text(lobby.link_input()), text(lobby.name_input())));
-                this.enter_room(joined, window, cx);
+                let assistant = lobby.assistant().cloned();
+                this.enter_room(joined, assistant, window, cx);
             }
         });
         (Screen::Lobby(lobby), events)
     }
 
-    fn enter_room(&mut self, joined: Joined, window: &mut Window, cx: &mut Context<Self>) {
+    fn enter_room(
+        &mut self,
+        joined: Joined,
+        assistant: Option<Assistant>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let backend = self.backend.clone();
-        let room = cx.new(|cx| RoomView::new(backend, joined, cx));
+        let room = cx.new(|cx| RoomView::new(backend, joined, assistant, window, cx));
         self._screen_events = cx.subscribe_in(&room, window, |this, room, event, window, cx| {
             let RoomEvent::Ended(reason) = event;
             let (link, name) = this.last.take().unzip();
@@ -98,7 +119,8 @@ impl Meeting {
                 name,
                 join_when_ready: false,
                 lost: (*reason == EndReason::ConnectionLost).then(|| room.read(cx).lost_call()),
-                notice: room::explain(*reason),
+                ended: Some(*reason),
+                assistant: room.read(cx).assistant().cloned(),
             };
             (this.screen, this._screen_events) =
                 Self::open_lobby(&this.backend, prefill, window, cx);
@@ -110,21 +132,12 @@ impl Meeting {
 }
 
 impl Render for Meeting {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .map(|this| match &self.screen {
-                Screen::Lobby(lobby) => this.child(lobby.clone()),
-                Screen::Room(room) => this.child(room.clone()),
-            })
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        theme::page().map(|page| match &self.screen {
+            Screen::Lobby(lobby) => page.child(lobby.clone()),
+            Screen::Room(room) => page.child(room.clone()),
+        })
     }
-}
-
-/// The sign for recording has to look the same in every theme.
-fn recording_red() -> Hsla {
-    rgb(0xdc2626).into()
 }
 
 fn role_name(role: Role) -> &'static str {

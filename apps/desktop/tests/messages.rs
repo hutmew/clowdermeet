@@ -2,7 +2,7 @@
 
 use clowdermeet_desktop::api::Failure;
 use clowdermeet_desktop::call::{CallError, EndReason};
-use clowdermeet_desktop::ui::recording::{Notice, notice};
+use clowdermeet_desktop::ui::recording::{Phase, problem};
 use clowdermeet_desktop::ui::room::explain;
 use clowdermeet_protocol::{ErrorCode, FailureReason, RecordingMode, RecordingState, UnixMillis};
 
@@ -48,20 +48,38 @@ fn failures() {
     }
 }
 
+/// A heading on a page of its own in the web client, and a line in the lobby here. For leaving, the
+/// design has other words in each of the two.
 #[test]
 fn ends_of_a_call() {
     use EndReason::*;
     for reason in [JoinedElsewhere, Removed, RoomClosed, ConnectionLost] {
-        assert_same_as_web(&explain(reason).unwrap());
+        let (heading, _) = explain(reason).split_once('。').unwrap();
+        assert_same_as_web(heading);
     }
 }
 
 #[test]
-fn recording_notices() {
-    let shown = |state: Option<&RecordingState>| notice(state, UnixMillis(0)).unwrap();
-    assert_same_as_web(shown(None).text());
-    assert_same_as_web(shown(Some(&RecordingState::Starting)).text());
-    assert_same_as_web(shown(Some(&RecordingState::Stopping)).text());
+fn recording_marks() {
+    use Phase::*;
+    for phase in [
+        Idle, Starting, Audio, Preparing, Video, Stopping, Failed, Unknown,
+    ] {
+        let (text, title) = (phase.shown(), phase.name());
+        assert_in_web(text, &format!("text: \"{text}\", title: \"{title}\""));
+    }
+}
+
+#[test]
+fn recording_problems() {
+    assert_same_as_web(problem(None).unwrap());
+    let lost = RecordingState::Recording {
+        mode: RecordingMode::Video,
+        started_at: UnixMillis(0),
+        video_started_at: Some(UnixMillis(5)),
+        video_lost: true,
+    };
+    assert_same_as_web(problem(Some(&lost)).unwrap());
     for reason in [
         FailureReason::CouldNotStart,
         FailureReason::AudioIncomplete,
@@ -69,31 +87,8 @@ fn recording_notices() {
         FailureReason::VideoLost,
     ] {
         let failed = RecordingState::Failed { reason };
-        let notice = shown(Some(&failed));
-        // The web client may go on with where the files are.
-        assert_in_web(notice.text(), &format!("\"{}", notice.text()));
-        assert!(!notice.text().contains("録画一覧"), "there is no list here");
-    }
-    for (mode, video_started_at) in [
-        (RecordingMode::Audio, None),
-        (RecordingMode::Video, None),
-        (RecordingMode::Video, Some(UnixMillis(5))),
-    ] {
-        let recording = |video_lost| {
-            let state = RecordingState::Recording {
-                mode,
-                started_at: UnixMillis(0),
-                video_started_at,
-                video_lost,
-            };
-            let Notice::On { text, .. } = shown(Some(&state)) else {
-                panic!("people are being recorded");
-            };
-            text
-        };
-        assert_same_as_web(&recording(false));
-        // The web client puts this together from the same two parts.
-        let lost = recording(true);
-        assert_same_as_web(lost.strip_prefix(&recording(false)).unwrap());
+        let text = problem(Some(&failed)).unwrap();
+        assert_same_as_web(text);
+        assert!(!text.contains("録画一覧"), "there is no list here");
     }
 }

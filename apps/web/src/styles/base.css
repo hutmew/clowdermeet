@@ -1,0 +1,275 @@
+/* The design's values, and the rules every screen builds on. The page that Egress records has a style of its own and
+   never loads any of these files. */
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg: #080f18;
+  --paper: #101d2b;
+  --float: #1c2c3e;
+
+  /* Text and lines */
+  --text: #f6f8fe;
+  --quiet: #a6b5c6;
+  --line: #cce2ff21;
+
+  /* Laid over any surface */
+  --tint: #a8d2ff0d;
+  --over: #a8d2ff1c;
+
+  /* Emphasis */
+  --accent: #ffba82;
+  --action: #ffbd87;
+  --ink: #321c10;
+  --soft: #ffba821c;
+
+  /* Meaning */
+  --good: #84decb;
+  --warn: #ffd293;
+  --red: #ff9893;
+  --redbg: #ff6b5f20;
+
+  /* Shape and space */
+  --radius: 19px;
+  --small: 12px;
+  --gut: clamp(16px, 2vw, 32px);
+  --gap: clamp(10px, 1vw, 18px);
+  --shadow: 0 12px 55px #0004;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  font: 14px / 1.6 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif;
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  color: var(--text);
+  background: var(--bg);
+}
+
+/* The screens scroll in here, so that a call can fill the window and never does. */
+#root {
+  height: 100dvh;
+  overflow: auto;
+}
+
+h1,
+h2,
+h3,
+p,
+figure,
+ul {
+  margin: 0;
+}
+
+h1,
+h2,
+h3 {
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+}
+
+h1 {
+  font-size: clamp(22px, 2.1vw, 32px);
+}
+
+/* A new screen puts the focus here for screen readers. Nobody can press a heading. */
+h1:focus {
+  outline: none;
+}
+
+h2 {
+  font-size: 17px;
+}
+
+h3 {
+  font-size: 14px;
+}
+
+small {
+  font-size: 12px;
+  color: var(--quiet);
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+  min-width: 0;
+}
+
+button,
+a,
+select,
+summary {
+  cursor: pointer;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--small);
+  background: none;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition:
+    background 0.16s,
+    color 0.16s,
+    transform 0.16s;
+}
+
+button:hover {
+  background: var(--over);
+}
+
+button:active,
+.btn:active {
+  transform: scale(0.975);
+}
+
+button:disabled {
+  opacity: 0.52;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+
+button svg,
+a svg,
+.ic {
+  display: block;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  vertical-align: middle;
+}
+
+.sm svg,
+svg.sm {
+  width: 16px;
+  height: 16px;
+}
+
+.quiet {
+  color: var(--quiet);
+}
+
+.accent {
+  color: var(--accent);
+}
+
+.good {
+  color: var(--good);
+}
+
+.warn {
+  color: var(--warn);
+}
+
+.ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flex,
+.spread,
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.spread {
+  justify-content: space-between;
+}
+
+.row {
+  gap: 6px;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.rule {
+  flex: none;
+  width: 1px;
+  height: 20px;
+  margin: 0 6px;
+  background: var(--line);
+}
+
+.dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 100%;
+  background: currentColor;
+}
+
+/* Only for screen readers. Not fixed, because browsers then draw the letters of whatever lies over it a little
+   differently. So a list with it that scrolls has to be position: relative, or the page gets longer. */
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.time,
+time {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+@media (max-width: 800px) {
+  :root {
+    --gut: 14px;
+    --gap: 10px;
+    --radius: 13px;
+  }
+}
+
+@media (max-width: 655px) {
+  :root {
+    --gut: 10px;
+    --gap: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

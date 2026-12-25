@@ -1,9 +1,18 @@
 // Coming back after a reload or a lost connection, and leaving on purpose.
 import type { Page } from "@playwright/test";
-import { expect, createRoom, expectPlaying, join, test, voiceOf } from "./fixtures";
+import {
+  chooseRecording,
+  createRoom,
+  expect,
+  expectPlaying,
+  join,
+  openPeople,
+  people,
+  test,
+  voiceOf,
+} from "./fixtures";
 import { SIGNAL_PROXY_PORT } from "./ports";
 
-const people = (page: Page, count: number) => page.getByRole("region", { name: `参加者（${count}人）` });
 const returning = (page: Page) => page.getByRole("heading", { name: "ミーティングに戻っています" });
 const nameField = (page: Page) => page.getByLabel("表示名");
 
@@ -14,17 +23,18 @@ test("a reload brings back the same participant with microphone, camera and devi
   await join(host, links.host, "司会");
   await join(guest, links.guest, "ゲスト太郎", true);
   await expectPlaying(host, "ゲスト太郎の映像");
+  await openPeople(host);
   const before = await mock.participants(mock.lastRoomId);
 
   await guest.getByRole("button", { name: "ミュートする" }).click();
-  await guest.getByText("機器の設定", { exact: true }).click();
+  await guest.getByRole("button", { name: "機器の設定" }).click();
   const microphones = guest.getByRole("combobox", { name: "マイク" });
   const options = microphones.locator("option:not([disabled])");
   await expect(options).toHaveCount(3);
   const chosen = (await options.last().getAttribute("value"))!;
   await microphones.selectOption(chosen);
-  await host.getByRole("button", { name: "録画を開始" }).click();
-  await host.getByRole("menuitem", { name: "音声のみ" }).click();
+  await guest.getByRole("button", { name: "完了" }).click();
+  await chooseRecording(host, "音声のみ");
 
   await guest.reload();
   await expect(guest.getByRole("button", { name: "退出" })).toBeVisible();
@@ -41,9 +51,10 @@ test("a reload brings back the same participant with microphone, camera and devi
   await guest.getByRole("button", { name: "カメラを切る" }).click();
   await expect(guest.getByRole("button", { name: "カメラを入れる" })).toBeVisible();
   await guest.reload();
+  await openPeople(guest);
   await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   await expect(guest.getByRole("button", { name: "カメラを入れる" })).toBeVisible();
-  await guest.getByText("機器の設定", { exact: true }).click();
+  await guest.getByRole("button", { name: "機器の設定" }).click();
   await expect(guest.getByRole("combobox", { name: "マイク" })).toHaveValue(chosen);
 });
 
@@ -53,6 +64,7 @@ test("two tabs with the same link are two people, also a duplicated one", async 
   const links = await createRoom(host);
   await join(host, links.host, "司会");
   await join(guest, links.guest, "一つ目");
+  await openPeople(host);
 
   const second = await guest.context().newPage();
   await join(second, links.guest, "二つ目");
@@ -69,6 +81,7 @@ test("two tabs with the same link are two people, also a duplicated one", async 
   // Each of the two still comes back as itself.
   await second.reload();
   await expect(second.getByRole("button", { name: "退出" })).toBeVisible();
+  await openPeople(second);
   await expect(second.getByRole("listitem").filter({ hasText: "（あなた）" })).toContainText("二つ目");
 });
 
@@ -79,7 +92,7 @@ test("leaving on purpose ends it", async ({ person }) => {
   await join(host, links.host, "司会");
   await join(guest, links.guest, "ゲスト太郎");
   await guest.getByRole("button", { name: "退出" }).click();
-  await expect(guest.getByRole("heading", { name: "ミーティングから退出しました。" })).toBeVisible();
+  await expect(guest.getByRole("heading", { name: "会議から退出しました" })).toBeVisible();
   await guest.reload();
   await expect(nameField(guest)).toBeVisible();
 
@@ -101,6 +114,7 @@ test("the microphone is silent for a moment before the connection goes", async (
     };
   });
   await join(guest, links.guest, "ゲスト太郎");
+  await openPeople(guest);
   await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   const { silent, ended } = await guest.evaluate(
     () =>
@@ -138,6 +152,7 @@ test("a connection that is lost for good is taken up again by itself", async ({ 
   await expect(guest.getByRole("status")).toContainText("自動でもう一度試します", { timeout: 30_000 });
   mock.setSignal(true);
   await expect(guest.getByRole("button", { name: "退出" })).toBeVisible({ timeout: 30_000 });
+  for (const page of [host, guest]) await openPeople(page);
   await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   await expect(people(host, 2)).toBeVisible();
   const identities = (list: { identity: string }[]) => list.map((p) => p.identity).sort();
@@ -186,14 +201,14 @@ test("a tab that is restored later asks before it switches the microphone on", a
   const links = await createRoom(host);
   await join(host, links.host, "司会");
   await join(guest, links.guest, "ゲスト太郎");
-  await host.getByRole("button", { name: "録画を開始" }).click();
-  await host.getByRole("menuitem", { name: "音声のみ" }).click();
+  await chooseRecording(host, "音声のみ");
   await expect(guest.getByTestId("recording-notice")).toContainText("録音中");
 
+  await openPeople(host);
   await letTimePass(guest, 10);
   await guest.reload();
   await expect(nameField(guest)).toBeVisible();
-  await expect(guest.getByText("このミーティングは現在録画（録音）中です。")).toBeVisible();
+  await expect(guest.getByText("この会議は録画中です。")).toBeVisible();
   await expect(people(host, 1)).toBeVisible();
 });
 
@@ -204,6 +219,7 @@ test("whoever is connected again after a long time is asked before the microphon
   await join(host, links.host, "司会");
   mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
   await join(guest, links.guest, "ゲスト太郎");
+  await openPeople(host);
   await expect(people(host, 2)).toBeVisible();
 
   mock.setSignal(false);
@@ -250,7 +266,7 @@ test("somebody who was removed is not brought back by a reload", async ({ person
   const links = await createRoom(host);
   await join(host, links.host, "司会");
   await mock.removeParticipant(mock.lastRoomId, "司会");
-  await expect(host.getByRole("heading", { name: "ミーティングから退出させられました。" })).toBeVisible();
+  await expect(host.getByRole("heading", { name: "ホストにより退出しました" })).toBeVisible();
   await host.reload();
   await expect(nameField(host)).toBeVisible();
 });

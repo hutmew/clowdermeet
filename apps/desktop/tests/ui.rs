@@ -9,10 +9,14 @@ use clowdermeet_desktop::backend::{
     Backend, Joined, LostCall, RecordingRequest, Reply, RoomAccess,
 };
 use clowdermeet_desktop::call::{
-    Call, CallControl, CallState, Command, Connection, EndReason, Member, Microphone, Voice,
+    Call, CallControl, CallState, Command, Connection, EndReason, Member, Microphone, VideoFeed,
+    Voice,
 };
+use clowdermeet_desktop::ui::assistant::{self, Ask, Assistant};
+use clowdermeet_desktop::ui::captions::Words;
 use clowdermeet_desktop::ui::lobby::{Lobby, Prefill};
-use clowdermeet_desktop::ui::{Meeting, menu};
+use clowdermeet_desktop::ui::notes::{Notes, Todo};
+use clowdermeet_desktop::ui::{Meeting, menu, theme};
 use clowdermeet_protocol::{
     ErrorCode, FailureReason, InviteInfo, InviteToken, ParticipantId, RecordingMode,
     RecordingState, Role, RoomId, SessionToken, UnixMillis,
@@ -20,10 +24,10 @@ use clowdermeet_protocol::{
 use futures_util::FutureExt as _;
 use futures_util::future::LocalBoxFuture;
 use gpui_kit::component::input::InputState;
-use gpui_kit::test::{TestInput, TestWindowExt as _};
+use gpui_kit::test::{TestInput, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ElementInputHandler, Entity, EntityInputHandler as _,
-    OwnedMenuItem, Pixels, Render, TestAppContext, Window, WindowOptions, px,
+    OwnedMenuItem, Pixels, Render, Role as Aria, TestAppContext, Window, WindowOptions, px, size,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -82,6 +86,31 @@ impl FakeServer {
     fn set_recording(&self, recording: RecordingState) {
         self.call
             .send_modify(|call| call.recording = Some(recording));
+    }
+
+    /// Somebody else, who says nothing.
+    fn let_in_another(&self, id: &str) {
+        let member = Member {
+            id: ParticipantId(id.into()),
+            name: id.into(),
+            role: Some(Role::Guest),
+            is_self: false,
+            voice: Voice::Quiet,
+            video: None,
+        };
+        self.call.send_modify(|call| call.members.push(member));
+    }
+
+    /// Everybody else is quiet.
+    fn let_speak(&self, id: &str) {
+        self.call.send_modify(|call| {
+            for member in &mut call.members {
+                member.voice = match member.id.0 == id {
+                    true => Voice::Speaking,
+                    false => Voice::Quiet,
+                };
+            }
+        });
     }
 
     fn end_call(&self, reason: EndReason) {
@@ -182,12 +211,21 @@ fn open_room(
     cx: &mut TestAppContext,
     server: &Rc<FakeServer>,
 ) -> (AnyWindowHandle, Entity<Meeting>) {
+    open_room_with(cx, server, None)
+}
+
+fn open_room_with(
+    cx: &mut TestAppContext,
+    server: &Rc<FakeServer>,
+    assistant: Option<Assistant>,
+) -> (AnyWindowHandle, Entity<Meeting>) {
     let backend = server.clone();
     let opened = open(cx, |window, cx| {
         let prefill = Prefill {
             link: Some("abc".into()),
             name: Some("花子".into()),
             join_when_ready: true,
+            assistant,
             ..Default::default()
         };
         cx.new(|cx| Meeting::new(backend, prefill, window, cx))
@@ -245,6 +283,62 @@ fn label(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         Some(window.try_find(id)?.label()?.to_string())
+    })
+    .unwrap()
+}
+
+/// For buttons that stay pressed.
+fn is_on(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> bool {
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).checked() == Some(true)
+    })
+    .unwrap()
+}
+
+fn has_focus(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> bool {
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).focused() == Some(true)
+    })
+    .unwrap()
+}
+
+/// Goes on from button to button, and says which one has the keyboard after each key.
+fn walk(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &[&str]) -> Vec<String> {
+    let mut reached = Vec::new();
+    for key in keys {
+        press(cx, window, key);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let has_keyboard = window.elements().into_iter().filter(|element| {
+                matches!(element.role(), Some(Aria::Button | Aria::MenuItem))
+                    && element.focused() == Some(true)
+            });
+            let ids: Vec<_> = has_keyboard
+                .filter_map(|element| Some(element.path().last()?.to_string()))
+                .collect();
+            reached.push(ids.join(" "));
+        })
+        .unwrap();
+    }
+    reached
+}
+
+fn is_full_screen(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+    cx.update_window(window, |_, window, _| window.is_fullscreen())
+        .unwrap()
+}
+
+/// Whether this name is on the stage and not among the small pictures beside it.
+fn is_large(cx: &mut TestAppContext, window: AnyWindowHandle, name: &'static str) -> bool {
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("others").is_some(), "nobody is large");
+        !window.find(name).path().contains(&"others".into())
     })
     .unwrap()
 }
@@ -382,6 +476,64 @@ fn an_unknown_link_cannot_be_joined(cx: &mut TestAppContext) {
     press(cx, window, "enter");
     click(cx, window, "join");
     assert!(server.joined_as.borrow().is_empty());
+    assert_eq!(
+        label(cx, window, "invite-problem").as_deref(),
+        Some("招待リンクが無効です。送信者に確認してください。")
+    );
+}
+
+#[gpui_kit::test]
+fn enter_with_an_unusable_link_says_what_to_check(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    *server.invite.borrow_mut() = Err(Failure::Refused(ErrorCode::NotFound));
+    let (window, lobby) = open_lobby(cx, &server);
+    let name = lobby.read_with(cx, |lobby, _| lobby.name_input().clone());
+    click(cx, window, "name");
+    with_ime(cx, window, &name, |ime, cx| ime.commit_text("花子", cx));
+    assert!(!is_shown(cx, window, "toast"));
+    press(cx, window, "enter");
+    assert_eq!(
+        label(cx, window, "toast").as_deref(),
+        Some("招待リンクを確認してください")
+    );
+    cx.executor().advance_clock(theme::TOAST_TIME);
+    assert!(!is_shown(cx, window, "toast"));
+}
+
+#[gpui_kit::test]
+fn whoever_forgets_the_name_is_asked_for_it(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    let (window, lobby) = open_lobby(cx, &server);
+    let name = lobby.read_with(cx, |lobby, _| lobby.name_input().clone());
+    click(cx, window, "join");
+    assert!(is_shown(cx, window, "missing"));
+    assert!(server.joined_as.borrow().is_empty());
+
+    // The keyboard is already where the name goes.
+    with_ime(cx, window, &name, |ime, cx| ime.commit_text("花子", cx));
+    assert!(!is_shown(cx, window, "missing"));
+    press(cx, window, "enter");
+    assert_eq!(*server.joined_as.borrow(), ["花子"]);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_moves_a_low_lobby(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    let (window, _lobby) = open_lobby(cx, &server);
+    // The smallest window without its title bar.
+    cx.simulate_window_resize(window, size(px(640.), px(448.)));
+    click(cx, window, "name");
+    let is_visible = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("join").visible()
+        })
+        .unwrap()
+    };
+    assert!(!is_visible(cx));
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, "join"));
+    assert!(is_visible(cx));
 }
 
 #[gpui_kit::test]
@@ -391,20 +543,27 @@ fn the_host_records_audio_adds_video_and_stops(cx: &mut TestAppContext) {
     assert!(!is_shown(cx, window, "recording-notice"));
 
     click(cx, window, "record");
-    press(cx, window, "down");
-    press(cx, window, "enter");
+    click(cx, window, "record-audio");
     server.set_recording(recording(RecordingMode::Audio, None));
     assert!(is_shown(cx, window, "recording-notice"));
     assert!(!is_shown(cx, window, "record"));
 
+    click(cx, window, "recording");
     click(cx, window, "record-video");
     server.set_recording(recording(RecordingMode::Video, Some(UnixMillis(5))));
+    click(cx, window, "recording");
+    assert!(is_shown(cx, window, "record-stop"));
     assert!(!is_shown(cx, window, "record-video"));
 
     click(cx, window, "record-stop");
+    assert!(!is_shown(cx, window, "toast"));
     server.set_recording(RecordingState::Idle);
     assert!(!is_shown(cx, window, "recording-notice"));
     assert!(is_shown(cx, window, "record"));
+    assert_eq!(
+        label(cx, window, "toast").as_deref(),
+        Some("録画を停止しました")
+    );
     assert_eq!(
         *server.recorded.borrow(),
         [
@@ -434,7 +593,7 @@ fn video_can_be_chosen_from_the_start(cx: &mut TestAppContext) {
     let server = FakeServer::new(Role::CoHost);
     let (window, _meeting) = open_room(cx, &server);
     click(cx, window, "record");
-    press(cx, window, "down");
+    // The first line is chosen when the menu opens.
     press(cx, window, "down");
     press(cx, window, "enter");
     assert_eq!(
@@ -450,9 +609,12 @@ fn a_guest_sees_the_notice_but_no_button(cx: &mut TestAppContext) {
     assert!(is_shown(cx, window, "mute"));
     assert!(!is_shown(cx, window, "record"));
     server.set_recording(recording(RecordingMode::Audio, None));
-    assert!(is_shown(cx, window, "recording-notice"));
-    assert!(!is_shown(cx, window, "record-stop"));
-    assert!(!is_shown(cx, window, "record-video"));
+    assert_eq!(
+        label(cx, window, "recording-notice").as_deref(),
+        Some("音声のみを録音中")
+    );
+    // The button whose menu stops the recording.
+    assert!(!is_shown(cx, window, "recording"));
 }
 
 #[gpui_kit::test]
@@ -461,11 +623,14 @@ fn a_refused_recording_can_be_tried_again(cx: &mut TestAppContext) {
     *server.record.borrow_mut() = Err(Failure::Refused(ErrorCode::Unavailable));
     let (window, _meeting) = open_room(cx, &server);
     click(cx, window, "record");
-    press(cx, window, "down");
     press(cx, window, "enter");
     assert_eq!(server.recorded.borrow().len(), 1);
     assert!(is_shown(cx, window, "record"));
     assert!(!is_shown(cx, window, "recording-notice"));
+    let notice = label(cx, window, "request-notice").unwrap();
+    assert!(notice.contains("応答していません"), "{notice}");
+    click(cx, window, "close-request");
+    assert!(!is_shown(cx, window, "request-notice"));
 }
 
 /// The server may answer before the files are written, and its answer may overtake the room.
@@ -475,11 +640,12 @@ fn a_stop_is_over_when_the_room_says_so(cx: &mut TestAppContext) {
     *server.record.borrow_mut() = Ok(RecordingState::Stopping);
     let (window, _meeting) = open_room(cx, &server);
     server.set_recording(recording(RecordingMode::Video, Some(UnixMillis(5))));
-    assert!(is_shown(cx, window, "record-stop"));
+    assert!(is_shown(cx, window, "recording"));
+    click(cx, window, "recording");
     click(cx, window, "record-stop");
     for _ in 0..2 {
         assert!(is_shown(cx, window, "record-wait"));
-        assert!(!is_shown(cx, window, "record-stop") && !is_shown(cx, window, "record"));
+        assert!(!is_shown(cx, window, "recording") && !is_shown(cx, window, "record"));
         server.set_recording(RecordingState::Stopping);
     }
     server.set_recording(RecordingState::Failed {
@@ -488,6 +654,7 @@ fn a_stop_is_over_when_the_room_says_so(cx: &mut TestAppContext) {
     assert!(is_shown(cx, window, "record"));
     let notice = label(cx, window, "recording-notice").unwrap();
     assert!(notice.contains("音声はすべて保存されています"), "{notice}");
+    assert!(!is_shown(cx, window, "toast"));
 }
 
 #[gpui_kit::test]
@@ -496,14 +663,14 @@ fn everybody_is_told_that_video_was_lost_while_audio_goes_on(cx: &mut TestAppCon
     let (window, _meeting) = open_room(cx, &server);
     let mut state = recording(RecordingMode::Audio, None);
     server.set_recording(state.clone());
-    let before = label(cx, window, "recording-notice").unwrap();
+    assert!(!is_shown(cx, window, "video-lost"));
     if let RecordingState::Recording { video_lost, .. } = &mut state {
         *video_lost = true;
     }
     server.set_recording(state);
-    let after = label(cx, window, "recording-notice").unwrap();
-    assert!(!before.contains("失われた映像があります"), "{before}");
-    assert!(after.contains("失われた映像があります"), "{after}");
+    let notice = label(cx, window, "video-lost").unwrap();
+    assert!(notice.contains("失われた映像があります"), "{notice}");
+    assert!(is_shown(cx, window, "recording-notice"));
 }
 
 #[gpui_kit::test]
@@ -516,12 +683,21 @@ fn a_microphone_that_macos_holds_back_is_explained(cx: &mut TestAppContext) {
             Microphone::Undecided,
             "許可するまで、あなたの声は届きません",
         ),
-        (Microphone::Refused, "システム設定"),
+        (Microphone::Refused, "設定でマイクを許可してください"),
     ] {
         server.call.send_modify(|call| call.microphone = microphone);
         let notice = label(cx, window, "microphone-notice").unwrap();
         assert!(notice.contains(explanation), "{notice}");
         assert!(!is_shown(cx, window, "mute"));
+        // The next explanation is new, so it is shown although this one was closed.
+        click(cx, window, "close-microphone");
+        assert!(!is_shown(cx, window, "microphone-notice"));
+        click(cx, window, "no-microphone");
+        assert_eq!(
+            label(cx, window, "toast").as_deref(),
+            Some("機器へのアクセスが許可されていません")
+        );
+        assert_eq!(server.next_command(), None);
     }
     server
         .call
@@ -543,6 +719,8 @@ fn a_microphone_that_is_not_sent_is_explained_and_can_be_muted(cx: &mut TestAppC
             notice.contains("あなたの声は誰にも届いていません"),
             "{notice}"
         );
+        // Nobody can close it: it is what they have to know.
+        assert!(!is_shown(cx, window, "close-microphone"));
         click(cx, window, button);
         assert_eq!(server.next_command(), Some(Command::SetMuted(!muted)));
     }
@@ -569,6 +747,374 @@ fn the_mute_button_follows_the_call(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn whoever_is_alone_waits_for_the_others(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    let (window, _meeting) = open_room(cx, &server);
+    assert!(is_shown(cx, window, "waiting"));
+    server.let_in_another("次郎");
+    assert!(!is_shown(cx, window, "waiting"));
+    assert!(is_shown(cx, window, "name-次郎"));
+    assert!(is_shown(cx, window, "name-us"));
+}
+
+#[gpui_kit::test]
+fn the_layout_changes_by_button_by_key_and_from_the_menu(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    server.let_in_another("次郎");
+    let (window, _meeting) = open_room(cx, &server);
+    let assert_stage = |cx: &mut TestAppContext, stage: bool| {
+        assert_eq!(is_on(cx, window, "stage"), stage);
+        assert_eq!(is_on(cx, window, "grid"), !stage);
+        assert_eq!(is_shown(cx, window, "others"), stage);
+    };
+    assert_stage(cx, false);
+    click(cx, window, "stage");
+    assert_stage(cx, true);
+    click(cx, window, "grid");
+    assert_stage(cx, false);
+    press(cx, window, "2");
+    assert_stage(cx, true);
+    press(cx, window, "1");
+    assert_stage(cx, false);
+    click(cx, window, "more");
+    click(cx, window, "more-layout");
+    let checked = cx.update_window(window, |_, window, _| {
+        let lines = window.find_all_by_role(Aria::MenuItemRadio);
+        lines.iter().map(|line| line.checked()).collect::<Vec<_>>()
+    });
+    assert_eq!(checked.unwrap(), [Some(true), Some(false)]);
+    click(cx, window, "choose-stage");
+    assert_stage(cx, true);
+    assert!(!is_shown(cx, window, "choose-stage"));
+}
+
+#[gpui_kit::test]
+fn whoever_speaks_is_large_unless_somebody_is_pinned(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    server.let_in_another("次郎");
+    server.let_in_another("三郎");
+    let (window, _meeting) = open_room(cx, &server);
+    click(cx, window, "stage");
+    assert!(is_large(cx, window, "name-次郎"));
+    server.let_speak("三郎");
+    assert!(is_large(cx, window, "name-三郎"));
+    // Whoever spoke last stays there, and our own voice changes nothing.
+    server.let_speak("us");
+    assert!(is_large(cx, window, "name-三郎"));
+
+    click(cx, window, "grid");
+    click(cx, window, "pin-次郎");
+    assert!(is_on(cx, window, "stage"));
+    server.let_speak("三郎");
+    assert!(is_large(cx, window, "name-次郎"));
+    assert_eq!(label(cx, window, "pin-次郎").as_deref(), Some("固定を解除"));
+    click(cx, window, "pin-次郎");
+    assert!(is_on(cx, window, "grid"));
+    click(cx, window, "stage");
+    assert!(is_large(cx, window, "name-三郎"));
+}
+
+#[gpui_kit::test]
+fn a_shared_screen_is_large_and_says_whose_it_is(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    server.let_in_another("次郎");
+    server.let_in_another("三郎");
+    let (window, _meeting) = open_room(cx, &server);
+    server.let_speak("次郎");
+    click(cx, window, "stage");
+    assert!(is_large(cx, window, "name-次郎"));
+    let show = |is_screen: bool| {
+        server.call.send_modify(|call| {
+            call.members[2].video = Some(VideoFeed {
+                track: format!("track {is_screen}"),
+                is_screen,
+                pictures: watch::channel(None).1,
+                meter: Default::default(),
+            });
+        });
+    };
+    show(true);
+    assert!(is_large(cx, window, "name-三郎"));
+    assert_eq!(
+        label(cx, window, "name-三郎").as_deref(),
+        Some("三郎 の画面　マイクオン")
+    );
+    show(false);
+    assert!(is_large(cx, window, "name-次郎"));
+    assert_eq!(
+        label(cx, window, "name-三郎").as_deref(),
+        Some("三郎　マイクオン")
+    );
+}
+
+#[gpui_kit::test]
+fn a_pinned_person_who_leaves_makes_room_for_the_others(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    server.let_in_another("次郎");
+    server.let_in_another("三郎");
+    let (window, _meeting) = open_room(cx, &server);
+    click(cx, window, "pin-三郎");
+    assert!(is_large(cx, window, "name-三郎"));
+    server.call.send_modify(|call| {
+        call.members.pop();
+    });
+    assert!(is_large(cx, window, "name-次郎"));
+}
+
+/// The input in which Enter was pressed is gone by then.
+#[gpui_kit::test]
+fn the_keyboard_reaches_the_controls_right_after_joining(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    for back in [false, true] {
+        let backend = server.clone();
+        let (window, _meeting) = open(cx, |window, cx| {
+            let prefill = Prefill {
+                link: Some("abc".into()),
+                name: Some("花子".into()),
+                ..Default::default()
+            };
+            cx.new(|cx| Meeting::new(backend, prefill, window, cx))
+        });
+        press(cx, window, "enter");
+        assert!(is_shown(cx, window, "leave"));
+        match back {
+            false => assert_eq!(walk(cx, window, &["tab", "tab"]), ["record", "grid"]),
+            true => assert_eq!(walk(cx, window, &["shift-tab"]), ["leave"]),
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn the_keyboard_goes_on_when_what_had_it_is_gone(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    let (window, _meeting) = open_room(cx, &server);
+    server
+        .call
+        .send_modify(|call| call.connection = Connection::Reconnecting);
+    assert!(is_shown(cx, window, "connection-notice"));
+    click(cx, window, "grid");
+    let to_close = walk(cx, window, &["tab", "tab", "tab"]);
+    assert_eq!(to_close, ["stage", "full-screen", "close-connection"]);
+    press(cx, window, "enter");
+    assert!(!is_shown(cx, window, "connection-notice"));
+    assert_eq!(walk(cx, window, &["tab"]), ["record"]);
+}
+
+#[gpui_kit::test]
+fn the_list_of_people_says_who_is_who(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    server.let_in_another("次郎");
+    let (window, _meeting) = open_room(cx, &server);
+    click(cx, window, "people");
+    let lines = cx.update_window(window, |_, window, _| {
+        assert_eq!(window.find_all_by_role(Aria::List).len(), 1);
+        let lines = window.find_all_by_role(Aria::ListItem);
+        let names = lines.iter().map(|line| line.label().unwrap().to_owned());
+        names.collect::<Vec<_>>()
+    });
+    assert_eq!(
+        lines.unwrap(),
+        [
+            "花子（あなた）　ホスト　マイクオン",
+            "次郎　ゲスト　マイクオン"
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn the_list_of_people_opens_and_closes(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    server.let_in_another("次郎");
+    let (window, _meeting) = open_room(cx, &server);
+    assert!(!is_shown(cx, window, "panel"));
+    click(cx, window, "people");
+    assert!(is_on(cx, window, "people"));
+    assert_eq!(
+        label(cx, window, "people-heading").as_deref(),
+        Some("参加者　2人")
+    );
+    // The button that was used goes away, so the keyboard goes back to the one that opened the list.
+    click(cx, window, "close-panel");
+    assert!(!is_shown(cx, window, "panel"));
+    assert!(has_focus(cx, window, "people"));
+    press(cx, window, "enter");
+    assert!(is_shown(cx, window, "panel"));
+    press(cx, window, "escape");
+    assert!(!is_shown(cx, window, "panel"));
+}
+
+#[gpui_kit::test]
+fn escape_closes_a_menu_before_the_list(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    let (window, _meeting) = open_room(cx, &server);
+    click(cx, window, "people");
+    click(cx, window, "more");
+    assert!(is_shown(cx, window, "more-layout"));
+    press(cx, window, "escape");
+    assert!(!is_shown(cx, window, "more-layout"));
+    assert!(is_shown(cx, window, "panel"));
+    press(cx, window, "escape");
+    assert!(!is_shown(cx, window, "panel"));
+}
+
+/// Otherwise it would cover the pictures while the keyboard is somewhere behind it.
+#[gpui_kit::test]
+fn the_keyboard_stays_in_an_open_menu(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    let (window, _meeting) = open_room(cx, &server);
+    click(cx, window, "record");
+    assert!(has_focus(cx, window, "record-audio"));
+    assert_eq!(
+        walk(cx, window, &["tab", "tab", "shift-tab", "down", "up"]),
+        [
+            "record-both",
+            "record-audio",
+            "record-both",
+            "record-audio",
+            "record-both"
+        ]
+    );
+    press(cx, window, "escape");
+    assert!(!is_shown(cx, window, "record-audio"));
+    assert_eq!(walk(cx, window, &["tab"]), ["grid"]);
+}
+
+/// There the list would cover the pictures.
+#[gpui_kit::test]
+fn a_window_that_becomes_narrow_closes_the_list(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    let (window, _meeting) = open_room(cx, &server);
+    cx.simulate_window_resize(window, size(px(1200.), px(800.)));
+    click(cx, window, "people");
+    cx.simulate_window_resize(window, size(px(700.), px(600.)));
+    assert!(!is_shown(cx, window, "panel"));
+    click(cx, window, "people");
+    assert!(is_shown(cx, window, "panel"));
+}
+
+#[gpui_kit::test]
+fn the_time_in_the_call_is_shown(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    let (window, _meeting) = open_room(cx, &server);
+    let before = label(cx, window, "call-time").unwrap();
+    assert!(["0:00", "0:01"].contains(&&*before), "{before}");
+    cx.executor().advance_clock(Duration::from_secs(65));
+    let after = label(cx, window, "call-time").unwrap();
+    assert!(["1:05", "1:06"].contains(&&*after), "{after}");
+}
+
+#[gpui_kit::test]
+fn the_window_can_fill_the_screen(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    let (window, _meeting) = open_room(cx, &server);
+    assert!(!is_full_screen(cx, window));
+    click(cx, window, "full-screen");
+    assert!(is_full_screen(cx, window));
+    click(cx, window, "more");
+    click(cx, window, "more-full-screen");
+    assert!(!is_full_screen(cx, window));
+}
+
+#[gpui_kit::test]
+fn a_connection_that_is_lost_again_is_announced_again(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    let (window, _meeting) = open_room(cx, &server);
+    let set = |connection| {
+        server.call.send_modify(|call| call.connection = connection);
+    };
+    for _ in 0..2 {
+        set(Connection::Reconnecting);
+        assert_eq!(
+            label(cx, window, "connection-notice").as_deref(),
+            Some("接続が不安定です。再接続しています。")
+        );
+        click(cx, window, "close-connection");
+        assert!(!is_shown(cx, window, "connection-notice"));
+        set(Connection::Online);
+        assert!(!is_shown(cx, window, "connection-notice"));
+    }
+}
+
+/// The product has none yet, so nothing may look as if it had.
+#[gpui_kit::test]
+fn without_an_ai_participant_nothing_hints_at_one(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    server.let_in_another("次郎");
+    let (window, _meeting) = open_room(cx, &server);
+    click(cx, window, "people");
+    click(cx, window, "more");
+    assert!(is_shown(cx, window, "more-layout"));
+    for id in [
+        "assistant",
+        "notes",
+        "captions",
+        "more-captions",
+        "notes-tab",
+        "question",
+    ] {
+        assert!(!is_shown(cx, window, id), "{id}");
+    }
+}
+
+#[gpui_kit::test]
+fn an_ai_participant_that_is_passed_in_hears_what_people_want(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    server.let_in_another("次郎");
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let notes = Notes {
+        tasks: vec![Todo {
+            text: "日程を決める".into(),
+            who: "次郎".into(),
+            is_done: false,
+        }],
+        ..Default::default()
+    };
+    let assistant = Assistant {
+        name: "ナギ".into(),
+        plan: Default::default(),
+        voice: assistant::Voice::Hand {
+            about: "日程について".into(),
+        },
+        notes,
+        transcript: Vec::new(),
+        words: Some(Words {
+            name: "次郎".into(),
+            text: "始めましょう。".into(),
+            is_assistant: false,
+        }),
+        on_ask: Rc::new({
+            let asked = asked.clone();
+            move |ask, _, _| asked.borrow_mut().push(ask)
+        }),
+    };
+    let (window, _meeting) = open_room_with(cx, &server, Some(assistant));
+    assert!(is_shown(cx, window, "assistant") && is_shown(cx, window, "notes-tab"));
+    click(cx, window, "assistant-speak");
+    click(cx, window, "assistant-not-now");
+    assert_eq!(
+        label(cx, window, "toast").as_deref(),
+        Some("今回は発言を見送りました")
+    );
+    // Digits belong to the question while somebody writes one.
+    click(cx, window, "question");
+    cx.update_window(window, |_, window, cx| window.input("2案の違いは？", cx))
+        .unwrap();
+    assert!(is_on(cx, window, "grid"));
+    press(cx, window, "enter");
+    assert_eq!(
+        *asked.borrow(),
+        [Ask::Speak, Ask::NotNow, Ask::Answer("2案の違いは？".into())]
+    );
+    click(cx, window, "close-panel");
+    assert!(has_focus(cx, window, "notes"));
+    click(cx, window, "notes");
+    click(cx, window, "question");
+    cx.simulate_window_resize(window, size(px(700.), px(600.)));
+    assert!(!is_shown(cx, window, "question"));
+    assert!(has_focus(cx, window, "notes"));
+}
+
+#[gpui_kit::test]
 fn leaving_goes_back_to_the_lobby(cx: &mut TestAppContext) {
     let server = FakeServer::new(Role::Guest);
     let (window, _meeting) = open_room(cx, &server);
@@ -577,6 +1123,10 @@ fn leaving_goes_back_to_the_lobby(cx: &mut TestAppContext) {
     server.end_call(EndReason::WeLeft);
     assert!(is_shown(cx, window, "join"));
     assert!(!is_shown(cx, window, "leave"));
+    assert_eq!(
+        label(cx, window, "ending").as_deref(),
+        Some("ミーティングから退出しました。")
+    );
 
     // Link and name are still there, so one click brings us back.
     settle(cx);

@@ -1,0 +1,563 @@
+/* Parts that several screens share. Each has its component in src/ui/parts. */
+
+/* Buttons. A plain <button> has no surface, .ico is one with only an icon, .btn has a surface. */
+.btn {
+  min-height: 38px;
+  padding: 0 15px;
+  border: 1px solid var(--line);
+  background: var(--over);
+}
+
+.btn:hover {
+  background: var(--float);
+}
+
+.btn.primary {
+  border-color: transparent;
+  border-radius: 28px;
+  background: var(--action);
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.btn.primary:hover {
+  filter: brightness(1.08);
+}
+
+.btn.danger {
+  background: var(--redbg);
+  color: var(--red);
+}
+
+.btn.wide {
+  width: 100%;
+  min-height: 46px;
+  font-size: 14px;
+}
+
+.ico {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  color: var(--quiet);
+}
+
+.ico:hover {
+  color: var(--text);
+}
+
+/* Small marks */
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.45;
+  font-weight: 600;
+  white-space: nowrap;
+  border-radius: 6px;
+  background: var(--soft);
+  color: var(--accent);
+  padding: 3px 7px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+  font-size: 22px;
+  font-weight: 720;
+  line-height: 1;
+  letter-spacing: -0.6px;
+}
+
+.brand svg {
+  width: 32px;
+  height: 32px;
+  color: var(--accent);
+}
+
+.brand:hover {
+  background: none;
+}
+
+/* The small line above a title */
+.eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+}
+
+.eyebrow svg {
+  width: 17px;
+  height: 17px;
+}
+
+.symbol {
+  display: grid;
+  place-items: center;
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  background: var(--soft);
+  color: var(--accent);
+}
+
+.symbol svg {
+  width: 29px;
+  height: 29px;
+}
+
+.notice {
+  font-size: 13px;
+  line-height: 1.7;
+  padding: 11px 14px;
+  border-radius: var(--small);
+  background: var(--soft);
+  color: var(--accent);
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.notice svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.notice.problem {
+  background: var(--redbg);
+  color: var(--red);
+}
+
+/* Your own camera, the way a mirror shows you */
+.mirrored {
+  transform: scaleX(-1);
+}
+
+/* Faces. .initial stands in for a picture that is not there. */
+.avatar {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  position: relative;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--soft);
+}
+
+.avatar svg,
+.avatar video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.avatar video {
+  object-fit: cover;
+}
+
+.avatar.xs {
+  width: 22px;
+  height: 22px;
+}
+
+/* Somebody is speaking */
+.sound {
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--accent);
+}
+
+.sound i {
+  display: block;
+  width: 3px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 4px;
+  animation: talk 0.85s ease-in-out infinite alternate;
+}
+
+.sound i + i {
+  height: 14px;
+  animation-delay: -0.5s;
+}
+
+.sound i + i + i {
+  height: 9px;
+  animation-delay: -0.2s;
+}
+
+.sound i + i + i + i {
+  height: 4px;
+  animation-delay: -0.7s;
+}
+
+.initial {
+  display: grid;
+  place-items: center;
+  background: #555e7a;
+  color: #fff;
+  border-radius: 50%;
+  font-size: clamp(20px, 2vw, 38px);
+  width: clamp(62px, 7vw, 110px);
+  aspect-ratio: 1;
+}
+
+/* The heading of a panel or a dialog, with its close button */
+.heading .ico {
+  margin-right: -6px;
+}
+
+.heading h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+}
+
+/* The AI. .orb::before and ::after are the light on the ball. */
+.orb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse at 33% 15%, #fff3cb, #ffb275 38%, transparent 61%),
+    radial-gradient(ellipse at 80% 90%, #f38095, #cf6659 40%, #903d6d);
+  box-shadow: inset -1px -2px 4px #ffefe288, 0 0 28px #ff97573b;
+}
+
+.orb::after {
+  content: "";
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(1px);
+  inset: 40% 4% 7%;
+  transform: rotate(35deg);
+  border-top: 1px solid #fff9;
+  border-bottom: 0;
+  background: linear-gradient(#ffffff60, transparent 70%);
+}
+
+.orb::before {
+  content: "";
+  position: absolute;
+  border-radius: 50%;
+  inset: 8% 2% 20%;
+  transform: rotate(-40deg);
+  border-bottom: 2px solid #fff8;
+  filter: blur(1px);
+  background: linear-gradient(transparent 50%, #ffffff38);
+}
+
+.orb .sound {
+  color: white;
+  position: relative;
+  z-index: 1;
+}
+
+/* Menus and dialogs */
+.pop,
+.dialog {
+  position: fixed;
+  z-index: 15;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 32px);
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--paper);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.pop {
+  min-width: 208px;
+}
+
+.pop button,
+.pop a {
+  display: flex;
+  justify-content: flex-start;
+  gap: 11px;
+  min-height: 42px;
+  width: 100%;
+  padding: 0 14px;
+  font-weight: 500;
+}
+
+/* What a button has by itself. */
+.pop a {
+  align-items: center;
+  border-radius: var(--small);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.pop a:hover {
+  background: var(--over);
+}
+
+.pop button.active {
+  background: var(--soft);
+  color: var(--accent);
+}
+
+.pop .menutitle {
+  font-size: 12px;
+  color: var(--quiet);
+  padding: 8px 12px;
+}
+
+.pop .ic {
+  width: 17px;
+  height: 17px;
+}
+
+.pop .check {
+  margin-left: auto;
+}
+
+.dialog {
+  inset: 0;
+  width: 440px;
+  margin: auto;
+  padding: 23px;
+}
+
+.dialog h2 {
+  font-size: 18px;
+}
+
+.dialog .heading {
+  margin-bottom: 18px;
+}
+
+/* A device that did not work. The design has no notice here. */
+.dialog > .notice {
+  margin-bottom: 14px;
+}
+
+.dialog::backdrop {
+  background: #03051088;
+  backdrop-filter: blur(4px);
+}
+
+/* A short notice that goes away by itself */
+#toast {
+  position: fixed;
+  pointer-events: none;
+  top: 68px;
+  max-width: calc(100vw - 36px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--text);
+  color: var(--bg);
+  box-shadow: var(--shadow);
+  border-radius: 12px;
+  padding: 10px 17px;
+  font-size: 13px;
+  z-index: 40;
+}
+
+#toast:empty {
+  display: none;
+}
+
+/* Forms */
+.field {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.6;
+}
+
+.field input,
+.field select,
+.input {
+  width: 100%;
+  min-width: 0;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--small);
+  outline: none;
+  appearance: none;
+  background: var(--tint);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.field select {
+  padding: 10px 32px 10px 12px;
+}
+
+.field input:focus,
+.field select:focus,
+.input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--soft);
+}
+
+.field input::placeholder {
+  color: var(--quiet);
+}
+
+.field option {
+  background: var(--paper);
+}
+
+.picker {
+  display: flex;
+  align-items: center;
+  position: relative;
+}
+
+.picker svg {
+  position: absolute;
+  right: 12px;
+  width: 16px;
+  height: 16px;
+  pointer-events: none;
+}
+
+/* One of a few. It looks like the switch between the two views of a call. */
+.choice {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  background: #111e2c;
+}
+
+.choice label {
+  position: relative;
+  display: flex;
+  flex: auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 18px;
+  color: var(--quiet);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  transition:
+    background 0.16s,
+    color 0.16s,
+    transform 0.16s;
+}
+
+.choice label:hover {
+  background: var(--over);
+}
+
+.choice label:active {
+  transform: scale(0.975);
+}
+
+.choice label:has(:checked) {
+  background: var(--action);
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.choice label:has(:focus-visible) {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* The real radio button lies over its words, so that it is still there to press and to focus. */
+.choice input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.helper {
+  font-size: 12px;
+  line-height: 1.75;
+  color: var(--quiet);
+  overflow-wrap: anywhere;
+}
+
+/* Choosing devices, and how loud the microphone is */
+.devices {
+  display: grid;
+  gap: 14px;
+}
+
+.devices .field > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.devices .field > span svg {
+  height: 16px;
+  width: 16px;
+}
+
+.meter {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+  margin: 4px 1px;
+  align-items: stretch;
+}
+
+.meter i {
+  flex: 1;
+  border-radius: 2px;
+  background: var(--line);
+}
+
+.meter i.hot {
+  background: var(--good);
+}
+
+@media (max-width: 655px) {
+  .dialog {
+    padding: 18px;
+  }
+
+  .field input,
+  .field select,
+  .input {
+    font-size: 16px;
+  }
+}
+
+@keyframes talk {
+  0% {
+    transform: scaleY(0.5);
+  }
+  60% {
+    transform: scaleY(1);
+  }
+  100% {
+    transform: scaleY(0.78);
+  }
+}

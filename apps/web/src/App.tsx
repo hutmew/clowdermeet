@@ -1,6 +1,9 @@
 import { useState } from "react";
-import { CreateRoomPage } from "./ui/CreateRoomPage";
+import { CreatePage } from "./ui/create/CreatePage";
 import { JoinPage } from "./ui/JoinPage";
+import { LinkPage } from "./ui/link/LinkPage";
+import { MissingView } from "./ui/missing/MissingView";
+import { ToastProvider } from "./ui/parts/Toast";
 
 /**
  * Takes the invite out of the address. Whoever sees it can take its role, and the address bar is in
@@ -23,15 +26,12 @@ function decode(part: string): string {
 
 export function App() {
   const [invite] = useState(takeInvite);
-  if (window.location.pathname === "/") return <CreateRoomPage />;
+  return <ToastProvider>{page(invite)}</ToastProvider>;
+}
+
+function page(invite: string | null) {
+  const { pathname, search } = window.location;
+  if (pathname === "/") return search === "?link" ? <LinkPage /> : <CreatePage />;
   if (invite) return <JoinPage invite={invite} />;
-  return (
-    <main className="page">
-      <h1>招待が含まれていません</h1>
-      <p>このアドレスには招待が含まれていません。ミーティングに参加するには、受け取った招待リンクを使ってください。</p>
-      <p>
-        <a href="/">ミーティングを作成する</a>
-      </p>
-    </main>
-  );
+  return <MissingView />;
 }

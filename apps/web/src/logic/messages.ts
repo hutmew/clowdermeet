@@ -1,6 +1,7 @@
 import type { ApiFailure } from "../api";
-import type { FailureReason, RecordingAccess, Role } from "../generated/protocol";
+import type { FailureReason, RecordingAccess, RecordingFile, Role } from "../generated/protocol";
 import type { ConnectFailure, EndReason, MediaFailure, MicrophoneProblem } from "../media";
+import type { RecordingPhase } from "./recording";
 
 export const roleName: Record<Role, string> = {
   host: "ホスト",
@@ -13,20 +14,32 @@ export const accessName: Record<RecordingAccess, string> = {
   everyone: "参加者全員",
 };
 
+/** On the mark in the bar of a call, as its tooltip and for screen readers, and above its menu. */
+export const recordingMark: Record<RecordingPhase, { text: string; title: string; menu?: string }> = {
+  idle: { text: "録画", title: "録画を開始" },
+  starting: { text: "録画開始中", title: "録画開始中" },
+  audio: { text: "録音中", title: "音声のみを録音中", menu: "音声のみ" },
+  preparing: { text: "録音中・映像準備中", title: "録音中・映像準備中" },
+  video: { text: "録画中", title: "映像と音声を録画中", menu: "映像と音声" },
+  stopping: { text: "録画停止中", title: "録画停止中" },
+  failed: { text: "録画失敗", title: "録画失敗", menu: "録画を開始" },
+  unknown: { text: "録画状態不明", title: "録画状態不明" },
+};
+
 /** `inList` points to the list of recordings, so it is only for those who may see that. */
 export const failureMessage: Record<FailureReason, { text: string; inList: string }> = {
   could_not_start: { text: "録画を開始できませんでした。何も記録されていません。", inList: "" },
   audio_incomplete: {
     text: "音声の一部が保存できませんでした。今は録画されていません。",
-    inList: "保存できた分は録画一覧で確認できます。",
+    inList: "保存できた分は録画一覧から確認できます。",
   },
   interrupted: {
     text: "録画が途中で終了しました。今は録画されていません。",
-    inList: "そこまでの音声は録画一覧で確認できます。",
+    inList: "そこまでの音声は録画一覧から確認できます。",
   },
   video_lost: {
     text: "映像の一部または全部が保存できませんでした。音声はすべて保存されています。今は録画されていません。",
-    inList: "録画一覧で確認できます。",
+    inList: "録画一覧から確認できます。",
   },
 };
 
@@ -51,6 +64,33 @@ export function apiMessage(failure: ApiFailure): string {
       return "サーバーでエラーが起きました。もう一度お試しください。";
   }
 }
+
+function fileLabel({ kind }: RecordingFile): string {
+  switch (kind.type) {
+    case "participant_audio":
+      return `${kind.display_name}の音声`;
+    case "mixed_audio":
+      return "全員の音声（ミックス）";
+    case "composite_video":
+      return "映像（全員）";
+    case "manifest":
+      return "録画情報（manifest）";
+  }
+}
+
+/**
+ * What the files of one recording are called. Those that would have the same name are numbered: the parts of a video
+ * that was lost and added again, or two people of the same name.
+ */
+export function fileLabels(files: RecordingFile[]): string[] {
+  const labels = files.map(fileLabel);
+  return labels.map((label, i) => {
+    const same = labels.filter((other) => other === label);
+    return same.length > 1 ? `${label}その${labels.slice(0, i + 1).filter((other) => other === label).length}` : label;
+  });
+}
+
+export const awayTooLong = "長い間接続できませんでした。もう一度参加してください。";
 
 export type MediaDevice = "microphone" | "camera" | "screen" | "speaker";
 
@@ -78,12 +118,32 @@ export function mediaMessage(device: MediaDevice, failure: MediaFailure): string
   }
 }
 
+/** During a call, in the design's words for the microphone. */
+const refused = (name: string) => `${name}が使えません。設定で${name}を許可してください。`;
+
+/** Why the camera of somebody in a call did not go on. */
+export const cameraMessage = (failure: MediaFailure) =>
+  failure === "denied" ? refused(deviceName.camera) : mediaMessage("camera", failure);
+
+/** What is wrong with the devices of somebody who is about to join, and that joining works without them. */
+export function deviceProblems({
+  microphone,
+  camera,
+}: Partial<Record<"microphone" | "camera", MediaFailure | null>>): string[] {
+  const listenOnly = "聞くだけで参加できます。";
+  if (microphone === "denied" && camera === "denied") return [`マイクとカメラが許可されていません。${listenOnly}`];
+  const problems: string[] = [];
+  if (microphone === "denied") problems.push(`マイクが許可されていません。${listenOnly}`);
+  else if (microphone) problems.push(mediaMessage("microphone", microphone) + listenOnly);
+  if (camera) problems.push(mediaMessage("camera", camera));
+  return problems;
+}
+
 /** Shown for as long as nobody hears somebody whose microphone is meant to be on. */
 export const microphoneMessage: Record<MicrophoneProblem, string> = {
   undecided:
     "マイクの使用がまだ許可されていません。ブラウザの確認画面で許可するまで、あなたの声は届きません。",
-  denied:
-    "マイクの使用が許可されていません。今は聞くことだけができます。アドレスバー付近の権限設定で許可してから、もう一度お試しください。",
+  denied: refused(deviceName.microphone),
   not_found: "マイクが見つからないため、あなたの声は誰にも届いていません。機器を接続してから、もう一度お試しください。",
   in_use:
     "マイクを使えないため、あなたの声は誰にも届いていません。ほかのアプリが使用中かもしれません。自動でもう一度試します。",
@@ -97,21 +157,21 @@ export function connectMessage(failure: ConnectFailure): string {
     case "rejected":
       return "通話サーバーに参加を拒否されました。招待リンクから参加し直してください。";
     case "other":
-      return "通話に接続できませんでした。もう一度お試しください。";
+      return "接続できませんでした。もう一度お試しください。";
   }
 }
 
 export function endMessage(reason: EndReason): string {
   switch (reason) {
     case "left":
-      return "ミーティングから退出しました。";
+      return "会議から退出しました";
     case "duplicate":
-      return "同じ参加者が別の画面で接続したため、この画面は切断されました。";
+      return "別の端末で参加しています";
     case "removed":
-      return "ミーティングから退出させられました。";
+      return "ホストにより退出しました";
     case "room_closed":
-      return "ミーティングは終了しました。";
+      return "会議が終了しました";
     case "lost":
-      return "通話サーバーとの接続が切れ、再接続できませんでした。";
+      return "接続が切れました";
   }
 }

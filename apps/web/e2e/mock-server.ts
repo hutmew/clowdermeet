@@ -182,6 +182,11 @@ export class MockServer {
     await this.publish(room, { ...room.state, mode: "audio", video_started_at: null, video_lost: true });
   }
 
+  /** Says something about the last room that no client understands. */
+  async garble() {
+    await livekit("UpdateRoomMetadata", { roomAdmin: true, room: this.lastRoomId }, { room: this.lastRoomId, metadata: "?" });
+  }
+
   private async publish(room: Room, state: RecordingState) {
     room.state = state;
     const metadata: RoomMetadata = { recording: state, recording_access: room.recording_access };
@@ -387,8 +392,10 @@ export class MockServer {
     const finish = async () => {
       if (mode === "video") {
         recording.video = video_lost ? "lost" : "complete";
-        add("composite.webm", "video/webm", this.videoFile, { type: "composite_video" });
-        addManifest(["composite.webm"]);
+        // What there was before the video was lost, and what came after it was added again.
+        const videos = video_lost ? ["composite-rescued.webm", "composite-2.webm"] : ["composite.webm"];
+        for (const name of videos) add(name, "video/webm", this.videoFile, { type: "composite_video" });
+        addManifest(videos);
       }
       await this.publish(room, video_lost ? { status: "failed", reason: "video_lost" } : { status: "idle" });
     };

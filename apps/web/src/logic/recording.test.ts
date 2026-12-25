@@ -3,18 +3,20 @@ import type { FailureReason, RecordingState, RoomMetadata } from "../generated/p
 import {
   canSeeRecordings,
   clockOffset,
+  describeDuration,
   formatDuration,
   parseRecordingMetadata,
   recordingAccess,
-  recordingControls,
-  recordingNotice,
+  recordingChoices,
+  recordingPhase,
+  recordingProblem,
 } from "./recording";
 
 const started = { status: "recording", started_at: 1000, video_started_at: null, video_lost: false } as const;
 const audio: RecordingState = { ...started, mode: "audio" };
 const video: RecordingState = { ...started, mode: "video" };
 const reasons: FailureReason[] = ["could_not_start", "audio_incomplete", "interrupted", "video_lost"];
-const failed = (reason: FailureReason, mayList = true) => recordingNotice({ status: "failed", reason }, mayList);
+const failed = (reason: FailureReason, mayList = true) => recordingProblem({ status: "failed", reason }, mayList);
 
 describe("room metadata", () => {
   test("never set means idle", () => expect(parseRecordingMetadata("")).toEqual({ status: "idle" }));
@@ -51,48 +53,50 @@ describe("who sees the recordings", () => {
   });
 });
 
-describe("controls", () => {
-  test("guests get none in any state", () => {
-    for (const state of [{ status: "idle" } as const, audio, video, null]) {
-      expect(recordingControls(state, "guest")).toEqual({ kind: "none" });
+describe("phases", () => {
+  test("video that is still being prepared is not recorded yet", () => {
+    expect(recordingPhase(audio)).toBe("audio");
+    expect(recordingPhase(video)).toBe("preparing");
+    expect(recordingPhase({ ...video, video_started_at: 2000 })).toBe("video");
+  });
+  test("a state that cannot be read is unknown, and nothing can be done about it", () => {
+    expect(recordingPhase(null)).toBe("unknown");
+    expect(recordingChoices.unknown).toEqual([]);
+  });
+  test("it can be started, and started again after a failure", () => {
+    for (const phase of ["idle", "failed"] as const) expect(recordingChoices[phase]).toEqual(["audio", "video"]);
+  });
+  test("whatever is running can be stopped, and only a recording of the sound can have video added", () => {
+    for (const phase of ["starting", "audio", "preparing", "video"] as const) {
+      expect(recordingChoices[phase]).toContain("stop");
+      expect(recordingChoices[phase].includes("add_video")).toBe(phase === "audio");
     }
-  });
-  test.each(["host", "co_host"] as const)("%s can start, and start again after a failure", (role) => {
-    expect(recordingControls({ status: "idle" }, role)).toEqual({ kind: "start" });
-    expect(recordingControls({ status: "failed", reason: "interrupted" }, role)).toEqual({ kind: "start" });
-  });
-  test("only an audio recording can have video added", () => {
-    expect(recordingControls(audio, "host")).toEqual({ kind: "stop", startedAt: 1000, canAddVideo: true });
-    expect(recordingControls(video, "host")).toEqual({ kind: "stop", startedAt: 1000, canAddVideo: false });
   });
 });
 
-describe("notice", () => {
-  test("nothing while idle", () => expect(recordingNotice({ status: "idle" }, true)).toBeNull());
-  test("says so while video is still being prepared", () => {
-    expect(recordingNotice(video, true)?.text).toContain("準備");
-    expect(recordingNotice({ ...video, video_started_at: 2000 }, true)?.text).toContain("録画中");
+describe("problems", () => {
+  test("none while it is idle or runs well", () => {
+    for (const state of [{ status: "idle" } as const, audio, video]) expect(recordingProblem(state, true)).toBeNull();
   });
-  test("an unreadable state is reported as a problem", () => expect(recordingNotice(null, true)?.tone).toBe("problem"));
+  test("an unreadable state is one", () => expect(recordingProblem(null, true)).toContain("確認できません"));
   test("lost video is told while the audio goes on, also after video was added again", () => {
     for (const state of [audio, video]) {
-      expect(recordingNotice(state, true)?.text).not.toContain("失われた");
-      const notice = recordingNotice({ ...state, video_lost: true }, true);
-      expect(notice?.text).toContain("失われた映像があります。音声の録音は続いています");
-      expect(notice?.startedAt).toBe(1000);
+      expect(recordingProblem({ ...state, video_lost: true }, true)).toBe(
+        "失われた映像があります。音声の録音は続いています。",
+      );
     }
   });
   test("every failure reason has its own message in Japanese", () => {
-    const texts = reasons.map((reason) => failed(reason)!.text);
+    const texts = reasons.map((reason) => failed(reason)!);
     expect(new Set(texts).size).toBe(reasons.length);
     for (const text of texts) expect(text).not.toMatch(/[a-z_]/i);
   });
   test("only a failure to start says that nothing was recorded", () => {
-    expect(failed("could_not_start")?.text).toContain("何も記録されていません");
-    for (const reason of reasons.slice(1)) expect(failed(reason)?.text).toContain("録画一覧");
+    expect(failed("could_not_start")).toContain("何も記録されていません");
+    for (const reason of reasons.slice(1)) expect(failed(reason)).toContain("録画一覧");
   });
   test("who may not see the list is not sent there", () => {
-    for (const reason of reasons) expect(failed(reason, false)?.text).not.toContain("録画一覧");
+    for (const reason of reasons) expect(failed(reason, false)).not.toContain("録画一覧");
   });
 });
 
@@ -109,3 +113,10 @@ test.each([
   [61_000, "1:01"],
   [3_723_000, "1:02:03"],
 ])("%i ms is shown as %s", (ms, text) => expect(formatDuration(ms)).toBe(text));
+
+test.each([
+  [-5000, "0秒"],
+  [9_999, "9秒"],
+  [852_000, "14分12秒"],
+  [3_723_000, "1時間2分3秒"],
+])("%i ms is described as %s", (ms, text) => expect(describeDuration(ms)).toBe(text));

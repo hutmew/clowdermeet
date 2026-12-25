@@ -1,0 +1,278 @@
+/* The files of recordings, and the two pages that show them: after a call, and the list on its own. */
+
+.end {
+  margin: auto;
+  width: min(100% - 64px, 1020px);
+  display: grid;
+  align-items: start;
+  grid-template-columns: 1fr;
+  gap: 24px;
+  max-width: 660px;
+}
+
+.end .outro {
+  display: grid;
+  padding: 0;
+  text-align: center;
+  justify-items: center;
+  gap: 12px;
+}
+
+.end .outro .btn {
+  margin-top: 10px;
+  min-height: 44px;
+  padding: 0 20px;
+  justify-self: center;
+}
+
+.end .outro h1 {
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+  font-size: clamp(22px, 2vw, 31px);
+}
+
+.end .outro p {
+  overflow-wrap: anywhere;
+}
+
+.files {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: clamp(18px, 2vw, 32px);
+  min-width: 0;
+}
+
+.files > h2 {
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.file-head {
+  padding: 18px 0 14px;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+/* A heading and lists for screen readers, which look like the plain text and rows of the design. */
+.file-head h3 {
+  font: inherit;
+  letter-spacing: inherit;
+}
+
+.files ul {
+  padding: 0;
+  list-style: none;
+}
+
+.file {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.file .ico {
+  height: 31px;
+  width: 31px;
+  color: var(--text);
+}
+
+/* Saving is a link, which the browser follows by itself. It looks like the button beside it. */
+.file a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--small);
+  transition:
+    background 0.16s,
+    color 0.16s,
+    transform 0.16s;
+}
+
+.file a:hover {
+  background: var(--over);
+}
+
+.file a:active {
+  transform: scale(0.975);
+}
+
+.file small {
+  display: block;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.file .type {
+  border-radius: 10px;
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  background: var(--soft);
+  color: var(--accent);
+  flex: none;
+}
+
+.file .type svg {
+  width: 18px;
+  height: 18px;
+}
+
+.files .empty {
+  padding: 44px 0;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--quiet);
+}
+
+.files .empty svg {
+  width: 34px;
+  height: 34px;
+}
+
+.panel .files {
+  border: none;
+  padding: 0;
+  background: none;
+}
+
+.panel .file-head {
+  padding-top: 0;
+}
+
+/* The design has one recording. The next ones, and one under a notice, keep their distance. */
+.panel li + li > .file-head,
+.panel .notice + ul .file-head {
+  padding-top: 18px;
+}
+
+.panel .file {
+  gap: 5px;
+}
+
+.player {
+  background: var(--tint);
+  padding: 12px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+}
+
+.player video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 4px;
+}
+
+.player input {
+  flex: 1;
+  accent-color: var(--accent);
+  height: 3px;
+  cursor: pointer;
+}
+
+.player .time {
+  font-size: 12px;
+}
+
+.archive {
+  width: min(100% - 44px, 760px);
+  margin: auto;
+  display: grid;
+  gap: 22px;
+  max-width: 620px;
+}
+
+.archive .heading {
+  align-items: end;
+  gap: 8px;
+}
+
+.archive h1 {
+  font-size: 26px;
+}
+
+.archive .files {
+  padding-top: 12px;
+}
+
+/* The design has none above the list. As far from the top of the card as from its sides. */
+.archive .files > .notice {
+  margin-top: calc(clamp(18px, 2vw, 32px) - 12px);
+}
+
+@media (max-width: 800px) {
+  .end {
+    width: min(100% - 36px, 550px);
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+  }
+
+  .end .outro .btn {
+    margin-top: 4px;
+  }
+
+  .archive .heading {
+    display: flex;
+    align-items: center;
+  }
+
+  .archive .heading > div {
+    min-width: 0;
+  }
+
+  .archive .heading .btn {
+    flex: none;
+  }
+
+  .archive .heading small {
+    display: block;
+  }
+}
+
+@media (max-width: 655px) {
+  .archive .heading {
+    gap: 8px;
+  }
+
+  .archive .heading .btn {
+    font-size: 12px;
+    padding: 0 10px;
+  }
+
+  .files {
+    padding: 15px;
+  }
+
+  .archive .files > .notice {
+    margin-top: 3px;
+  }
+
+  .files .file .type {
+    width: 30px;
+    height: 30px;
+  }
+
+  .file {
+    gap: 6px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 475px) {
+  .end .outro h1 {
+    font-size: 20px;
+  }
+}
+
+@media (max-width: 370px) {
+  .files .file .type {
+    display: none;
+  }
+}

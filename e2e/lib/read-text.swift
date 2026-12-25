@@ -1,4 +1,5 @@
-// Prints the text in a picture, one line each.
+// Prints the text in a picture, one line each. Before the text stand its left, top, width and height, as shares of
+// the picture and with tabs in between.
 import Foundation
 import Vision
 
@@ -13,5 +14,8 @@ do {
     exit(1)
 }
 for line in request.results ?? [] {
-    print(line.topCandidates(1).first?.string ?? "")
+    // Vision counts from the bottom.
+    let box = line.boundingBox
+    let place = [box.minX, 1 - box.maxY, box.width, box.height].map { "\($0)" }
+    print((place + [line.topCandidates(1).first?.string ?? ""]).joined(separator: "\t"))
 }
