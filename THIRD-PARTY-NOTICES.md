@@ -41,11 +41,11 @@ pnpm --filter @clowdermeet/web licenses list --prod
 
 ## ライセンスごとのまとめ
 
-2026年12月の `Cargo.lock` では、サーバーとデスクトップアプリが使う他者の Rust のライブラリは528個です。
+2026年12月の `Cargo.lock` では、サーバーとデスクトップアプリが使う他者の Rust のライブラリは533個です。
 
 | ライセンス | 数 | 例 |
 |---|---|---|
-| MIT。または、MIT を選べるもの | 441 | tokio、axum、serde、sqlx、chelys-aac |
+| MIT。または、MIT を選べるもの | 446 | tokio、axum、serde、sqlx、argon2、chelys-aac |
 | Apache-2.0。または、Apache-2.0 を選べるもの | 40 | livekit、gpui、gpui-kit、prost |
 | Unicode-3.0 | 22 | ICU4X（icu_*、zerovec など） |
 | MPL-2.0 | 8 | symphonia、progenitor-client、option-ext |
