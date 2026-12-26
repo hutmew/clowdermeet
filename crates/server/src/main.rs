@@ -9,17 +9,28 @@ use anyhow::{Context, bail};
 use clowdermeet_server::media::backends::Recorder;
 use clowdermeet_server::media::egress::Egress;
 use clowdermeet_server::media::livekit::LiveKit;
-use clowdermeet_server::{App, Config, Store, Timing, serve};
-use sqlx::PgConnection;
+use clowdermeet_server::{App, Config, Store, Timing, admin_link, serve, web_origin};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
-const INVITE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+/// What NIST recommends at most for a password alone. SP 800-63B-4, reauthentication at AAL1.
+const LOGIN_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 /// How long a server that was killed may take to be gone completely.
 const LAST_BREATH: Duration = Duration::from_secs(5);
+/// What is logged if RUST_LOG does not say it. PostgreSQL has a notice for every table that is there already.
+const LOG: &str = "info,sqlx::postgres::notice=warn";
 const AGAIN: Duration = Duration::from_millis(100);
+const HELP: &str = "\
+usage: clowdermeet-server [admin-link ADDRESS]
+
+Without arguments it runs the server.
+
+admin-link prints a link that sets the password of the account with this mail address. If there is no such
+account, it makes one. If there is, its password and its logins stop working at once.
+Every account made with it is an administrator, and one that was there before becomes one.
+An administrator makes all other accounts on the page /accounts (アカウント管理).";
 
 fn var(name: &str) -> anyhow::Result<String> {
     env::var(name).with_context(|| format!("{name} is not set, run scripts/setup-env.sh"))
@@ -35,8 +46,17 @@ async fn main() -> anyhow::Result<()> {
         Err(_) => bail!(".env has a line that is not NAME=value"),
     };
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| LOG.into()))
+        .with_writer(io::stderr)
         .init();
+    // It works beside a server that is running, so it comes before the locks.
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match arguments[..] {
+        [] => {}
+        ["admin-link", address] => return print_admin_link(address).await,
+        _ => bail!(HELP),
+    }
 
     // Relative folders are relative to the folder of .env, wherever this is run from.
     let root = dotenv.as_deref().and_then(Path::parent);
@@ -59,18 +79,23 @@ async fn main() -> anyhow::Result<()> {
         &var("EGRESS_RECORDINGS_DIR")?,
         &var("EGRESS_PAGE_URL")?,
     );
-    let store = Store::open(&var("DATABASE_URL")?)
-        .await
-        .context("cannot use the database")?;
-    let _claim = tokio::time::timeout(LAST_BREATH, claim(&store))
-        .await
-        .context("another clowdermeet-server is running with this database")??;
+    let web_origin = exact_web_origin()?;
+    let store = open_store().await?;
+    let _claim = store
+        .claim()
+        .await?
+        .context("another clowdermeet-server is running with this database")?;
+    if !store.has_accounts().await? {
+        tracing::warn!(
+            "nobody can log in yet. For the first account: clowdermeet-server admin-link ADDRESS"
+        );
+    }
     let config = Config {
-        web_origin: var("WEB_ORIGIN")?,
+        web_origin,
         livekit_url,
         recordings_dir,
         web_dir: root.join(var("WEB_DIR")?),
-        invite_ttl: INVITE_TTL,
+        login_ttl: LOGIN_TTL,
         session_ttl: SESSION_TTL,
         timing: Timing::default(),
     };
@@ -111,12 +136,19 @@ async fn lock(folder: &Path) -> io::Result<File> {
     }
 }
 
-/// The same for the database.
-async fn claim(store: &Store) -> sqlx::Result<PgConnection> {
-    loop {
-        if let Some(claim) = store.claim().await? {
-            return Ok(claim);
-        }
-        tokio::time::sleep(AGAIN).await;
-    }
+fn exact_web_origin() -> anyhow::Result<String> {
+    web_origin(&var("WEB_ORIGIN")?).context("WEB_ORIGIN does not work")
+}
+
+async fn open_store() -> anyhow::Result<Store> {
+    let store = Store::open(&var("DATABASE_URL")?).await;
+    store.context("cannot use the database")
+}
+
+/// Also works while the server runs. Only the address goes to stdout.
+async fn print_admin_link(address: &str) -> anyhow::Result<()> {
+    let web_origin = exact_web_origin()?;
+    let store = open_store().await?;
+    println!("{}", admin_link(&store, &web_origin, address).await?);
+    Ok(())
 }

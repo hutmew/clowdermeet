@@ -40,7 +40,7 @@ export type Person = {
   id: string;
   name: string;
   isLocal: boolean;
-  /** Null for a participant that the server gave no role. */
+  /** Null for oneself, as long as the media server has not said it. */
   role: Role | null;
   /** Absent: sends no sound at all, which is not always on purpose. */
   voice: "on" | "muted" | "absent";
@@ -71,7 +71,7 @@ export type CallSnapshot = {
   screenOn: boolean;
   /** The browser refuses to play sound until the user presses something. */
   audioBlocked: boolean;
-  recordingMetadata: string;
+  roomMetadata: string;
   devices: DeviceChoice;
 };
 
@@ -154,9 +154,10 @@ function attach(track: Track, element: HTMLMediaElement): () => void {
   return () => void track.detach(element);
 }
 
-function roleOf(participant: Participant): Role | null {
+/** A role that is missing or that nobody knows gives no rights, so it counts as a guest's. */
+function roleOf(participant: Participant): Role {
   const { role } = participant.attributes as Partial<ParticipantAttributes>;
-  return role === "host" || role === "co_host" || role === "guest" ? role : null;
+  return role === "host" || role === "co_host" || role === "invited" ? role : "guest";
 }
 
 /** Full until the media server has said something else. */
@@ -361,6 +362,8 @@ export class CallSession {
   private readonly listeners = new Set<() => void>();
   private readonly videos = new WeakMap<Track, VideoHandle>();
   private readonly audioElements = new Map<Track, HTMLMediaElement>();
+  /** The media server has said something about our role. */
+  private hasRole = false;
   private status: CallStatus = { kind: "connecting" };
   private snapshot: CallSnapshot;
 
@@ -546,6 +549,7 @@ export class CallSession {
 
   private read(): CallSnapshot {
     const local = this.room.localParticipant;
+    this.hasRole ||= "role" in local.attributes;
     // The media server names them in any order to somebody who comes in. It tells the time to the second, so the
     // identity decides between two who came together, the same way for everybody.
     const others = [...this.room.remoteParticipants.values()].sort(
@@ -559,7 +563,7 @@ export class CallSession {
         id: participant.identity,
         name: participant.name || participant.identity,
         isLocal: participant === local,
-        role: roleOf(participant),
+        role: participant === local && !this.hasRole ? null : roleOf(participant),
         voice,
         // The media server goes on saying so for a moment after somebody has muted themselves.
         speaking: participant.isSpeaking && voice === "on",
@@ -580,7 +584,7 @@ export class CallSession {
       cameraOn: local.isCameraEnabled,
       screenOn: local.isScreenShareEnabled,
       audioBlocked: !this.room.canPlaybackAudio,
-      recordingMetadata: this.room.metadata ?? "",
+      roomMetadata: this.room.metadata ?? "",
       devices: {
         audioinput: this.room.getActiveDevice("audioinput"),
         audiooutput: this.room.getActiveDevice("audiooutput"),

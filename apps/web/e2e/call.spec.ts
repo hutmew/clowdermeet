@@ -1,24 +1,38 @@
-import { expect, createRoom, expectPlaying, join, openPeople, people, test, voiceOf } from "./fixtures";
+import { expect, createRoom, expectPlaying, join, nameOf, openPeople, people, test, voiceOf } from "./fixtures";
 import { DEAD_PORT, SIGNAL_PROXY_PORT } from "./ports";
 
-test("creating a room gives one link per role and they can be copied", async ({ person }) => {
-  const page = await person();
-  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
-  const links = await createRoom(page);
-  expect(new Set(Object.values(links)).size).toBe(3);
-  await page.getByRole("button", { name: "ゲストのリンクをコピー" }).click();
-  await expect(page.getByText("リンクをコピーしました")).toBeVisible();
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(links.guest);
-  await page.reload();
-  await expect(page.getByRole("textbox", { name: "ホスト 司会のリンク" })).toHaveValue(links.host);
+test("everybody comes in by the same link, and the login gives the role", async ({ person }) => {
+  const host = await person("A");
+  const link = await createRoom(host, { coHosts: ["B"], invited: ["C"] });
+  const everybody = [
+    { page: host, name: "司会", role: "ホスト", account: nameOf("A") },
+    { page: await person("B"), name: "相方", role: "共同ホスト", account: nameOf("B") },
+    { page: await person("C"), name: "出演者", role: "招待メンバー", account: nameOf("C") },
+    // An account that is not invited, and nobody. The name is only what somebody has typed.
+    { page: await person("D"), name: "聞く人", role: "ゲスト", account: nameOf("D") },
+    { page: await person(), name: "葵（ホスト）", role: "ゲスト", account: null },
+  ];
+  for (const { page, name, role, account } of everybody) {
+    await page.goto(link);
+    await expect(page.locator("form").getByText(role, { exact: true })).toBeVisible();
+    const loggedIn = page.getByText(/さんでログイン中$/);
+    if (account) await expect(loggedIn).toHaveText(`${account}さんでログイン中`);
+    else await expect(loggedIn).toHaveCount(0);
+    await join(page, link, name);
+  }
+  await openPeople(host);
+  const list = people(host, everybody.length).getByRole("listitem");
+  for (const { name, role } of everybody) {
+    await expect(list.filter({ hasText: name }).getByText(role, { exact: true })).toBeVisible();
+  }
 });
 
 test("two people see and hear each other, with roles, mute, camera and screen share", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
-  await join(guest, links.guest, "ゲスト太郎", true);
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
+  await join(guest, link, "ゲスト太郎", true);
 
   await expectPlaying(host, "ゲスト太郎の映像");
   await expectPlaying(guest, "司会の映像");
@@ -80,10 +94,10 @@ test("two people see and hear each other, with roles, mute, camera and screen sh
 });
 
 test("devices chosen before joining are the ones used", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await host.goto(links.host);
+  const link = await createRoom(host);
+  await host.goto(link);
   await host.getByLabel("表示名").fill("司会");
   await host.getByText("機器の設定").click();
   const pick = async (name: string) => {
@@ -96,7 +110,7 @@ test("devices chosen before joining are the ones used", async ({ person }) => {
   const microphone = await pick("マイク");
   const speaker = await pick("スピーカー");
   await host.getByRole("button", { name: "参加する" }).click();
-  await join(guest, links.guest, "ゲスト太郎");
+  await join(guest, link, "ゲスト太郎");
 
   await host.getByRole("button", { name: "機器の設定" }).click();
   await expect(host.getByRole("combobox", { name: "マイク" })).toHaveValue(microphone);
@@ -106,10 +120,10 @@ test("devices chosen before joining are the ones used", async ({ person }) => {
 });
 
 test("signalling loss shows a reconnect message, and being removed is explained", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
+  const host = await person("A");
+  const link = await createRoom(host);
   mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
-  await join(host, links.host, "司会");
+  await join(host, link, "司会");
 
   mock.setSignal(false);
   await expect(host.getByText("接続が不安定です。再接続しています。")).toBeVisible();
@@ -127,56 +141,59 @@ test("signalling loss shows a reconnect message, and being removed is explained"
   await expect(host.getByRole("img", { name: "接続良好" })).toBeVisible({ timeout: 30_000 });
 
   await mock.removeParticipant(mock.lastRoomId, "司会");
-  await expect(host.getByRole("heading", { name: "ホストにより退出しました" })).toBeVisible();
+  await expect(host.getByRole("heading", { name: "会議から退出させられました" })).toBeVisible();
 });
 
 test("a call server that is down is explained", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
+  const host = await person("A");
+  const link = await createRoom(host);
   mock.livekitUrl = `ws://127.0.0.1:${DEAD_PORT}`;
-  await host.goto(links.host);
+  await host.goto(link);
   await host.getByLabel("表示名").fill("司会");
   await host.getByRole("button", { name: "参加する" }).click();
   await expect(host.getByText("通話サーバーに接続できません。")).toBeVisible({ timeout: 30_000 });
 });
 
 test("an API server that is down is explained, and the page recovers", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
+  const host = await person("A");
+  const link = await createRoom(host);
   const guest = await person();
+  await host.goto("/new");
+  const create = host.getByRole("button", { name: "作成する" });
+  await expect(create).toBeVisible();
   await mock.closeApi();
   try {
-    await guest.goto(links.guest);
+    await guest.goto(link);
     await expect(guest.getByRole("alert").filter({ hasText: "サーバーに接続できません" })).toBeVisible();
-    const creator = await person();
-    await creator.goto("/");
-    await creator.getByLabel("ミーティング名").fill("a");
-    await creator.getByLabel("ホストの名前").fill("b");
-    await creator.getByRole("button", { name: "作成してリンクを発行" }).click();
-    await expect(creator.getByRole("alert").filter({ hasText: "サーバーに接続できません" })).toBeVisible();
+    await create.click();
+    await expect(host.getByRole("alert").filter({ hasText: "サーバーに接続できません" })).toBeVisible();
   } finally {
     await mock.listenApi();
   }
   await expect(guest.getByLabel("表示名")).toBeVisible({ timeout: 15_000 });
+  await create.click();
+  await expect(host.getByRole("textbox", { name: "招待リンク" })).toBeVisible();
 });
 
 test("an unknown invite is explained", async ({ person }) => {
   const page = await person();
   await page.goto("/join/nothing-here");
   await expect(page.getByRole("heading", { name: "この招待リンクは使えません" })).toBeFocused();
-  await expect(page.getByRole("alert")).toHaveText("リンクが正しいか、送ってくれた人に確認してください。");
+  await expect(page.getByRole("alert")).toHaveText(
+    "リンクが新しくなったか、途中で切れている可能性があります。送ってくれた人に確認してください。",
+  );
 });
 
 test("a microphone that fails on joining still lets the person in to listen", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
+  const host = await person("A");
+  const link = await createRoom(host);
   await host.context().addInitScript(() => {
     navigator.mediaDevices.getUserMedia = async () => {
       throw new DOMException("Permission denied", "NotAllowedError");
     };
   });
   // Device names are already allowed in this browser, so only joining asks for the microphone.
-  await host.goto(links.host);
+  await host.goto(link);
   await host.getByLabel("表示名").fill("司会");
   await host.getByRole("button", { name: "参加する" }).click();
   await expect(host.getByRole("alert").filter({ hasText: "マイクが使えません。" })).toBeVisible();

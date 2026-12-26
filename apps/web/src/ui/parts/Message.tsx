@@ -2,11 +2,12 @@ import type { ReactNode } from "react";
 import { useFocusOnMount } from "../hooks";
 import { Icon, type IconName } from "./Icon";
 import { OutsideCenter } from "./Outside";
+import { Sentences } from "./Sentences";
 
 type Props = {
   icon: IconName;
   title: string;
-  text: ReactNode;
+  text?: ReactNode;
   /** For a text that changes, or that tells about a failure. */
   role?: "status" | "alert";
   /** What there is to press. */
@@ -23,9 +24,9 @@ export function Message({ icon, title, text, role, children }: Props) {
           <Icon name={icon} />
         </div>
         <h1 ref={heading} tabIndex={-1}>
-          {title}
+          <Sentences>{title}</Sentences>
         </h1>
-        <p role={role}>{text}</p>
+        {text && <p role={role}>{text}</p>}
         {children}
       </main>
     </OutsideCenter>

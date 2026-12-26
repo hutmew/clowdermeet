@@ -2,6 +2,7 @@
 //! `scripts/with-stack.sh cargo test -p clowdermeet-server --test live -- --ignored --nocapture`
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -10,18 +11,23 @@ use clowdermeet_protocol::*;
 use clowdermeet_server::media::backends::{BadWebhook, MediaServer, Occupants, RoomEvent as Hint};
 use clowdermeet_server::media::livekit::LiveKit;
 use livekit::participant::ParticipantTrackPermission;
+use livekit::prelude::{ConnectionState, DisconnectReason};
+use livekit::{Room, RoomOptions, SimulateScenario};
 use livekit_api::services::room::RoomClient;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 mod support;
 use support::live::sound::{hears, level, read_wav, tone};
-use support::live::{Client, Stack, running_egress, var, video_running};
+use support::live::{Client, InCall, Server, Somebody, Stack, running_egress, var, video_running};
+use support::people::Caller;
 
-/// The real media server, noting which webhooks arrive.
+/// The real media server, noting what arrives from it.
 struct Watched {
     livekit: Arc<LiveKit>,
     webhooks: Mutex<Vec<Result<String, ()>>>,
+    /// How often the page of a video job has asked for the time.
+    clock: AtomicUsize,
 }
 
 #[async_trait]
@@ -56,8 +62,23 @@ impl MediaServer for Watched {
         self.livekit.occupants(room).await
     }
 
+    async fn set_attributes(
+        &self,
+        room: &RoomId,
+        participant: &ParticipantId,
+        attributes: &ParticipantAttributes,
+    ) -> anyhow::Result<()> {
+        (self.livekit.set_attributes(room, participant, attributes)).await
+    }
+
+    async fn remove(&self, room: &RoomId, participant: &ParticipantId) -> anyhow::Result<()> {
+        self.livekit.remove(room, participant).await
+    }
+
     fn video_job(&self, token: &LivekitToken) -> Option<(RoomId, String)> {
-        self.livekit.video_job(token)
+        let job = self.livekit.video_job(token);
+        self.clock.fetch_add(usize::from(job.is_some()), SeqCst);
+        job
     }
 
     fn read_webhook(&self, body: &str, authorization: &str) -> Result<Option<Hint>, BadWebhook> {
@@ -104,6 +125,15 @@ fn peak(wav: &[u8]) -> u16 {
         .unwrap_or(0)
 }
 
+/// A new meeting with somebody who comes in as its host and somebody who does with the link alone.
+async fn host_and_guest(server: &Server, access: RecordingAccess) -> (InCall, InCall, InviteToken) {
+    let account = server.account("参加者A").await;
+    let (_, invite) = server.create(&account, access, &[]).await;
+    let host = server.join(&invite, "参加者A", Some(&account)).await;
+    let guest = server.join(&invite, "参加者B", None).await;
+    (host, guest, invite)
+}
+
 fn now_ms() -> u64 {
     UnixMillis::from(std::time::SystemTime::now()).0
 }
@@ -111,17 +141,10 @@ fn now_ms() -> u64 {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/with-stack.sh"]
 async fn nobody_can_hide_from_the_recording() {
-    let stack = Stack::new();
+    let stack = Stack::new().await;
     // LiveKit does not find this address with its webhooks. The server looks for itself then.
     let server = stack.serve("127.0.0.1:0", stack.livekit.clone()).await;
-    let body = json!({
-        "title": "Hiding", "host_name": "Hana", "co_host_names": [], "recording_access": "hosts",
-    });
-    let created: CreateRoomResponse = server
-        .json(Method::POST, "/api/rooms", None, Some(body))
-        .await;
-    let host = server.join(&created.invites.host.token, "Hana").await;
-    let guest = server.join(&created.invites.guest.token, "Gus").await;
+    let (host, guest, _) = host_and_guest(&server, RecordingAccess::Hosts).await;
     let zero = Instant::now();
     let host_client = Client::connect(&host, zero, tone(440.0), 60).await;
     let guest_client = Client::connect(&guest, zero, tone(1000.0), 200).await;
@@ -169,19 +192,13 @@ async fn nobody_can_hide_from_the_recording() {
 #[ignore = "needs scripts/with-stack.sh"]
 async fn the_first_word_after_the_red_sign_is_recorded() {
     const WORD: f64 = 0.3;
-    let stack = Stack::new();
+    let stack = Stack::new().await;
     let server = stack.serve("127.0.0.1:0", stack.livekit.clone()).await;
-    let body = json!({
-        "title": "First word", "host_name": "Hana", "co_host_names": [], "recording_access": "hosts",
-    });
-    let created: CreateRoomResponse = server
-        .json(Method::POST, "/api/rooms", None, Some(body))
-        .await;
     let zero = Instant::now();
-    let host = server.join(&created.invites.host.token, "Hana").await;
-    let mut people = vec![(host.clone(), 440.0)];
-    for n in 1..4 {
-        let guest = server.join(&created.invites.guest.token, "Gus").await;
+    let (host, guest, invite) = host_and_guest(&server, RecordingAccess::Hosts).await;
+    let mut people = vec![(host.clone(), 440.0), (guest, 740.0)];
+    for n in 2..4 {
+        let guest = server.join(&invite, "参加者C", None).await;
         people.push((guest, 440.0 + 300.0 * f64::from(n)));
     }
     let mut speakers = Vec::new();
@@ -193,7 +210,7 @@ async fn the_first_word_after_the_red_sign_is_recorded() {
             _ => 0.0,
         };
         let client = Client::connect(&joined, zero, sound, 60).await;
-        speakers.push((joined.participant_id, hertz, told, client));
+        speakers.push((joined.joined.participant_id, hertz, told, client));
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
 
@@ -243,16 +260,9 @@ async fn the_first_word_after_the_red_sign_is_recorded() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/with-stack.sh"]
 async fn whoever_comes_back_goes_on_in_the_same_file() {
-    let stack = Stack::new();
+    let stack = Stack::new().await;
     let server = stack.serve("127.0.0.1:0", stack.livekit.clone()).await;
-    let body = json!({
-        "title": "Reload", "host_name": "Hana", "co_host_names": [], "recording_access": "hosts",
-    });
-    let created: CreateRoomResponse = server
-        .json(Method::POST, "/api/rooms", None, Some(body))
-        .await;
-    let host = server.join(&created.invites.host.token, "Hana").await;
-    let guest = server.join(&created.invites.guest.token, "Gus").await;
+    let (host, guest, _) = host_and_guest(&server, RecordingAccess::Hosts).await;
     let zero = Instant::now();
     let host_client = Client::connect(&host, zero, tone(440.0), 60).await;
     let guest_client = Client::connect(&guest, zero, tone(1000.0), 200).await;
@@ -262,24 +272,23 @@ async fn whoever_comes_back_goes_on_in_the_same_file() {
     // The page is reloaded.
     guest_client.leave().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let path = format!("/api/rooms/{}/rejoin", guest.room_id);
-    let back: JoinResponse = server.json(Method::POST, &path, Some(&guest), None).await;
+    let back = server.rejoin(&guest).await;
     let mut lost_client = Client::connect(&back, zero, tone(1000.0), 200).await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     // The connection is lost, and the media server has not noticed when the person is back.
-    let again: JoinResponse = server.json(Method::POST, &path, Some(&guest), None).await;
+    let again = server.rejoin(&guest).await;
     let guest_client = Client::connect(&again, zero, tone(1000.0), 200).await;
     lost_client.wait_until_disconnected().await;
+    // For a moment the old one is gone and the new one is not there yet.
+    host_client.until_people(1).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     let people = host_client.room.remote_participants().len();
     assert_eq!(people, 1, "the guest is there once");
-    tokio::time::sleep(Duration::from_secs(4)).await;
 
     // A change of the setting is told to everybody while the recording goes on.
     let path = format!("/api/rooms/{}/recording-access", host.room_id);
     let body = json!({"recording_access": "everyone"});
-    let _: RecordingAccessSetting = server
-        .json(Method::PUT, &path, Some(&host), Some(body))
-        .await;
+    let _: RecordingAccessSetting = server.json(Method::PUT, &path, &host, Some(body)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let told = RoomMetadata::from_json(&guest_client.room.metadata()).unwrap();
     assert_eq!(told.recording_access, RecordingAccess::Everyone);
@@ -324,35 +333,21 @@ async fn records_a_meeting_on_the_local_stack() {
     tracing_subscriber::fmt()
         .with_env_filter("clowdermeet_server=info,clowdermeet_recorder=info")
         .init();
-    let stack = Stack::new();
+    let stack = Stack::new().await;
     let livekit = &stack.livekit;
     let watched = Arc::new(Watched {
         livekit: livekit.clone(),
         webhooks: Mutex::default(),
+        clock: AtomicUsize::new(0),
     });
     let server = stack.serve(&var("SERVER_ADDR"), watched.clone()).await;
 
-    let created: CreateRoomResponse = server
-        .json(
-            Method::POST,
-            "/api/rooms",
-            None,
-            Some(json!({
-                "title": "Live test", "host_name": "Hana", "co_host_names": [],
-                "recording_access": "everyone",
-            })),
-        )
-        .await;
-    let invites = created.invites;
-    let host = server.join(&invites.host.token, "Hana").await;
-    let guest = server.join(&invites.guest.token, "Gus").await;
+    let (host, guest, invite) = host_and_guest(&server, RecordingAccess::Everyone).await;
 
     // Nobody is connected yet.
     let path = format!("/api/rooms/{}/recording", host.room_id);
     let body = json!({"mode": "audio"});
-    let (status, _) = server
-        .call(Method::PUT, &path, Some(&host), Some(body))
-        .await;
+    let (status, _) = server.call(Method::PUT, &path, &host, Some(body)).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     let zero = Instant::now();
@@ -398,7 +393,7 @@ async fn records_a_meeting_on_the_local_stack() {
     tokio::time::sleep(Duration::from_secs(4)).await;
 
     // Joining again must not wipe the metadata that is there.
-    let late = server.join(&invites.guest.token, "Lou").await;
+    let late = server.join(&invite, "参加者C", None).await;
     assert_eq!(late.recording, state);
     let asked = Instant::now();
     let upgraded = server.record(&host, "video").await;
@@ -431,7 +426,7 @@ async fn records_a_meeting_on_the_local_stack() {
     let directory = stack.recordings_dir.join(&recording.id.0);
     for file in &recording.files {
         let path = format!("/api/recordings/{}/files/{}", recording.id, file.name);
-        let (status, bytes) = server.call(Method::GET, &path, Some(&guest), None).await;
+        let (status, bytes) = server.call(Method::GET, &path, &guest, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes.len() as u64, file.size_bytes);
         match file.kind {
@@ -473,7 +468,7 @@ async fn records_a_meeting_on_the_local_stack() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let host_client = Client::connect(&host, zero, tone(440.0), 60).await;
     tokio::time::sleep(Duration::from_secs(12)).await;
-    let after_reload = server.join(&invites.guest.token, "Gus").await.recording;
+    let after_reload = server.join(&invite, "参加者B", None).await.joined.recording;
     println!("after a 3 s absence of everyone: {after_reload:?}");
     assert!(after_reload.is_active(), "{after_reload:?}");
 
@@ -514,9 +509,13 @@ async fn records_a_meeting_on_the_local_stack() {
         .map(|file| (&file.name, file.size_bytes))
         .collect();
     println!("last recording: {names:?}");
-    let state = server.join(&invites.guest.token, "Gus").await.recording;
+    let state = server.join(&invite, "参加者B", None).await.joined.recording;
     println!("state afterwards: {state:?}");
 
+    // Its page is one of ours, and the server does not take it for a foreign one.
+    let asked = watched.clock.load(SeqCst);
+    println!("the page that Egress records asked for the time {asked} times");
+    assert!(asked > 10);
     let webhooks = watched.webhooks.lock().unwrap().clone();
     assert!(webhooks.iter().all(Result::is_ok), "{webhooks:?}");
     for wanted in ["participant_joined", "participant_left", "egress_ended"] {
@@ -531,4 +530,325 @@ async fn records_a_meeting_on_the_local_stack() {
     for recording in server.recordings(&host).await {
         std::fs::remove_dir_all(stack.recordings_dir.join(recording.id.0)).unwrap();
     }
+}
+
+/// The labels that both see next to one of them. A change of the rules arrives there within a few seconds.
+async fn both_see(role: Role, person: &InCall, own: &Client, other: &Client) {
+    let sees =
+        || own.own_role() == Some(role) && other.role_of(&person.participant_id) == Some(role);
+    let what = format!("{role:?}");
+    support::live::until(&what, sees).await;
+}
+
+/// Whether LiveKit lets nobody in with this token.
+async fn is_refused(url: &str, token: &str) -> bool {
+    match Room::connect(url, token, RoomOptions::default()).await {
+        Ok((room, _events)) => {
+            let _ = room.close().await;
+            false
+        }
+        Err(error) => {
+            println!("refused: {error}");
+            true
+        }
+    }
+}
+
+async fn set_invited(server: &Server, host: &InCall, person: &Somebody, co_host: Option<bool>) {
+    let path = format!("/api/rooms/{}/invited/{}", host.room_id, person.id());
+    let _: Meeting = match co_host {
+        Some(co_host) => {
+            let mark = Some(json!({ "co_host": co_host }));
+            server.json(Method::PUT, &path, host, mark).await
+        }
+        None => server.json(Method::DELETE, &path, host, None).await,
+    };
+}
+
+async fn new_link(server: &Server, who: &InCall) {
+    let path = format!("/api/rooms/{}/invite", who.room_id);
+    let _: Meeting = server.json(Method::POST, &path, who, None).await;
+}
+
+async fn take_out(server: &Server, host: &InCall, person: &InCall) {
+    let path = format!("/api/rooms/{}/removals", host.room_id);
+    let body = json!({"participant_id": person.participant_id, "guest_entry": null});
+    let _: Meeting = server.json(Method::POST, &path, host, Some(body)).await;
+}
+
+/// The finished audio of a recording: the file of one participant, and what the manifest says about it.
+async fn audio_of(
+    stack: &Stack,
+    server: &Server,
+    host: &InCall,
+    person: &InCall,
+) -> (Vec<i16>, usize) {
+    let recording = server.recordings(host).await.remove(0);
+    let folder = stack.recordings_dir.join(&recording.id.0);
+    let manifest = std::fs::read(folder.join("manifest.json")).unwrap();
+    let manifest: RecordingManifest = serde_json::from_slice(&manifest).unwrap();
+    let mut tracks = manifest.participants.iter();
+    let track = tracks.find(|track| track.participant_id == person.participant_id);
+    let track = track.expect("they have a file");
+    println!(
+        "{} files, gaps: {:?}",
+        manifest.participants.len(),
+        track.gaps
+    );
+    let sound = read_wav(&folder.join(&track.file));
+    std::fs::remove_dir_all(folder).unwrap();
+    (sound, manifest.participants.len())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/with-stack.sh"]
+async fn a_new_role_shows_without_a_new_connection() {
+    let stack = Stack::new().await;
+    // LiveKit does not find this address with its webhooks, so all of this works without them.
+    let server = stack.serve("127.0.0.1:0", stack.livekit.clone()).await;
+    let (host, mut person, _) = host_and_guest(&server, RecordingAccess::Hosts).await;
+    let account = server.account("参加者B").await;
+    set_invited(&server, &host, &account, Some(true)).await;
+    let zero = Instant::now();
+    let mut host_client = Client::connect(&host, zero, tone(440.0), 60).await;
+    let mut client = Client::connect(&person, zero, tone(1000.0), 200).await;
+    both_see(Role::Guest, &person, &client, &host_client).await;
+    server.record(&host, "audio").await;
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // They log in, and the page asks for the same place again.
+    person.account = Some(account.clone());
+    let back = server.rejoin(&person).await;
+    assert_eq!(
+        (back.role, &back.participant_id),
+        (Role::CoHost, &person.participant_id)
+    );
+    let asked = Instant::now();
+    both_see(Role::CoHost, &person, &client, &host_client).await;
+    println!("a co-host after {:?}", asked.elapsed());
+    set_invited(&server, &host, &account, Some(false)).await;
+    both_see(Role::Invited, &person, &client, &host_client).await;
+    set_invited(&server, &host, &account, None).await;
+    both_see(Role::Guest, &person, &client, &host_client).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!client.was_disturbed() && !host_client.was_disturbed());
+
+    let recorded = started.elapsed().as_secs_f64();
+    server.stop(&host).await;
+    let (sound, files) = audio_of(&stack, &server, &host, &person).await;
+    assert_eq!(files, 2, "they have one file");
+    let mut from = 1.0;
+    while from + 1.0 < recorded - 1.0 {
+        assert!(
+            hears(&sound, 1000.0, from..from + 1.0),
+            "silent after {from} s"
+        );
+        from += 1.0;
+    }
+
+    // The token with which they come back by themselves is older than some of this.
+    let reconnected = client
+        .room
+        .simulate_scenario(SimulateScenario::FullReconnect)
+        .await;
+    reconnected.unwrap();
+    client.wait_until_reconnected().await;
+    both_see(Role::Guest, &person, &client, &host_client).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    both_see(Role::Guest, &person, &client, &host_client).await;
+    client.leave().await;
+    host_client.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/with-stack.sh"]
+async fn a_role_from_an_old_token_does_not_last() {
+    let stack = Stack::new().await;
+    // Without webhooks, as if they were lost.
+    let server = stack.serve("127.0.0.1:0", stack.livekit.clone()).await;
+    let (host, _, invite) = host_and_guest(&server, RecordingAccess::Hosts).await;
+    let account = server.account("参加者B").await;
+    set_invited(&server, &host, &account, Some(true)).await;
+    let person = server.join(&invite, "参加者B", Some(&account)).await;
+    assert_eq!(person.role, Role::CoHost);
+    set_invited(&server, &host, &account, None).await;
+    let zero = Instant::now();
+    let host_client = Client::connect(&host, zero, tone(440.0), 60).await;
+    let client = Client::connect(&person, zero, tone(1000.0), 200).await;
+    println!("shown at first: {:?}", client.own_role());
+    let asked = Instant::now();
+    both_see(Role::Guest, &person, &client, &host_client).await;
+    println!("corrected after {:?}", asked.elapsed());
+    assert!(asked.elapsed() < Duration::from_secs(8));
+    client.leave().await;
+    host_client.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/with-stack.sh"]
+async fn a_new_link_ends_the_tokens_of_guests_who_are_not_there() {
+    let stack = Stack::new().await;
+    let server = stack.serve("127.0.0.1:0", stack.livekit.clone()).await;
+    let (host, left, invite) = host_and_guest(&server, RecordingAccess::Hosts).await;
+    let never_connected = server.join(&invite, "参加者C", None).await;
+    let inside = server.join(&invite, "参加者D", None).await;
+    let account = server.account("参加者E").await;
+    set_invited(&server, &host, &account, Some(true)).await;
+    let co_host = server.join(&invite, "参加者E", Some(&account)).await;
+    let zero = Instant::now();
+    let host_client = Client::connect(&host, zero, tone(440.0), 60).await;
+    let inside_client = Client::connect(&inside, zero, tone(700.0), 90).await;
+    let client = Client::connect(&left, zero, tone(1000.0), 200).await;
+    // LiveKit gives everybody who connects a fresh one.
+    let fresh = client.room.token();
+    assert_ne!(fresh, left.livekit_token.0);
+    client.leave().await;
+    let co_host_client = Client::connect(&co_host, zero, tone(1300.0), 130).await;
+    co_host_client.leave().await;
+    host_client.until_people(1).await;
+
+    new_link(&server, &host).await;
+    // Nobody waits for LiveKit there.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let url = &left.livekit_url;
+    for (what, token) in [
+        ("of somebody who has left", &left.livekit_token.0),
+        ("the fresh one of the same person", &fresh),
+        (
+            "of somebody who never connected",
+            &never_connected.livekit_token.0,
+        ),
+    ] {
+        assert!(is_refused(url, token).await, "the token {what} works");
+    }
+    assert_eq!(host_client.room.remote_participants().len(), 1);
+
+    // The co-host was away at that moment, and comes back with the token from before.
+    let co_host_client = Client::connect(&co_host, zero, tone(1300.0), 130).await;
+    host_client.until_people(2).await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    both_see(Role::CoHost, &co_host, &co_host_client, &host_client).await;
+    for client in [&co_host_client, &inside_client] {
+        assert_eq!(client.room.connection_state(), ConnectionState::Connected);
+    }
+    for client in [co_host_client, inside_client, host_client] {
+        client.leave().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/with-stack.sh"]
+async fn whoever_is_taken_out_does_not_come_back() {
+    let stack = Stack::new().await;
+    let server = stack.serve("127.0.0.1:0", stack.livekit.clone()).await;
+    let (host, guest, invite) = host_and_guest(&server, RecordingAccess::Hosts).await;
+    let zero = Instant::now();
+    let host_client = Client::connect(&host, zero, tone(440.0), 60).await;
+    let mut client = Client::connect(&guest, zero, tone(1000.0), 200).await;
+    server.record(&host, "audio").await;
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let fresh = client.room.token();
+    let asked = Instant::now();
+    take_out(&server, &host, &guest).await;
+    assert_eq!(
+        client.wait_until_disconnected().await,
+        DisconnectReason::ParticipantRemoved
+    );
+    host_client.until_people(0).await;
+    let out = started.elapsed().as_secs_f64();
+    println!("out for both after {:?}", asked.elapsed());
+    for token in [&guest.livekit_token.0, &fresh] {
+        assert!(is_refused(&guest.livekit_url, token).await);
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        server
+            .join(&invite, "参加者C", None)
+            .await
+            .recording
+            .is_active()
+    );
+    server.stop(&host).await;
+    let (sound, _) = audio_of(&stack, &server, &host, &guest).await;
+    assert!(hears(&sound, 1000.0, 1.0..out - 1.0));
+    let after = &sound[((out + 1.0) * 48_000.0) as usize..];
+    assert!(
+        after.len() > 48_000 && after.iter().all(|&sample| sample == 0),
+        "still recorded"
+    );
+
+    // Somebody who has just lost the connection.
+    let second = server.join(&invite, "参加者D", None).await;
+    let client = Client::connect(&second, zero, tone(1000.0), 200).await;
+    host_client.until_people(1).await;
+    let fresh = client.room.token();
+    client.leave().await;
+    host_client.until_people(0).await;
+    take_out(&server, &host, &second).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for token in [&second.livekit_token.0, &fresh] {
+        assert!(is_refused(&second.livekit_url, token).await);
+    }
+    assert_eq!(host_client.room.remote_participants().len(), 0);
+    host_client.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/with-stack.sh"]
+async fn whoever_asks_is_nowhere_before_being_let_in() {
+    let stack = Stack::new().await;
+    let server = stack.serve("127.0.0.1:0", stack.livekit.clone()).await;
+    let host = server.account("参加者A").await;
+    let (meeting, invite) = server.create(&host, RecordingAccess::Hosts, &[]).await;
+    let room = meeting.room_id;
+    let path = format!("/api/rooms/{room}/guest-entry");
+    let body = json!({"guest_entry": "ask"});
+    let _: Meeting = server.json(Method::PUT, &path, &host, Some(body)).await;
+    let has_room = async || {
+        let rooms = stack.livekit.rooms().await.unwrap();
+        rooms.iter().any(|(id, _)| *id == room)
+    };
+
+    let door = format!("/api/invites/{}/requests", invite.0);
+    let body = json!({"display_name": "参加者B"});
+    let asked: EntryRequestCreated = server.json(Method::POST, &door, (), Some(body)).await;
+    let check = async || -> EntryAnswer {
+        let body = json!({ "request": asked.request });
+        let path = format!("{door}/check");
+        server.json(Method::POST, &path, (), Some(body)).await
+    };
+    assert_eq!(check().await, EntryAnswer::Waiting);
+    let requests = format!("/api/rooms/{room}/requests");
+    let list: EntryRequestList = server.json(Method::GET, &requests, &host, None).await;
+    let body = json!({"requests": [list.requests[0].id], "let_in": true});
+    let path = format!("{requests}/answer");
+    let _: EntryRequestList = server.json(Method::POST, &path, &host, Some(body)).await;
+    assert!(matches!(check().await, EntryAnswer::LetIn { .. }));
+    assert!(!has_room().await);
+
+    let path = format!("/api/invites/{}/join", invite.0);
+    let body = json!({"display_name": "another name", "request": asked.request});
+    let joined = server
+        .json(Method::POST, &path, Caller::default(), Some(body))
+        .await;
+    let guest = InCall {
+        account: None,
+        joined,
+    };
+    assert!(has_room().await);
+    let zero = Instant::now();
+    let client = Client::connect(&guest, zero, tone(1000.0), 200).await;
+    assert_eq!(client.room.local_participant().name(), "参加者B");
+    assert_eq!(client.metadata().guest_entry, GuestEntry::Ask);
+
+    // Guest entry changes, and everybody in the call sees it.
+    let path = format!("/api/rooms/{room}/guest-entry");
+    let body = json!({"guest_entry": "closed"});
+    let _: Meeting = server.json(Method::PUT, &path, &host, Some(body)).await;
+    let is_closed = || client.metadata().guest_entry == GuestEntry::Closed;
+    support::live::until("closed", is_closed).await;
+    client.leave().await;
 }

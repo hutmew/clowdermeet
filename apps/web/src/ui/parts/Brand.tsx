@@ -4,7 +4,7 @@ export function Brand({ newTab }: { newTab?: boolean }) {
     <a
       href="/"
       className="brand"
-      aria-label="clowdermeet  ミーティングを作成"
+      aria-label="clowdermeet  ホーム"
       {...(newTab && { target: "_blank", rel: "noreferrer" })}
     >
       <svg

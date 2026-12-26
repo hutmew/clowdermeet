@@ -1,9 +1,7 @@
 //! The bar with the controls under the pictures.
 
-use std::rc::Rc;
-
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Div, Role, TestSupportExt as _, Window, div, px};
+use gpui_kit::{Context, Div, Role, TestSupportExt as _, Window, div, px};
 
 use super::RoomView;
 use super::panel::Panel;
@@ -16,6 +14,7 @@ use crate::ui::popup::{Choice, menu};
 use crate::ui::role_name;
 use crate::ui::space::Space;
 use crate::ui::theme::{self, Type, Typed as _};
+use crate::ui::words::{SETTINGS, login::LOG_IN};
 
 /// The measures of the bar in a window of this size.
 #[derive(Clone, Copy)]
@@ -129,9 +128,13 @@ impl RoomView {
                 )
                 .child(
                     div()
+                        .id("own-role")
+                        .role(Role::Label)
+                        .aria_label(role_name(self.role()))
+                        .test_support()
                         .typed(Type::new(11., 400., 1.6))
                         .text_color(theme::QUIET)
-                        .child(role_name(self.role)),
+                        .child(role_name(self.role())),
                 ),
         )
     }
@@ -164,23 +167,14 @@ impl RoomView {
             let size = if space.is_narrow() { 11. } else { 12. };
             button.child(div().typed(Type::new(size, 550., 1.4)).child(count))
         })
+        .when(self.has_requests(), |button| button.child(Self::dot()))
         .on_click(cx.listener(|this, _, window, cx| this.toggle_people(window, cx)));
         let written = self.assistant.as_ref().map(|assistant| {
             let is_open = matches!(panel, Some(Panel::Notes | Panel::Transcript));
             let wants_to_speak = panel.is_none() && matches!(assistant.voice, Voice::Hand { .. });
             control("notes", Icon::Note, "AI ノートと発言録", is_open)
                 .track_focus(&self.focus.notes)
-                .when(wants_to_speak, |button| {
-                    button.child(
-                        div()
-                            .absolute()
-                            .top(px(7.))
-                            .right(px(7.))
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(theme::ACCENT),
-                    )
-                })
+                .when(wants_to_speak, |button| button.child(Self::dot()))
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_notes(window, cx)))
         });
         let captions = self
@@ -258,45 +252,68 @@ impl RoomView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let room = cx.entity();
-        let choice = |id, icon, name: &'static str, act: fn(&mut Self, &mut Context<Self>)| {
+        type Act = fn(&mut RoomView, &mut Window, &mut Context<RoomView>);
+        let choice = |id: &'static str, icon: Icon, name: &'static str, act: Act| {
             let room = room.clone();
-            Choice {
-                id,
-                icon,
-                name: name.into(),
-                chosen: None,
-                choose: Rc::new(move |_: &mut Window, cx: &mut App| {
-                    room.update(cx, act);
-                }),
-            }
+            Choice::new(id, icon, name, move |window, cx| {
+                room.update(cx, |room, cx| act(room, window, cx));
+            })
         };
         let captions = self.assistant.as_ref().map(|_| {
             let name = match self.look().captions {
                 true => "字幕をオフ",
                 false => "字幕をオン",
             };
-            choice("more-captions", Icon::Captions, name, Self::toggle_captions)
+            choice("more-captions", Icon::Captions, name, |room, _, cx| {
+                room.toggle_captions(cx);
+            })
         });
-        let layout = choice("more-layout", Icon::Grid, "レイアウト", |room, cx| {
-            room.choosing_layout = true;
-            cx.notify();
-        });
-        let full_screen = Choice {
-            choose: Rc::new(|window: &mut Window, _: &mut App| window.toggle_fullscreen()),
-            ..choice(
-                "more-full-screen",
-                Icon::FullScreen,
-                "全画面表示",
-                |_, _| {},
+        let layout = choice(
+            "more-layout",
+            Icon::Grid,
+            "レイアウト",
+            |room, _, cx| {
+                room.choosing_layout = true;
+                cx.notify();
+            },
+        );
+        let full_screen = choice(
+            "more-full-screen",
+            Icon::FullScreen,
+            "全画面表示",
+            |_, window, _| window.toggle_fullscreen(),
+        );
+        let role = self.role();
+        let settings = role.can_manage_entry().then(|| {
+            choice(
+                "more-settings",
+                Icon::Settings,
+                SETTINGS,
+                |room, window, cx| {
+                    room.open_settings(window, cx);
+                },
             )
-        };
+        });
+        // Without an encrypted way to the server there is nothing to press.
+        let can_log_in = self.login.read(cx).is_offered();
+        let is_guest = role == clowdermeet_protocol::Role::Guest;
+        let log_in = (is_guest && can_log_in).then(|| {
+            choice("more-login", Icon::People, LOG_IN, |room, window, cx| {
+                room.open_login(window, cx);
+            })
+        });
         let button = Button::new("more", "その他の操作", CONTROL).tip();
         menu(
             "more-menu",
             sizes.dress(button, Icon::More),
             true,
             None,
-            captions.into_iter().chain([layout, full_screen]).collect(),
+            captions
+                .into_iter()
+                .chain([layout, full_screen])
+                .chain(settings)
+                .chain(log_in)
+                .collect(),
             space,
         )
     }

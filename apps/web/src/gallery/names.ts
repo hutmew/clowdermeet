@@ -3,9 +3,6 @@ export const names: Record<string, string[]> = {
   create: [
     "create", "create-empty", "create-full", "create-error", "create-full-scrolled", "create-added", "create-narrow",
   ],
-  invites: [
-    "invites", "invites-none", "invites-copied", "invites-narrow",
-  ],
   prejoin: [
     "prejoin", "prejoin-guest", "prejoin-co", "prejoin-camera", "prejoin-denied", "prejoin-loading",
     "prejoin-invalid", "prejoin-error", "prejoin-devices", "prejoin-narrow", "prejoin-guest-narrow",

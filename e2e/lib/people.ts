@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createInterface, type Interface } from "node:readline";
 import type { ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { join } from "node:path";
 import type * as Playwright from "@playwright/test";
@@ -23,7 +24,7 @@ import {
   type Look,
   type Signal,
 } from "./signal.ts";
-import { desktopProgram, root, run, sleep, type Stack } from "./stack.ts";
+import { desktopProgram, root, run, sleep, until, type Stack } from "./stack.ts";
 
 const web = createRequire(new URL("../../apps/web/package.json", import.meta.url));
 export const { chromium } = web("@playwright/test") as typeof Playwright;
@@ -37,7 +38,16 @@ export const quiet = [
 /** What the desktop client sends. It has no camera. */
 export const desktopHertz = 440;
 
-export const roleNames = { host: "ホスト", co_host: "共同ホスト", guest: "ゲスト" };
+export const roleNames = { host: "ホスト", co_host: "共同ホスト", invited: "招待メンバー", guest: "ゲスト" };
+
+/** What somebody types to log in. */
+export type Login = { email: string; password: string };
+
+/** Every run has passwords of its own. */
+export const newLogin = (who: string): Login => ({
+  email: `${who}@example.com`,
+  password: randomBytes(16).toString("hex"),
+});
 
 /** What a notice says, without the words on its buttons. Empty if there is no notice. */
 export function wordsOf(notice: Element | null): string {
@@ -118,6 +128,45 @@ export class WebPerson implements Signal {
     this.use(page);
   }
 
+  private async isHome() {
+    await this.page.getByRole("heading", { name: "ホーム", exact: true }).waitFor();
+  }
+
+  /** On the page that a password link opens. Whoever has set a password there is logged in. */
+  async setPassword(link: string, { password }: Login) {
+    await this.page.goto(link);
+    await this.page.getByLabel("新しいパスワード", { exact: true }).fill(password);
+    await this.press("設定してログイン");
+    await this.isHome();
+  }
+
+  /** On the first page. */
+  async logIn({ email, password }: Login) {
+    await this.page.goto("/");
+    await this.page.getByLabel("メールアドレス").fill(email);
+    await this.page.getByLabel("パスワード", { exact: true }).fill(password);
+    await this.press("ログイン");
+    await this.isHome();
+  }
+
+  /** In the settings of the own account. The very first one is called what its address begins with. */
+  async nameAccount() {
+    await this.page.goto("/settings");
+    await this.page.getByLabel("名前", { exact: true }).fill(this.name);
+    await this.press("保存する");
+    await this.page.getByText("名前を変更しました。").waitFor();
+  }
+
+  /** As the administrator. Returns the link with which that person sets their password. */
+  async makeAccount(name: string, { email }: Login): Promise<string> {
+    await this.page.goto("/accounts");
+    await this.page.getByLabel("メールアドレス").fill(email);
+    await this.page.getByLabel("名前", { exact: true }).fill(name);
+    await this.press("作成してリンクを発行");
+    const link = this.page.getByRole("textbox", { name: `${name}さんのパスワード設定用リンク`, exact: true });
+    return link.inputValue();
+  }
+
   async join(link: string) {
     await this.page.goto(link);
     await this.enter();
@@ -125,15 +174,33 @@ export class WebPerson implements Signal {
 
   /** From the page that asks for the name. */
   async enter() {
-    await this.page.getByLabel("表示名").fill(this.name);
-    await this.page.getByRole("button", { name: "カメラをオン" }).click();
+    await this.getReady();
     await this.page.getByRole("button", { name: /参加(する)?$/ }).click();
-    await this.page.getByRole("button", { name: "退出" }).waitFor();
+    await this.isInside();
+  }
+
+  /** Where guests cannot simply come in. Returns when the request is on its way, and the page goes on by itself. */
+  async ask(link: string) {
+    await this.page.goto(link);
+    await this.getReady();
+    await this.press("参加をリクエスト");
+    await this.page.getByText(/^参加をリクエストしました。/).waitFor();
+  }
+
+  private async getReady() {
+    await this.page.getByLabel("表示名").fill(this.name);
+    await this.press("カメラをオン");
+  }
+
+  /** Waits until they are in the call. */
+  async isInside() {
+    await this.page.getByRole("button", { name: "退出", exact: true }).waitFor();
   }
 
   /** Returns when the button was pressed. */
   async leave(): Promise<number> {
-    const pressed = await this.page.getByRole("button", { name: "退出" }).evaluate((button: HTMLButtonElement) => {
+    const button = this.page.getByRole("button", { name: "退出", exact: true });
+    const pressed = await button.evaluate((button: HTMLButtonElement) => {
       button.click();
       return Date.now();
     });
@@ -224,13 +291,18 @@ export class WebPerson implements Signal {
   private async openPeople() {
     const button = this.page.getByRole("button", { name: /^参加者 \d+$/ });
     if ((await button.getAttribute("aria-expanded")) === "false") await button.click();
-    await this.panel.getByRole("list").waitFor();
+    await this.listOfPeople.waitFor();
+  }
+
+  /** Those who are in the call, and not those who ask to come in. */
+  private get listOfPeople(): Playwright.Locator {
+    return this.panel.getByRole("region", { name: /^参加者\s/ });
   }
 
   /** Name and role of each line in the list of participants, which has the person first. */
   async peopleListed(): Promise<{ name: string; role: string }[]> {
     await this.openPeople();
-    return this.panel.getByRole("listitem").evaluateAll((lines) =>
+    return this.listOfPeople.getByRole("listitem").evaluateAll((lines) =>
       lines.map((line) => ({
         name: line.querySelector(".name")!.textContent!.replace("（あなた）", ""),
         // What is wrong with somebody's microphone stands behind it.
@@ -242,6 +314,53 @@ export class WebPerson implements Signal {
   /** The role of everybody in the list of participants. */
   async people(): Promise<Record<string, string>> {
     return Object.fromEntries((await this.peopleListed()).map(({ name, role }) => [name, role]));
+  }
+
+  /** The names of those who ask to come in, for host and co-hosts. */
+  async whoAsks(): Promise<string[]> {
+    await this.openPeople();
+    return this.panel.getByRole("region", { name: "参加のリクエスト" }).locator(".name").allInnerTexts();
+  }
+
+  /** Waits until somebody of this name asks to come in, and lets them. */
+  async letIn(name: string) {
+    await this.openPeople();
+    await this.press(`${name}さんの参加を許可`);
+  }
+
+  /** Returns the moment right before it was confirmed. Until then the person was there. */
+  async takeOut(name: string): Promise<number> {
+    await this.openPeople();
+    await this.press(`${name}さんを退出させる`);
+    const question = this.page.getByRole("dialog");
+    const confirm = question.getByRole("button", { name: "退出させる", exact: true });
+    await confirm.waitFor();
+    const before = Date.now();
+    await confirm.click();
+    await question.waitFor({ state: "hidden" });
+    return before;
+  }
+
+  /** In the settings of the meeting during the call, where every change is saved at once. */
+  private async changeSettings(change: (dialog: Playwright.Locator) => Promise<unknown>) {
+    await this.press("その他の操作");
+    await this.page.getByRole("menuitem", { name: "ミーティングの設定" }).click();
+    const dialog = this.page.getByRole("dialog");
+    const saved = this.page.waitForResponse((response) => response.request().method() === "PUT");
+    await Promise.all([saved, change(dialog)]);
+    assert.equal((await saved).status(), 200);
+    await dialog.getByRole("button", { name: "完了" }).click();
+  }
+
+  chooseGuestEntry(choice: "許可" | "リクエスト" | "拒否") {
+    return this.changeSettings((dialog) => dialog.getByRole("radio", { name: choice, exact: true }).check());
+  }
+
+  /** For somebody on the list of the invited. */
+  markAsCoHost(name: string, marked: boolean) {
+    return this.changeSettings((dialog) =>
+      dialog.getByRole("checkbox", { name: `${name}さん：共同ホスト` }).setChecked(marked),
+    );
   }
 
   get recordingList(): Playwright.Locator {
@@ -363,7 +482,7 @@ type Box = { x: number; y: number; width: number; height: number };
 type DriverReply = {
   ok: boolean;
   error?: string;
-  elements?: { label: string | null; bounds: Box }[];
+  elements?: { label: string | null; bounds: Box; disabled: boolean }[];
   /** Of a screenshot, in pixels, and how many of them the window has for each of its own points. */
   width?: number;
   height?: number;
@@ -379,7 +498,10 @@ export class DesktopPerson {
   private pictures = 0;
   private readonly log: string[] = [];
 
-  /** With `join` it enters at once, otherwise it stays on the page that asks for the name. */
+  /**
+   * With `join` it enters at once, or asks and waits where a guest has to. Otherwise it stays on the page that asks
+   * for the name.
+   */
   constructor(stack: Stack, name: string, link: string, join: boolean) {
     [this.stack, this.name] = [stack, name];
     const options = ["--server", stack.api, "--name", name, "--audio", "synthetic", "--background"];
@@ -542,6 +664,52 @@ export class DesktopPerson {
     const { ok, error } = await this.ask(`click id:${id}`);
     if (!ok) throw new Error(`${id}: ${error}`);
     return Date.now();
+  }
+
+  /** The same for a button that is not there yet, or cannot be pressed yet. */
+  async pressOnce(id: string) {
+    await until(`${this.name} to have the button ${id}`, async () => {
+      const { elements } = await this.ask(`find id:${id}`);
+      return elements?.[0] && !elements[0].disabled;
+    });
+    await this.press(id);
+  }
+
+  /** Puts this into the field that has the focus, in place of what is there. */
+  async type(text: string) {
+    for (const command of ["key secondary-a", `type ${text}`]) {
+      const { ok, error } = await this.ask(command);
+      if (!ok) throw new Error(`${command}: ${error}`);
+    }
+  }
+
+  /** What the app has written about this since `mark`. With --background it opens no browser and copies nothing. */
+  private told(what: "login page" | "copied", mark: number): Promise<string> {
+    return until(`${this.name} to tell the ${what}`, () => this.lines(new RegExp(`^${what}: `), mark)[0]?.split(": ")[1]);
+  }
+
+  /** With the account of whoever is logged in in this browser, before the call or during it. */
+  async logIn({ page }: WebPerson) {
+    const mark = this.mark();
+    if (await this.shows("leave")) {
+      await this.press("more");
+      await this.press("more-login");
+    } else {
+      await this.press("login");
+    }
+    const tab = await page.context().newPage();
+    await tab.goto(await this.told("login page", mark));
+    await tab.getByRole("button", { name: "許可する", exact: true }).click();
+    // The app itself answers with this page.
+    await tab.getByText("ログインしました。アプリに戻ってください。").waitFor();
+    await tab.close();
+  }
+
+  /** The link that a button copies. */
+  async copy(id: string): Promise<string> {
+    const mark = this.mark();
+    await this.pressOnce(id);
+    return this.told("copied", mark);
   }
 
   async quit() {

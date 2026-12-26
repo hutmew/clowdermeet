@@ -67,6 +67,38 @@ export function useLostFocus(element: RefObject<HTMLElement | null>, then: () =>
   );
 }
 
+/** What somebody can go on with in this part of the page. */
+const controlsIn = (part: Element) =>
+  [...part.querySelectorAll<HTMLElement>("a[href], button:enabled, input:enabled, select:enabled")];
+
+/**
+ * The same for a row that goes out of its list. The focus then is on the same control of the row that has come into its
+ * place, or else of the one before. `otherwise` is for when no row has anything to press.
+ */
+export function useLostRow(row: RefObject<HTMLElement | null>, otherwise: () => void) {
+  const from = useRef<{ list: Element; place: number; control: number } | null>(null);
+  // Before the next one, which only acts later. By then the row does not know where it was.
+  useLayoutEffect(
+    () => () => {
+      const { current } = row;
+      const list = current?.parentElement;
+      if (!list) return;
+      const control = controlsIn(current).findIndex((one) => one === document.activeElement);
+      from.current = { list, place: [...list.children].indexOf(current), control };
+    },
+    [row],
+  );
+  useLostFocus(row, () => {
+    if (!from.current?.list.isConnected) return otherwise();
+    const { list, place, control } = from.current;
+    const rows = [...list.children].map(controlsIn);
+    const near = [...rows.slice(place), ...rows.slice(0, place).reverse()].find(({ length }) => length > 0);
+    const next = near?.[control] ?? near?.at(-1);
+    if (next) next.focus();
+    else otherwise();
+  });
+}
+
 /** How loud this microphone is, from 0 to 1. Nothing is played. */
 export function useLevel(microphone: MediaStreamTrack | null): number {
   const [level, setLevel] = useState(0);
@@ -100,6 +132,17 @@ export function useLevel(microphone: MediaStreamTrack | null): number {
     };
   }, [microphone]);
   return level;
+}
+
+/** Calls `then` when somebody looks at this page again. A browser hardly lets a hidden one do anything. */
+export function useSeenAgain(then: () => void) {
+  const latest = useRef(then);
+  latest.current = then;
+  useEffect(() => {
+    const seen = () => document.visibilityState === "visible" && latest.current();
+    document.addEventListener("visibilitychange", seen);
+    return () => document.removeEventListener("visibilitychange", seen);
+  }, []);
 }
 
 /**

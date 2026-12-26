@@ -1,6 +1,15 @@
 import { nothing, type GalleryViews } from "../../gallery/gallery";
+import { now, samples } from "../../gallery/samples";
+import type { EntryRequest, GuestEntry } from "../../generated/protocol";
+import type { Person } from "../../media";
+import { LoginDialog } from "../login/LoginView";
+import { actions as settingsActions, control, invited, longName, meeting } from "../meeting/sample";
 import { sampleFiles } from "../records/sample";
-import { ai, me, others, room, seenBy } from "./sample";
+import type { RoomViewProps } from "./room";
+import { roomNotices } from "./roomNotices";
+import { ai, me, others, person, room, seenBy } from "./sample";
+
+const { people } = samples;
 
 const listening = { ...ai, participant: { state: "listen" as const } };
 
@@ -10,8 +19,70 @@ const today = {
   records: sampleFiles(),
   access: { value: "hosts", onChange: nothing },
   guestLink: { onCopy: nothing, byHand: null },
+  settings: { onOpen: nothing, dialog: null },
+  remove: { onAsk: nothing, question: null },
 } as const;
 
+const asks = (i: number, display_name: string, account_name: string | null = null): EntryRequest => ({
+  id: String(i),
+  display_name,
+  account_name,
+  asked_at: now - 60_000 + i * 1000,
+});
+const three = [asks(0, people.E), asks(1, "企画の者です", people.F), asks(2, `${longName}と、その同僚の${longName}`)];
+const twenty = Array.from({ length: 20 }, (_, i) => asks(i, `参加者${i + 1}`, i % 5 === 2 ? `参加者${i + 1}` : null));
+
+/** With these waiting, and what the room says about them. */
+const asked = (list: EntryRequest[], closed = false): Partial<RoomViewProps> => ({
+  requests: { list, problem: null, onAnswer: nothing },
+  notices: closed
+    ? []
+    : roomNotices({
+        call: { status: { kind: "connected" }, audioBlocked: false, micProblem: null },
+        cameraProblem: null,
+        connectionClosed: false,
+        recording: { status: "idle" },
+        mayList: true,
+        requests: { count: list.length, onOpen: nothing, onClose: nothing },
+        problem: null,
+        onCloseConnection: nothing,
+        onStartAudio: nothing,
+        onRetryMicrophone: nothing,
+        onOnlyListen: nothing,
+        onRetryCamera: nothing,
+        onCloseCamera: nothing,
+        onCloseProblem: nothing,
+        onOpenRecords: nothing,
+      }),
+});
+
+const settings = (role: "host" | "co_host") => ({
+  onOpen: nothing,
+  dialog: {
+    onClose: nothing,
+    content: {
+      kind: "settings" as const,
+      meeting: meeting({ role }),
+      control: control({ invited: [invited(people.B, true), invited(people.G)] }),
+      actions: settingsActions,
+      problem: null,
+      newLink: null,
+    },
+  },
+});
+
+/** The question whether somebody is taken out. */
+const removing = (who: Person, guestEntry: GuestEntry) =>
+  room({
+    ...today,
+    look: { panel: "people" },
+    remove: {
+      onAsk: nothing,
+      question: { person: who, guestEntry, busy: false, problem: null, onConfirm: nothing, onCancel: nothing },
+    },
+  });
+const [guest, coHost] = [others[2]!, others[1]!];
+const member = person(2, people.G, "invited");
 export const views: GalleryViews = {
   room: { node: room() },
   "room-guest": { node: room(seenBy("guest")) },
@@ -40,5 +111,61 @@ export const views: GalleryViews = {
   "room-add": { addition: true, node: room({ ...today, look: { panel: null } }) },
   "room-people-add": { addition: true, node: room({ ...today, look: { panel: "people" } }) },
   "room-records-add": { addition: true, node: room({ ...today, look: { panel: "records" } }) },
+  "room-request-add": {
+    addition: true,
+    node: room({ ...today, ...asked(three.slice(0, 1)), look: { panel: null } }),
+  },
+  "room-requests-add": { addition: true, node: room({ ...today, ...asked(three), look: { panel: "people" } }) },
+  "room-requests-add-narrow": {
+    addition: true,
+    node: room({ ...today, ...asked(three), look: { panel: "people" } }),
+  },
+  "room-requests-full-add": {
+    addition: true,
+    node: room({ ...today, ...asked(twenty, true), look: { panel: "people" } }),
+  },
+  "room-settings-add": { addition: true, node: room({ ...today, settings: settings("host"), look: { panel: null } }) },
+  "room-settings-co-add": {
+    addition: true,
+    node: room({ ...today, ...seenBy("co_host"), settings: settings("co_host"), look: { panel: null } }),
+  },
+  "room-settings-add-narrow": { addition: true, node: room({ ...today, settings: settings("host") }) },
+  "room-settings-add-h600": {
+    addition: true,
+    node: room({ ...today, settings: settings("host"), look: { panel: null } }),
+  },
+  "room-remove-open-add": { addition: true, node: removing(guest, "open") },
+  "room-remove-ask-add": { addition: true, node: removing(guest, "ask") },
+  "room-remove-closed-add": { addition: true, node: removing(guest, "closed") },
+  "room-remove-invited-add": { addition: true, node: removing(coHost, "open") },
+  "room-login-add": {
+    addition: true,
+    node: (
+      <>
+        {room({ ai: null, ...seenBy("guest"), onLogin: nothing, look: { panel: null } })}
+        <LoginDialog
+          duringCall
+          form={{
+            email: "",
+            onEmail: nothing,
+            password: "",
+            onPassword: nothing,
+            busy: false,
+            problem: null,
+            onLogin: nothing,
+          }}
+          onClose={nothing}
+        />
+      </>
+    ),
+  },
+  "room-people-invited-add": {
+    addition: true,
+    node: room({ ...today, others: [...others, member], look: { panel: "people" } }),
+  },
+  "room-guest-menu-add": {
+    addition: true,
+    node: room({ ai: null, ...seenBy("guest"), onLogin: nothing, look: { panel: null, menu: "more" } }),
+  },
   "room-more-menu-add": { addition: true, node: room({ ...today, look: { panel: null, menu: "more" } }) },
 };

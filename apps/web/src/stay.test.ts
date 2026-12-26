@@ -1,12 +1,26 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { claim, forgetStay, readStay, remember, saveStay, wasAwayTooLong, type Stay } from "./stay";
+import {
+  claim,
+  forgetRequest,
+  forgetStay,
+  keepRequest,
+  readRequest,
+  readStay,
+  remember,
+  saveStay,
+  wasAwayTooLong,
+  type Asked,
+  type Stay,
+} from "./stay";
 
 const stay: Stay = {
   invite: "one",
   roomId: "r",
   participantId: "p",
   session: "s",
+  name: "参加者E",
   joinedAt: 1000,
+  hasBeenIn: true,
   microphone: true,
   camera: false,
   devices: { audioinput: "mic-1" },
@@ -62,6 +76,25 @@ test("a tab that is opened again after a long time does not come back", () => {
   expect(wasAwayTooLong()).toBe(true);
   forgetStay();
   expect(wasAwayTooLong()).toBe(false);
+});
+
+test("a request to come in is found again for its link, for as long as the server may have it", () => {
+  vi.useFakeTimers();
+  const { microphone, camera, devices } = stay;
+  const asked: Asked = { invite: "one", request: "q", name: "参加者E", askedAt: Date.now(), microphone, camera, devices };
+  expect(readRequest("one")).toBeNull();
+  keepRequest(asked);
+  expect(readRequest("one")).toEqual(asked);
+  expect(readRequest("two")).toBeNull();
+  // Nobody is a participant because of it.
+  expect(readStay("one")).toBeNull();
+  vi.advanceTimersByTime(59 * 60_000);
+  expect(readRequest("one")).toEqual(asked);
+  vi.advanceTimersByTime(60_000);
+  expect(readRequest("one")).toBeNull();
+  keepRequest({ ...asked, askedAt: Date.now() });
+  forgetRequest();
+  expect(readRequest("one")).toBeNull();
 });
 
 test("a participant that another page holds is not claimed, and one's own stays claimed", async () => {

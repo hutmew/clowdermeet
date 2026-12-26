@@ -1,0 +1,125 @@
+import type { FormEvent, ReactNode } from "react";
+import { loginText } from "../../logic/messages";
+import { pages } from "../../logic/pages";
+import { Button, SubmitButton } from "../parts/Button";
+import { Dialog } from "../parts/Dialog";
+import { Field, refuseBlank } from "../parts/Field";
+import { Icon } from "../parts/Icon";
+import { Landing } from "../parts/Landing";
+import { Notice } from "../parts/Notice";
+import { Outside } from "../parts/Outside";
+import { PasswordField } from "../parts/PasswordField";
+
+export type LoginFormProps = {
+  email: string;
+  onEmail: (email: string) => void;
+  password: string;
+  onPassword: (password: string) => void;
+  /** The answer is on its way. */
+  busy: boolean;
+  /** Why it did not work, from `apiMessage`. */
+  problem: string | null;
+  onLogin: () => void;
+};
+
+function LoginForm({ className, children, ...form }: LoginFormProps & { className: string; children: ReactNode }) {
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!form.busy && !refuseBlank(event.currentTarget)) form.onLogin();
+  }
+  return (
+    <form className={className} onSubmit={submit}>
+      <Field
+        label="メールアドレス"
+        type="email"
+        value={form.email}
+        onChange={(e) => form.onEmail(e.target.value)}
+        maxLength={254}
+        autoComplete="username"
+        required
+      />
+      <PasswordField
+        label="パスワード"
+        value={form.password}
+        onChange={form.onPassword}
+        autoComplete="current-password"
+      />
+      {form.problem && <Notice problem>{form.problem}</Notice>}
+      <SubmitButton busy={form.busy && "確認しています…"}>ログイン</SubmitButton>
+      {children}
+    </form>
+  );
+}
+
+/** Stands at `/` and in place of every other page that needs a login, at the same address. */
+export function LoginView(form: LoginFormProps) {
+  return (
+    <Outside
+      beside={
+        <a href={pages.link} className="row sm">
+          <Icon name="link" />
+          リンクで参加
+        </a>
+      }
+    >
+      <Landing icon="users" eyebrow="アカウント" title="ログイン">
+        <LoginForm className="fields" {...form}>
+          <div className="helper">
+            <p>{loginText.notNeeded}</p>
+            <p>{loginText.help}</p>
+          </div>
+        </LoginForm>
+      </Landing>
+    </Outside>
+  );
+}
+
+type DialogProps = {
+  /** Whoever opens it from the call reads that the call goes on. */
+  duringCall?: boolean;
+  onClose: () => void;
+} & (
+  | { form: LoginFormProps; stranger?: undefined }
+  /** Logged in, but this account is not invited to the meeting. */
+  | { form?: undefined; stranger: { name: string; onOtherAccount: () => void } }
+);
+
+/** The same over the page before a call, and over the call. */
+export function LoginDialog({ duringCall, onClose, form, stranger }: DialogProps) {
+  const connected = duringCall && <p>{loginText.duringCall}</p>;
+  if (stranger) {
+    return (
+      <Dialog
+        // Each is a dialog of its own, so that the focus goes into the one that has come.
+        key="stranger"
+        title="ログイン"
+        onClose={onClose}
+        foot={
+          <div className="flex">
+            <Button className="btn wide" onClick={stranger.onOtherAccount}>
+              別のアカウントでログイン
+            </Button>
+            <Button className="btn wide" onClick={onClose}>
+              閉じる
+            </Button>
+          </div>
+        }
+      >
+        <div className="said">
+          <p>{loginText.notInvited(stranger.name)}</p>
+          {connected}
+        </div>
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog key="form" title="ログイン" onClose={onClose}>
+      <LoginForm className="parts" {...form}>
+        <div className="helper">
+          {connected}
+          <p>{loginText.help}</p>
+        </div>
+      </LoginForm>
+    </Dialog>
+  );
+}

@@ -1,10 +1,12 @@
 import type { ReactNode } from "react";
-import { endMessage } from "../../logic/messages";
+import { endMessage, removedHint } from "../../logic/messages";
 import type { EndReason } from "../../media";
 import { useFocusOnMount } from "../hooks";
 import { Button } from "../parts/Button";
+import { HomeLink } from "../parts/HomeLink";
 import { Icon } from "../parts/Icon";
 import { Outside } from "../parts/Outside";
+import { Sentences } from "../parts/Sentences";
 
 type Props = {
   /** Of the meeting. */
@@ -14,11 +16,18 @@ type Props = {
   /** Absent for a guest who may not see the recordings, like `files`. */
   onOpenRecords?: () => void;
   files: ReactNode;
+  /** For somebody who is logged in: the way to their dashboard. */
+  home?: boolean;
 };
 
 /** Why the call is over for this person, and what can be done now. */
-export function EndedView({ title, reason, onRejoin, onOpenRecords, files }: Props) {
+export function EndedView({ title, reason, onRejoin, onOpenRecords, files, home }: Props) {
   const heading = useFocusOnMount<HTMLHeadingElement>();
+  const again = (
+    <Button icon="cam" className="btn primary" onClick={onRejoin}>
+      もう一度参加する
+    </Button>
+  );
   return (
     <Outside>
       <main className="end">
@@ -38,9 +47,15 @@ export function EndedView({ title, reason, onRejoin, onOpenRecords, files }: Pro
               </>
             )}
           </p>
-          <Button icon="cam" className="btn primary" onClick={onRejoin}>
-            もう一度参加する
-          </Button>
+          {reason === "removed" && <p className="quiet"><Sentences>{removedHint}</Sentences></p>}
+          {home ? (
+            <div className="flex choices">
+              {again}
+              <HomeLink className="btn" />
+            </div>
+          ) : (
+            again
+          )}
           {onOpenRecords && (
             <Button icon="folder" className="btn sm" onClick={onOpenRecords}>
               録画一覧を開く

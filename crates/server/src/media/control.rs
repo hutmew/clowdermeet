@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use clowdermeet_protocol::{
-    CompositeVideo, FailureReason, RecordedVideo, RecordingAccess, RecordingClock, RecordingId,
-    RecordingManifest, RecordingMode, RecordingState, RecordingSummary, RoomId, RoomMetadata,
-    UnixMillis,
+    CompositeVideo, FailureReason, GuestEntry, RecordedVideo, RecordingAccess, RecordingClock,
+    RecordingId, RecordingManifest, RecordingMode, RecordingState, RecordingSummary, RoomId,
+    RoomMetadata, UnixMillis,
 };
 use clowdermeet_recorder::{
     RecorderConfig, RecorderError, finish_video, finished_name, read_manifest, recover,
@@ -56,6 +56,13 @@ pub struct Timing {
     pub late_video: Duration,
     /// How often the permission is looked at again while somebody is sent a file.
     pub file_check: Duration,
+    /// How often the roles that the media rooms show are compared with the database, if nothing has asked for
+    /// it sooner.
+    pub roles: Duration,
+    /// How long one question to the media server may take, about roles and settings and who is there.
+    pub media_patience: Duration,
+    /// How long somebody waits for a place to have a password hashed.
+    pub password_patience: Duration,
 }
 
 impl Default for Timing {
@@ -70,6 +77,9 @@ impl Default for Timing {
             video_silent: Duration::from_secs(4),
             late_video: Duration::from_secs(300),
             file_check: Duration::from_secs(3),
+            roles: Duration::from_secs(5),
+            media_patience: Duration::from_secs(5),
+            password_patience: Duration::from_secs(5),
         }
     }
 }
@@ -87,8 +97,9 @@ pub enum ControlError {
 #[derive(Default)]
 struct View {
     state: RecordingState,
-    /// As the database had it last.
+    /// As the database had them last.
     recording_access: RecordingAccess,
+    guest_entry: GuestEntry,
     stops_asked: u64,
     stops_done: u64,
     /// Sample 0 of the last recording.
@@ -308,7 +319,7 @@ impl Control {
 
     async fn settle(&self, id: &RoomId, told: Option<RecordingState>) {
         // The media server may have rooms of somebody else.
-        if !matches!(self.store.recording_access(id).await, Ok(Some(_))) {
+        if !matches!(self.store.settings(id).await, Ok(Some(_))) {
             return;
         }
         let room = self.room(id);
@@ -380,7 +391,9 @@ impl Control {
 
     /// The same, and later again if the media server does not answer now.
     pub(crate) async fn announce_in_any_case(self: &Arc<Self>, room: &RoomId) {
-        if self.announce(room).await.is_ok() {
+        // Whoever has changed something does not wait for a media server that is away.
+        let first = tokio::time::timeout(self.timing.media_patience, self.announce(room));
+        if matches!(first.await, Ok(Ok(()))) {
             return;
         }
         let (control, room) = (self.clone(), room.clone());
@@ -426,22 +439,26 @@ impl Control {
     }
 
     async fn write_metadata(&self, room: &Room) -> anyhow::Result<()> {
-        let recording_access = match self.store.recording_access(&room.id).await {
-            Ok(Some(access)) => {
-                room.view().recording_access = access;
-                access
+        let (recording_access, guest_entry) = match self.store.settings(&room.id).await {
+            Ok(Some((access, entry))) => {
+                let mut view = room.view();
+                view.recording_access = access;
+                view.guest_entry = entry;
+                (access, entry)
             }
             // The media server may know rooms that this server does not.
             Ok(None) => return Ok(()),
             Err(error) => {
                 // Without the database people still have to hear of a recording.
-                warn!(%error, "cannot read who may see the recordings");
-                room.view().recording_access
+                warn!(%error, "cannot read the settings of the room");
+                let view = room.view();
+                (view.recording_access, view.guest_entry)
             }
         };
         let metadata = RoomMetadata {
             recording: room.state(),
             recording_access,
+            guest_entry,
         };
         self.media.set_metadata(&room.id, &metadata.to_json()).await
     }
@@ -505,7 +522,7 @@ impl Control {
             ControlError::Unavailable("the media server does not answer")
         })?;
         // Nobody could leave an empty room, so its recording would never end.
-        if occupants.people == 0 {
+        if occupants.people.is_empty() {
             return Err(ControlError::Conflict("nobody is in the room"));
         }
 
@@ -722,7 +739,7 @@ impl Control {
             if room.unpublished.load(Ordering::Relaxed) {
                 let _ = self.publish(&room).await;
             }
-            let people = occupants.map(|occupants| occupants.people);
+            let people = occupants.map(|occupants| occupants.people.len());
             let everyone_left = matches!(people, Ok(people) if session
                 .empty
                 .observe(people > 0, Instant::now(), self.timing.empty_grace));

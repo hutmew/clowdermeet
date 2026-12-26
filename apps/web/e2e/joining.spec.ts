@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, createRoom, expectPlaying, join, openPeople, test, voiceOf } from "./fixtures";
+import { accountOf, expect, createRoom, expectPlaying, join, openPeople, test, voiceOf } from "./fixtures";
 
 type Held = { answerPrompt: () => void; opened: MediaStreamTrack[] };
 
@@ -36,11 +36,11 @@ async function pressJoin(page: Page, url: string, camera = false) {
 }
 
 test("an unanswered microphone prompt does not keep the person on the join form", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await pressJoin(guest, links.guest);
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await pressJoin(guest, link);
 
   await expect(guest.getByRole("button", { name: "退出" })).toBeVisible();
   await host.getByRole("button", { name: "録画を開始" }).click();
@@ -54,8 +54,8 @@ test("an unanswered microphone prompt does not keep the person on the join form"
 
 test("leaving before the prompts are answered leaves nothing open afterwards", async ({ person }) => {
   const guest = await person();
-  const links = await createRoom(guest);
-  await pressJoin(guest, links.guest, true);
+  const link = await createRoom(await person("A"));
+  await pressJoin(guest, link, true);
   await guest.getByRole("button", { name: "退出" }).click();
   await expect(guest.getByRole("heading", { name: "会議から退出しました" })).toBeVisible();
 
@@ -71,27 +71,27 @@ test("leaving before the prompts are answered leaves nothing open afterwards", a
 });
 
 test("the address bar does not show the invite", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   await expect(host.getByRole("button", { name: "録画を開始" })).toBeVisible();
   expect(new URL(host.url()).pathname).toBe("/join");
 });
 
-test("an address that leads nowhere says so and offers to create a meeting", async ({ person }) => {
+test("an address that leads nowhere says so and leads to the first page", async ({ person }) => {
   const page = await person();
   for (const address of ["/join", "/nothing/here"]) {
     await page.goto(address);
     await expect(page.getByRole("heading", { name: "ページが見つかりません" })).toBeFocused();
     await expect(page.getByText("URL が正しいか確認してください。")).toBeVisible();
   }
-  await page.getByRole("link", { name: "ミーティングを作成" }).click();
-  await expect(page.getByLabel("ミーティング名")).toBeVisible();
+  await page.getByRole("link", { name: "ホームに戻る" }).click();
+  await expect(page.getByRole("heading", { name: "ログイン" })).toBeFocused();
 });
 
 test("a pasted invite link leads to its meeting", async ({ person }) => {
   const page = await person();
-  const links = await createRoom(await person());
+  const link = await createRoom(await person("A"));
   await page.goto("/");
   await page.getByRole("link", { name: "リンクで参加" }).click();
   const join = page.getByRole("button", { name: "参加する" });
@@ -99,7 +99,7 @@ test("a pasted invite link leads to its meeting", async ({ person }) => {
   await page.getByLabel("招待リンク").fill("https://meet.example/");
   await expect(page.getByRole("alert")).toContainText("招待リンクが無効です。");
   await expect(join).toBeDisabled();
-  await page.getByLabel("招待リンク").fill(` ${links.guest} `);
+  await page.getByLabel("招待リンク").fill(` ${link} `);
   await join.click();
   await expect(page.getByLabel("表示名")).toBeVisible();
 });
@@ -112,30 +112,51 @@ test("a damaged link is explained instead of leaving a blank page", async ({ per
   await expect(page.getByRole("heading", { name: "この招待リンクは使えません" })).toBeFocused();
 });
 
-test("the pages outside a meeting lead to the source", async ({ person }) => {
-  const page = await person();
-  const expectLink = async () => {
+test("the pages outside a meeting lead to the source", async ({ person, mock }) => {
+  const page = await person("A");
+  const stranger = await person();
+  const expectLink = async (page: Page, where: string) => {
     // Not pressed: tests stay on this computer.
     const link = page.getByRole("link", { name: "ソースコード" });
-    await expect(link).toHaveAttribute("href", "https://github.com/hutmew/clowdermeet");
+    await expect(link, where).toHaveAttribute("href", "https://github.com/hutmew/clowdermeet");
     await expect(link).toHaveAttribute("target", "_blank");
     await expect(link).toHaveAttribute("rel", /\bnoopener\b/);
   };
-  for (const address of ["/", "/?link", "/join"]) {
-    await page.goto(address);
-    await expectLink();
+  const link = await createRoom(page);
+  const meeting = `/meetings/${mock.lastRoomId}`;
+  const challenge = "0".repeat(64);
+  const password = `/password#${mock.accounts.passwordLink(accountOf(mock, "B"))}`;
+  const addresses: [string, string][] = [
+    ["/", "ホーム"],
+    ["/?link", "ミーティングに参加"],
+    ["/join", "ページが見つかりません"],
+    ["/new", "ミーティングを作成"],
+    [meeting, "テスト放送"],
+    [`${meeting}/recordings`, "録画一覧"],
+    ["/meetings/unknown", "このページは表示できません"],
+    ["/settings", "設定"],
+    ["/accounts", "アカウント管理"],
+    ["/password", "このリンクは使えません"],
+    [password, "パスワードの設定"],
+    [`/app-login#port=50000&challenge=${challenge}`, "アプリへのログイン"],
+    ["/app-login", "アプリへのログイン"],
+    [link, "テスト放送"],
+    ["/join/unknown", "この招待リンクは使えません"],
+  ];
+  // Without a login too, where the login form stands at most of them.
+  for (const who of [page, stranger]) {
+    for (const [address, title] of addresses) {
+      await who.goto(address);
+      await expect(who.getByRole("heading", { level: 1, name: who === page ? title : /./ }), address).toBeVisible();
+      await expectLink(who, address);
+    }
   }
-  const links = await createRoom(page);
-  await expectLink();
-  await page.goto(links.guest);
-  await expect(page.getByLabel("表示名")).toBeVisible();
-  await expectLink();
 });
 
 test("a name of only spaces is explained", async ({ person }) => {
   const page = await person();
-  const links = await createRoom(page);
-  await page.goto(links.guest);
+  const link = await createRoom(await person("A"));
+  await page.goto(link);
   const name = page.getByLabel("表示名");
   await name.fill("　 ");
   await page.getByRole("button", { name: "参加する" }).click();
@@ -147,7 +168,7 @@ const meter = (page: Page) => page.locator(".meter .hot");
 
 test("the microphone can be tried before joining, and is open only for that", async ({ person }) => {
   const page = await person();
-  const links = await createRoom(await person());
+  const link = await createRoom(await person("A"));
   await page.addInitScript(() => {
     const opened: MediaStreamTrack[] = [];
     Object.assign(window, { opened });
@@ -162,7 +183,7 @@ test("the microphone can be tried before joining, and is open only for that", as
     page.evaluate(
       () => (window as unknown as { opened: MediaStreamTrack[] }).opened.filter((t) => t.readyState === "live").length,
     );
-  await page.goto(links.guest);
+  await page.goto(link);
   const settings = page.getByText("機器の設定");
   await expect(settings).toBeVisible();
   expect(await open()).toBe(0);
@@ -190,14 +211,14 @@ test("the microphone can be tried before joining, and is open only for that", as
 
 test("whoever mutes themselves while it is connecting comes in muted", async ({ person }) => {
   const page = await person();
-  const links = await createRoom(page);
+  const link = await createRoom(await person("A"));
   let goOn = () => {};
   const held = new Promise<void>((resume) => (goOn = resume));
   await page.route("**/api/invites/*/join", async (route) => {
     await held;
     await route.continue();
   });
-  await page.goto(links.guest);
+  await page.goto(link);
   await page.getByLabel("表示名").fill("ゲスト太郎");
   await page.getByRole("button", { name: "参加する" }).click();
   await expect(page.getByRole("button", { name: "接続しています…" })).toBeVisible();
@@ -209,44 +230,15 @@ test("whoever mutes themselves while it is connecting comes in muted", async ({ 
 
 test("an invite can be checked again", async ({ person }) => {
   const page = await person();
-  const links = await createRoom(await person());
+  const link = await createRoom(await person("A"));
   let known = false;
   await page.route("**/api/invites/*", (route) =>
     known ? route.continue() : route.fulfill({ status: 404, json: { code: "not_found", message: "" } }),
   );
-  await page.goto(links.guest);
+  await page.goto(link);
   const unusable = page.getByRole("heading", { name: "この招待リンクは使えません" });
   await expect(unusable).toBeFocused();
   known = true;
   await page.getByRole("button", { name: "招待を再確認" }).click();
   await expect(page.getByRole("heading", { name: "テスト放送" })).toBeFocused();
-});
-
-test("a meeting is not created with a name of only spaces", async ({ person }) => {
-  const page = await person();
-  await page.goto("/");
-  await page.getByLabel("ミーティング名").fill("定例");
-  const host = page.getByLabel("ホストの名前");
-  const complaint = () => host.evaluate((input: HTMLInputElement) => input.validationMessage);
-  await host.fill("　 ");
-  await page.getByRole("button", { name: "作成してリンクを発行" }).click();
-  expect(await complaint()).toBe("入力してください。");
-  await expect(host).toBeFocused();
-  await host.fill("司会");
-  expect(await complaint()).toBe("");
-  await page.getByRole("button", { name: "作成してリンクを発行" }).click();
-  await expect(page.getByRole("textbox", { name: "ホスト 司会のリンク" })).toBeVisible();
-});
-
-test("the form stops at ten co-hosts and says so", async ({ person }) => {
-  const page = await person();
-  await page.goto("/");
-  const add = page.getByRole("button", { name: "共同ホストを追加" });
-  for (let i = 0; i < 10; i++) await add.click();
-  await expect(page.getByText("共同ホストは10人までです。")).toBeVisible();
-  await expect(page.getByRole("textbox", { name: /共同ホスト\d+の名前/ })).toHaveCount(10);
-  await expect(add).toHaveCount(0);
-  await page.getByRole("button", { name: "共同ホスト3を削除" }).click();
-  await expect(page.getByRole("textbox", { name: /共同ホスト\d+の名前/ })).toHaveCount(9);
-  await expect(add).toBeVisible();
 });

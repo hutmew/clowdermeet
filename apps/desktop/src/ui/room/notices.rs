@@ -11,6 +11,7 @@ use crate::ui::parts::Tone;
 use crate::ui::recording;
 use crate::ui::space::Space;
 use crate::ui::theme::{self, Type, Typed as _};
+use crate::ui::words::requests;
 
 const RECONNECTING: &str = "接続が不安定です。再接続しています。";
 
@@ -41,18 +42,21 @@ pub(super) struct Closed {
 
 impl RoomView {
     pub(super) fn render_notices(&self, space: Space, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let close = |id, ink, close: fn(&mut Self)| {
+        let button = |id, name: &'static str, ink| {
             let skin = Skin {
                 ink,
                 ink_hover: ink,
                 words: Type::new(if space.is_small() { 11. } else { 13. }, 550., 1.4),
                 ..Skin::NORMAL
             };
-            Button::new(id, "閉じる", skin)
+            Button::new(id, name, skin)
                 .min_h(px(28.))
                 .px(px(if space.is_small() { 7. } else { 16. }))
+                .child(name)
+        };
+        let close = |id, ink, close: fn(&mut Self)| {
+            button(id, "閉じる", ink)
                 .ml_auto()
-                .child("閉じる")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     close(this);
                     cx.notify();
@@ -95,6 +99,23 @@ impl RoomView {
             };
             bars.push(bar(id, text, Tone::Problem, None, space));
         }
+        if let Some(count) = self.announced() {
+            let show = button("show-requests", "確認する", theme::ACCENT)
+                .ml_auto()
+                .on_click(cx.listener(|this, _, window, cx| this.open_requests(window, cx)));
+            let close = close("close-requests", theme::ACCENT, Self::close_announcement)
+                // Beside the other one, which stands at the end already.
+                .ml_0();
+            let line = bar_with(
+                "requests-notice",
+                requests::line(count),
+                Tone::Calm,
+                Role::Status,
+                vec![show, close],
+                space,
+            );
+            bars.push(line);
+        }
         if let Request::Failed(failure) = &self.request {
             let close = close("close-request", theme::RED, |room| {
                 room.request = Request::None
@@ -119,6 +140,18 @@ fn bar(
     close: Option<Button>,
     space: Space,
 ) -> AnyElement {
+    let buttons = close.into_iter().collect();
+    bar_with(id, text, tone, Role::Alert, buttons, space)
+}
+
+fn bar_with(
+    id: &'static str,
+    text: impl Into<SharedString>,
+    tone: Tone,
+    role: Role,
+    buttons: Vec<Button>,
+    space: Space,
+) -> AnyElement {
     let text = text.into();
     let (face, ink) = match tone {
         Tone::Calm => (theme::SOFT, theme::ACCENT),
@@ -130,7 +163,7 @@ fn bar(
     };
     div()
         .id(id)
-        .role(Role::Alert)
+        .role(role)
         .aria_label(text.clone())
         .test_support()
         .flex()
@@ -147,6 +180,6 @@ fn bar(
         .text_color(ink)
         .child(Icon::Info.view(icon, ink).mt(px(1.)))
         .child(div().min_w_0().child(text))
-        .children(close)
+        .children(buttons)
         .into_any_element()
 }

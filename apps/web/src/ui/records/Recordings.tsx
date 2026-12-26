@@ -1,19 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listRecordings, recordingFileUrl, toApiFailure } from "../../api";
-import type { RecordingFileKind, RecordingState, RecordingSummary, Role, SessionToken } from "../../generated/protocol";
+import type {
+  RecordingAccess,
+  RecordingFileKind,
+  RecordingState,
+  RecordingSummary,
+  Role,
+  SessionToken,
+} from "../../generated/protocol";
 import { apiMessage } from "../../logic/messages";
+import { canSeeRecordings, isHostOrCoHost } from "../../logic/recording";
 import { usePolling } from "../hooks";
 import { FilesView, type FilesProps, type Listing, type Player } from "./FilesView";
 
 type Props = {
   roomId: string;
-  session: SessionToken;
+  /** Absent for somebody who sees them by their login. */
+  session?: SessionToken;
   role: Role;
+  access: RecordingAccess;
   /** Absent once the person has left the room and no longer hears about it. */
   recordingStatus?: RecordingState["status"];
+  /** For a page that can do something about it. Elsewhere the list says why it is no longer there. */
+  onUnauthorized?: () => void;
 };
 
-/** The list inside the side panel, which has the heading. Nothing at all for a guest who may not see it. */
+/** The list inside the side panel, which has the heading. Nothing at all for somebody who may not see it. */
 export function Recordings(props: Props) {
   const listing = useRecordings(props);
   return listing && <Files listing={listing} />;
@@ -24,9 +36,10 @@ export function Files(props: Omit<FilesProps, "player" | "fileUrl">) {
   return <FilesView {...props} player={usePlayer()} fileUrl={recordingFileUrl} />;
 }
 
-/** The recordings as the server lists them now. Null while there is nothing that a guest may know of. */
-export function useRecordings({ roomId, session, role, recordingStatus }: Props): Listing | null {
-  const [listing, setListing] = useState<Listing | null>(role === "guest" ? null : { kind: "loading" });
+/** The recordings as the server lists them now. Null while there is nothing that this person may know of. */
+export function useRecordings(props: Props): Listing | null {
+  const { roomId, session, role, access, recordingStatus, onUnauthorized } = props;
+  const [listing, setListing] = useState<Listing | null>(canSeeRecordings(role, access) ? { kind: "loading" } : null);
   const [attempt, setAttempt] = useState(0);
 
   function reload() {
@@ -43,13 +56,14 @@ export function useRecordings({ roomId, session, role, recordingStatus }: Props)
       } catch (e) {
         const failure = toApiFailure(e);
         const code = failure.kind === "api" ? failure.code : null;
-        // A guest is shown nothing at all without permission. Asking goes on, as the host may give it, but ever more
-        // seldom, as the browser logs each refusal as an error.
-        if (role === "guest" && code === "forbidden") {
+        // Whoever is neither host nor co-host is shown nothing at all without permission. Asking goes on, as the host
+        // may give it, but ever more seldom, as the browser logs each refusal as an error.
+        if (!isHostOrCoHost(role) && code === "forbidden") {
           setListing(null);
           return "in vain";
         }
         const expired = code === "unauthorized";
+        if (expired && onUnauthorized) return onUnauthorized();
         const text = expired ? apiMessage(failure) : "録画一覧を取得できませんでした。";
         // A list that is there stays, with whatever is being played from it.
         setListing((old) =>

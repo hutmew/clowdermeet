@@ -1,4 +1,5 @@
 import type { FormEvent } from "react";
+import { linkUnusable } from "../../logic/messages";
 import { SubmitButton } from "../parts/Button";
 import { Field } from "../parts/Field";
 import { Landing } from "../parts/Landing";
@@ -37,7 +38,7 @@ export function LinkView({ link, onChange, state, onOpen }: Props) {
             required
           />
           {state === "empty" && <small>招待リンクを貼り付けてください。</small>}
-          {state === "unusable" && <Notice problem>招待リンクが無効です。送信者に確認してください。</Notice>}
+          {state === "unusable" && <Notice problem>{linkUnusable}</Notice>}
           <SubmitButton disabled={state !== "usable"}>参加する</SubmitButton>
         </form>
       </Landing>

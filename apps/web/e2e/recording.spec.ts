@@ -12,12 +12,12 @@ import {
 } from "./fixtures";
 
 test("keyboard: audio recording, upgrade to video, stop, list and playback", async ({ person, mock }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
+  const link = await createRoom(host);
   mock.videoFile = await recordCanvas(host);
-  await join(host, links.host, "司会");
-  await join(guest, links.guest, "ゲスト太郎");
+  await join(host, link, "司会");
+  await join(guest, link, "ゲスト太郎");
   // So that the guest may see the list later on.
   await openRecords(host);
   await host.getByRole("radio", { name: "参加者全員" }).check();
@@ -44,8 +44,8 @@ test("keyboard: audio recording, upgrade to video, stop, list and playback", asy
   await expect(recordingMark(guest)).toHaveCount(0);
 
   // A late joiner is told before joining.
-  const late = await person();
-  await late.goto(links.coHost);
+  const late = await person("B");
+  await late.goto(link);
   await expect(late.getByText("この会議は録画中です。")).toBeVisible();
   await late.getByLabel("表示名").fill("相方");
   await late.getByRole("button", { name: "録画中の会議に参加" }).click();
@@ -89,13 +89,13 @@ test("keyboard: audio recording, upgrade to video, stop, list and playback", asy
 });
 
 test("an open list gets the video as soon as a stop that was answered early is finished", async ({ person, mock }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
+  const link = await createRoom(host);
   mock.videoFile = await recordCanvas(host);
   mock.holdVideo = true;
-  await join(host, links.host, "司会");
-  await join(guest, links.guest, "ゲスト太郎");
+  await join(host, link, "司会");
+  await join(guest, link, "ゲスト太郎");
   await openRecords(host);
   await host.getByRole("radio", { name: "参加者全員" }).check();
   await chooseRecording(host, "映像あり");
@@ -126,11 +126,11 @@ test("an open list gets the video as soon as a stop that was answered early is f
 });
 
 test("lost video is announced while audio goes on, and explained after the stop", async ({ person, mock }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await join(guest, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(guest, link, "ゲスト太郎");
   await chooseRecording(host, "映像あり");
   await expect(guest.getByTestId("recording-notice")).toHaveText("映像と音声を録画中");
 
@@ -153,10 +153,10 @@ test("lost video is announced while audio goes on, and explained after the stop"
 });
 
 test("the parts of a video that was lost and added again can be told apart", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
+  const host = await person("A");
+  const link = await createRoom(host);
   mock.videoFile = await recordCanvas(host);
-  await join(host, links.host, "司会");
+  await join(host, link, "司会");
   await chooseRecording(host, "映像あり");
   await expect(host.getByTestId("recording-notice")).toHaveText("映像と音声を録画中");
   await mock.loseVideo();
@@ -178,8 +178,8 @@ test("the parts of a video that was lost and added again can be told apart", asy
 });
 
 test("the elapsed time does not depend on this computer's clock", async ({ person }) => {
-  const host = await person();
-  const behind = await person();
+  const host = await person("A");
+  const behind = await person("B");
   const ahead = await person();
   for (const [page, shift] of [[behind, -300_000], [ahead, 300_000]] as const) {
     await page.context().addInitScript((ms) => {
@@ -187,9 +187,9 @@ test("the elapsed time does not depend on this computer's clock", async ({ perso
       Date.now = () => real() + ms;
     }, shift);
   }
-  const links = await createRoom(host);
-  await join(behind, links.host, "司会");
-  await join(ahead, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  await join(behind, link, "相方");
+  await join(ahead, link, "ゲスト太郎");
 
   await chooseRecording(behind, "音声のみ");
   for (const page of [behind, ahead]) {
@@ -200,11 +200,11 @@ test("the elapsed time does not depend on this computer's clock", async ({ perso
 });
 
 test("a state that nobody understands does not look like no recording", async ({ person, mock }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await join(guest, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(guest, link, "ゲスト太郎");
   await mock.garble();
   for (const page of [host, guest]) {
     await expect(page.getByTestId("recording-notice")).toHaveText("録画状態不明");
@@ -215,9 +215,9 @@ test("a state that nobody understands does not look like no recording", async ({
 });
 
 test("a refusal by the server is shown", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   mock.refuseRecording = true;
   await chooseRecording(host, "映像あり");
   await expect(host.getByRole("alert").filter({ hasText: "この操作は許可されていません" })).toBeVisible();

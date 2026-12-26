@@ -1,70 +1,42 @@
 import { nothing, type GalleryViews } from "../../gallery/gallery";
 import { samples } from "../../gallery/samples";
-import { CreateView, type RoomDraft } from "./CreateView";
-import { InvitesView, type InviteLink } from "./InvitesView";
+import { meetingText } from "../../logic/messages";
+import { account, everybody, hundred, invited, longName } from "../meeting/sample";
+import { CreateView, firstDraft } from "./CreateView";
 
-const { title, people } = samples;
+const { people } = samples;
 
-const create = (coHosts: string[], more: Partial<Parameters<typeof CreateView>[0]> = {}) => (
+type Changes = Partial<Parameters<typeof CreateView>[0]["draft"]> &
+  Partial<Pick<Parameters<typeof CreateView>[0], "people" | "creating" | "error">>;
+
+const create = ({ people: others = everybody, creating = false, error = null, ...draft }: Changes = {}) => (
   <CreateView
-    draft={draft({ coHosts: coHosts.map((name, key) => ({ key, name })) })}
+    account={account()}
+    draft={{ ...firstDraft(people.A), ...draft }}
     onChange={nothing}
-    creating={false}
-    error={null}
+    people={others}
+    creating={creating}
+    error={error}
     onCreate={nothing}
-    hostExample={samples.hostExample}
-    {...more}
   />
 );
 
-const draft = (part: Partial<RoomDraft>): RoomDraft => ({
-  title,
-  hostName: people.A,
-  coHosts: [],
-  access: "hosts",
-  ...part,
-});
-
-const ten = Array.from({ length: 10 }, (_, i) => `共同ホスト ${i + 1}`);
-
-const host: InviteLink = { role: "host", name: people.A, url: "https://meet.example/join/host-na74" };
-const coHost: InviteLink = { role: "co_host", name: people.B, url: "https://meet.example/join/co-1-ke32" };
-const guest: InviteLink = { role: "guest", url: "https://meet.example/join/team-7fn2" };
-
-const invites = (...links: InviteLink[]) => (
-  <InvitesView title={title} hostUrl={host.url} links={links} onCopy={nothing} onReset={nothing} />
-);
+const picked = [invited(people.B, true), invited(people.G), invited(longName)];
 
 export const views: GalleryViews = {
-  create: { node: create([people.B]) },
-  "create-empty": { node: create([], { draft: draft({ title: "", hostName: "" }) }) },
-  "create-full": { node: create(ten) },
+  // As it opens: the title has the focus and is selected.
+  create: { node: create(), after: () => document.querySelector<HTMLInputElement>(".fields input")?.select() },
+  "create-empty": { node: create({ title: "" }) },
+  "create-added": { node: create({ invited: picked, guestEntry: "open", access: "everyone" }) },
+  "create-full": { node: create({ invited: hundred }) },
   "create-full-scrolled": {
-    node: create(ten),
+    node: create({ invited: hundred }),
     after: () => document.getElementById("root")?.scrollTo(0, 10_000),
   },
-  "create-error": {
-    node: create([people.B], { error: "会議を作成できませんでした。もう一度お試しください。" }),
-  },
-  "create-added": {
-    node: create([people.B, ""]),
-    after: () => {
-      // As somebody gets there in a low window: the button is in sight, and the new field takes its place.
-      const field = document.querySelector<HTMLElement>("[aria-label=共同ホスト2の名前]");
-      const add = document.querySelector(".btn.add");
-      if (!field?.parentElement || !add) return;
-      field.parentElement.style.display = "none";
-      if (add.getBoundingClientRect().bottom > innerHeight) add.scrollIntoView({ block: "center" });
-      field.parentElement.style.display = "";
-      field.focus();
-    },
-  },
-  invites: { node: invites(host, coHost, guest) },
-  "invites-none": { node: invites(host, guest) },
-  "invites-copied": {
-    node: invites(host, coHost, guest),
-    toast: samples.copied,
-    after: () => document.querySelector<HTMLInputElement>(".invite input")?.select(),
-  },
-  "create-busy": { node: create([people.B], { creating: true }), addition: true },
+  "create-error": { node: create({ invited: picked.slice(0, 1), error: meetingText.createFailed }) },
+  "create-busy": { node: create({ invited: picked.slice(0, 1), creating: true }), addition: true },
+  "create-closed": { node: create({ invited: picked.slice(0, 2), guestEntry: "closed" }), addition: true },
+  "create-alone": { node: create({ people: { kind: "list", people: [] } }), addition: true },
+  "create-people-loading": { node: create({ people: { kind: "loading" } }), addition: true },
+  "create-people-failed": { node: create({ people: { kind: "failed", onRetry: nothing } }), addition: true },
 };

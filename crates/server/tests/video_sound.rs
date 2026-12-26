@@ -9,22 +9,21 @@ use std::time::{Duration, Instant};
 use clowdermeet_protocol::*;
 use clowdermeet_server::media::backends::MediaServer;
 use livekit_api::services::egress::EgressClient;
-use reqwest::Method;
-use serde_json::json;
 
 mod support;
 use support::clicks::{TARGET_MS, fits, sound};
-use support::live::{Client, Server, Stack, var, video_running};
+use support::live::{Client, Server, Somebody, Stack, var, video_running};
 
 const VIDEO_SECONDS: Duration = Duration::from_secs(12);
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/with-stack.sh"]
 async fn the_sound_of_a_finished_video_is_that_of_the_audio_files() {
-    let stack = Stack::new();
+    let stack = Stack::new().await;
     let server = stack
         .serve(&var("SERVER_ADDR"), stack.livekit.clone())
         .await;
+    let account = server.account("参加者A").await;
     let mut good = true;
     for (name, music, audio_first, videos) in [
         ("video from the start", false, false, 1),
@@ -33,7 +32,7 @@ async fn the_sound_of_a_finished_video_is_that_of_the_audio_files() {
         ("a video that is lost and added again", true, true, 2),
     ] {
         println!("{name}");
-        let recording = record(&stack, &server, music, audio_first, videos).await;
+        let recording = record(&stack, &server, &account, music, audio_first, videos).await;
         assert_eq!(recording.video, RecordedVideo::Complete);
         let folder = stack.recordings_dir.join(&recording.id.0);
         let manifest = std::fs::read(folder.join("manifest.json")).unwrap();
@@ -50,22 +49,17 @@ async fn the_sound_of_a_finished_video_is_that_of_the_audio_files() {
 async fn record(
     stack: &Stack,
     server: &Server,
+    account: &Somebody,
     music: bool,
     audio_first: bool,
     videos: usize,
 ) -> RecordingSummary {
-    let body = json!({
-        "title": "Clicks", "host_name": "Hana", "co_host_names": ["Ken"],
-        "recording_access": "hosts",
-    });
-    let created: CreateRoomResponse = server
-        .json(Method::POST, "/api/rooms", None, Some(body))
-        .await;
-    let host = server.join(&created.invites.host.token, "Hana").await;
-    let ken = server.join(&created.invites.co_hosts[0].token, "Ken").await;
+    let (_, invite) = server.create(account, RecordingAccess::Hosts, &[]).await;
+    let host = server.join(&invite, "参加者A", Some(account)).await;
+    let guest = server.join(&invite, "参加者B", None).await;
     let zero = Instant::now();
     let mut client = Client::connect(&host, zero, move |t| sound(music, 0, t), 60).await;
-    let other = Client::connect(&ken, zero, move |t| sound(music, 1, t), 200).await;
+    let other = Client::connect(&guest, zero, move |t| sound(music, 1, t), 200).await;
 
     if audio_first {
         server.record(&host, "audio").await;

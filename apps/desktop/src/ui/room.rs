@@ -3,39 +3,53 @@
 mod chip;
 mod dock;
 mod floor;
+mod login;
 mod notices;
 mod panel;
+mod remove;
+mod requests;
 mod roof;
+mod settings;
 
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use clowdermeet_protocol::{self as protocol, ParticipantId, RecordingState};
+use clowdermeet_protocol::{ParticipantId, RecordingState, Role};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, EventEmitter, FocusHandle, Focusable as _, KeystrokeEvent, ScrollHandle,
-    SharedString, Subscription, Task, Window, div, point, px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, KeystrokeEvent,
+    ScrollHandle, SharedString, Subscription, Task, Window, div, point, px,
 };
 
+use super::account::Login;
 use super::assistant::{Ask, Assistant, OnAsk, Place, card};
 use super::captions::Words;
+use super::dialog::Opened;
+use super::outside::Outside;
 use super::recording::Phase;
 use super::space::Space;
 use super::theme;
 use super::toast::Toast;
 use super::video::VideoTile;
+use super::words::{LINK_COPIED, role_changed};
 use crate::api::{Failure, ServerClock};
 use crate::backend::{Backend, Joined, LostCall, RecordingRequest, RoomAccess};
 use crate::call::{CallControl, CallState, Connection, EndReason, Member, Voice};
 use notices::Closed;
 use panel::Panel;
+use remove::Removal;
+use requests::Requests;
+use settings::SettingsDialog;
+
+use self::login::LoginDialog;
 
 pub struct RoomView {
     backend: Rc<dyn Backend>,
+    login: Entity<Login>,
+    outside: Outside,
     title: SharedString,
-    role: protocol::Role,
     access: RoomAccess,
     server_clock: ServerClock,
     control: CallControl,
@@ -44,6 +58,8 @@ pub struct RoomView {
     began: Instant,
     tiles: HashMap<ParticipantId, (String, Entity<VideoTile>)>,
     request: Request,
+    requests: Requests,
+    copying: Task<()>,
     layout: Layout,
     /// Each layout keeps its own.
     looks: [Look; 2],
@@ -60,10 +76,18 @@ pub struct RoomView {
     /// What the panel shows of its content.
     panel_scroll: ScrollHandle,
     focus: Focus,
+    over: Option<Over>,
     toast: Entity<Toast>,
     _state_updates: Task<()>,
     _clock: Task<()>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The dialog that is open over the call.
+enum Over {
+    Settings(SettingsDialog),
+    Removal(Removal),
+    Login(LoginDialog),
 }
 
 /// How the people are arranged.
@@ -112,7 +136,9 @@ pub fn explain(reason: EndReason) -> &'static str {
     match reason {
         EndReason::WeLeft => "ミーティングから退出しました。",
         EndReason::JoinedElsewhere => "別の端末で参加しています。",
-        EndReason::Removed => "ホストにより退出しました。",
+        EndReason::Removed => {
+            "会議から退出させられました。ホストか共同ホストの操作によるか、参加してから24時間が過ぎたためです。もう一度参加したいときは、招待してくれた人に確認してください。"
+        }
         EndReason::RoomClosed => "会議が終了しました。",
         EndReason::ConnectionLost => {
             "接続が切れました。再接続できませんでした。通信環境を確認してください。"
@@ -125,6 +151,7 @@ impl RoomView {
         backend: Rc<dyn Backend>,
         joined: Joined,
         assistant: Option<Assistant>,
+        login: Entity<Login>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -133,10 +160,11 @@ impl RoomView {
         // Shows the first state here too: the call may be over by now, and nobody can have
         // subscribed to our events before this function returns.
         updates.mark_changed();
-        let state_updates = cx.spawn(async move |this, cx| {
+        let state_updates = cx.spawn_in(window, async move |this, cx| {
             while updates.changed().await.is_ok() {
                 let state = updates.borrow_and_update().clone();
-                let Ok(()) = this.update(cx, |this, cx| this.show(state, cx)) else {
+                let shown = this.update_in(cx, |this, window, cx| this.show(state, window, cx));
+                let Ok(()) = shown else {
                     return;
                 };
             }
@@ -155,6 +183,15 @@ impl RoomView {
             cx.observe_keystrokes(Self::on_key),
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.set_narrow(theme::is_narrow(window), window, cx);
+            }),
+            cx.observe(&login, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&login, window, |this, _, event, window, cx| {
+                this.on_login(event, window, cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.refresh_settings(window, cx);
+                }
             }),
         ];
         let question = assistant.as_ref().map(|assistant| {
@@ -179,10 +216,12 @@ impl RoomView {
         focus.room.focus(window, cx);
         let is_narrow = theme::is_narrow(window);
         let has_notes = assistant.is_some() && !is_narrow && state.members.len() > 1;
+        let outside = login.read(cx).outside().clone();
         Self {
             backend,
+            login,
+            outside,
             title: joined.room_title.into(),
-            role: joined.role,
             access: joined.access,
             server_clock: joined.clock,
             control: joined.call.control,
@@ -190,6 +229,8 @@ impl RoomView {
             began: cx.background_executor().now(),
             tiles: HashMap::new(),
             request: Request::None,
+            requests: Requests::default(),
+            copying: Task::ready(()),
             layout: Layout::Grid,
             looks: [
                 Look {
@@ -210,6 +251,7 @@ impl RoomView {
             question,
             panel_scroll: ScrollHandle::new(),
             focus,
+            over: None,
             toast: cx.new(|_| Toast::new()),
             _state_updates: state_updates,
             _clock: clock,
@@ -229,9 +271,17 @@ impl RoomView {
         self.assistant.as_ref()
     }
 
-    fn show(&mut self, state: CallState, cx: &mut Context<Self>) {
+    /// Ours, as everybody sees it. It can change during the call.
+    fn role(&self) -> Role {
+        role_in(&self.state)
+    }
+
+    fn show(&mut self, state: CallState, window: &mut Window, cx: &mut Context<Self>) {
         if let Connection::Ended(reason) = state.connection {
+            self.forget_requests();
+            self.state = state;
             cx.emit(RoomEvent::Ended(reason));
+            return;
         }
         let tiles = &mut self.tiles;
         tiles.retain(|id, (track, _)| {
@@ -281,8 +331,82 @@ impl RoomView {
             self.speaker = Some((*first).clone());
         }
         self.speaker = self.speaker.take().filter(is_here);
+        let role = role_in(&state);
+        if role != self.role() {
+            self.say(role_changed(role), cx);
+        }
+        let has_other_settings = state.guest_entry != self.state.guest_entry;
         self.state = state;
+        self.follow_requests(cx);
+        if has_other_settings {
+            self.refresh_settings(window, cx);
+        }
+        let makes_sense = match &self.over {
+            None => true,
+            Some(Over::Settings(_)) => role.can_manage_entry(),
+            Some(Over::Removal(removal)) => removal.makes_sense(role, &self.state.members),
+            Some(Over::Login(_)) => role == Role::Guest,
+        };
+        if !makes_sense {
+            self.close_dialog(window, cx);
+        }
         cx.notify();
+    }
+
+    /// One dialog at a time. It gets the keyboard, and gives it back when it closes.
+    fn open(
+        &mut self,
+        over: impl FnOnce(Opened) -> Over,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_dialog(window, cx);
+        self.over = Some(over(Opened::new(window, cx)));
+        cx.notify();
+    }
+
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.over.take() {
+            None => return,
+            Some(Over::Settings(dialog)) => dialog.close(window, cx),
+            Some(Over::Removal(dialog)) => dialog.close(window, cx),
+            Some(Over::Login(dialog)) => {
+                self.login.update(cx, |login, cx| login.cancel(cx));
+                dialog.close(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn closing(cx: &Context<Self>) -> impl Fn(&mut Window, &mut App) + Clone + 'static {
+        let room = cx.entity();
+        move |window, cx| room.update(cx, |room, cx| room.close_dialog(window, cx))
+    }
+
+    fn render_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        Some(match self.over.as_ref()? {
+            Over::Settings(dialog) => dialog.render(window, cx),
+            Over::Removal(removal) => removal.render(self.state.guest_entry, window, cx),
+            Over::Login(dialog) => dialog.render(self, window, cx),
+        })
+    }
+
+    /// The link may have been replaced since we came in, so the server has to say what it is now.
+    fn copy_link(&mut self, cx: &mut Context<Self>) {
+        let answer = self.backend.meeting(self.access.room.clone());
+        self.copying = cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| match answer {
+                Ok(meeting) => {
+                    (this.outside.copy)(meeting.url, cx);
+                    this.say(LINK_COPIED, cx);
+                }
+                Err(failure) => {
+                    this.login.update(cx, |login, cx| login.heard(&failure, cx));
+                    this.say(failure.to_string(), cx);
+                }
+            });
+        });
     }
 
     fn ask(&mut self, request: RecordingRequest, cx: &mut Context<Self>) {
@@ -326,7 +450,7 @@ impl RoomView {
         self.state.members.len() <= 1
     }
 
-    fn say(&mut self, text: &'static str, cx: &mut Context<Self>) {
+    fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.toast.update(cx, |toast, cx| toast.say(text, cx));
     }
 
@@ -454,7 +578,7 @@ impl RoomView {
             .as_ref()
             .is_some_and(|input| input.focus_handle(cx).is_focused(window));
         // Something else already did what the key is for: Escape closes an open menu first.
-        if event.action.is_some() || event.keystroke.modifiers.modified() {
+        if event.action.is_some() || event.keystroke.modifiers.modified() || self.over.is_some() {
             return;
         }
         match event.keystroke.key.as_str() {
@@ -506,6 +630,12 @@ impl RoomView {
     }
 }
 
+/// Whoever has none, or is not there, counts as a guest.
+fn role_in(state: &CallState) -> Role {
+    let ourselves = state.members.iter().find(|member| member.is_self);
+    ourselves.map_or(Role::Guest, |member| member.role)
+}
+
 impl Render for RoomView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let space = Space::of(window, cx);
@@ -550,6 +680,7 @@ impl Render for RoomView {
             )
             .children(strip)
             .child(self.render_dock(space, cx))
+            .children(self.render_dialog(window, cx))
             .child(self.toast.clone())
     }
 }

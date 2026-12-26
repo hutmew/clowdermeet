@@ -23,15 +23,21 @@ livekit.workspace = true
 # Only to tell errors apart. Has to be the version that livekit uses.
 livekit-signaling = { version = "0.4.3", default-features = false }
 objc2 = "0.6.4"
+# For the number on the icon in the Dock. NSApplication is only there together with NSResponder.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
 # The same version and buffer types that gpui draws from.
 objc2-core-foundation = "0.3.2"
 objc2-core-video = "0.3.2"
+objc2-foundation = "0.3.2"
+rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
-tokio.workspace = true
+# The browser answers a login to a port on this computer.
+tokio = { workspace = true, features = ["io-util", "net"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
@@ -40,4 +46,3 @@ axum.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 hound.workspace = true
 objc2-app-kit = "0.3.2"
-objc2-foundation = "0.3.2"

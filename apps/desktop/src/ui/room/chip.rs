@@ -73,13 +73,7 @@ pub(super) fn chip(
     };
     let line = |id, icon, name: &'static str, request| {
         let ask = ask.clone();
-        Choice {
-            id,
-            icon,
-            name: name.into(),
-            chosen: None,
-            choose: Rc::new(move |window, cx| ask(request, window, cx)),
-        }
+        Choice::new(id, icon, name, move |window, cx| ask(request, window, cx))
     };
     let start = RecordingRequest::Start;
     Some(match control {

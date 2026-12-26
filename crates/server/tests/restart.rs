@@ -4,19 +4,19 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 use clowdermeet_protocol::*;
+use clowdermeet_server::Store;
 use livekit::prelude::ConnectionState;
-use reqwest::Method;
-use serde_json::json;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 
 mod support;
 use support::clicks::{fits, sound};
 use support::live::sound::{random, read_wav};
-use support::live::{Api, Client, running_egress, var, video_running};
+use support::live::{Api, Client, InCall, account, running_egress, var, video_running};
 
 /// The stack has one address for the server.
 static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -98,26 +98,26 @@ impl Drop for Program {
 }
 
 struct Meeting {
-    invites: RoomInvites,
-    host: JoinResponse,
-    guest: JoinResponse,
+    invite: InviteToken,
+    host: InCall,
+    guest: InCall,
     host_client: Client,
     guest_client: Client,
 }
 
 impl Meeting {
     async fn begin(api: &Api) -> Self {
-        let body = json!({
-            "title": "Restart", "host_name": "Hana", "co_host_names": [],
-            "recording_access": "everyone",
-        });
-        let created: CreateRoomResponse =
-            (api.json(Method::POST, "/api/rooms", None, Some(body))).await;
-        let host = api.join(&created.invites.host.token, "Hana").await;
-        let guest = api.join(&created.invites.guest.token, "Gus").await;
+        static MEETINGS: AtomicUsize = AtomicUsize::new(1);
+        // The same database as the program's, where all meetings of these tests are.
+        let store = Store::open(&var("DATABASE_URL")).await.unwrap();
+        let name = format!("参加者A {}", MEETINGS.fetch_add(1, SeqCst));
+        let host = account(&store, &name).await;
+        let (_, invite) = api.create(&host, RecordingAccess::Everyone, &[]).await;
+        let host = api.join(&invite, "参加者A", Some(&host)).await;
+        let guest = api.join(&invite, "参加者B", None).await;
         let [host_client, guest_client] = come_in(&host, &guest).await;
         Self {
-            invites: created.invites,
+            invite,
             host,
             guest,
             host_client,
@@ -245,11 +245,9 @@ async fn a_normal_restart_disturbs_nobody() {
         assert_eq!(client.room.connection_state(), ConnectionState::Connected);
         assert_eq!(client.room.remote_participants().len(), 1);
     }
-    let path = format!("/api/rooms/{}/rejoin", meeting.guest.room_id);
-    let guest = Some(&meeting.guest);
-    let back: JoinResponse = api.json(Method::POST, &path, guest, None).await;
+    let back = api.rejoin(&meeting.guest).await;
     assert_eq!(back.participant_id, meeting.guest.participant_id);
-    let late = api.join(&meeting.invites.guest.token, "Lou").await;
+    let late = api.join(&meeting.invite, "参加者C", None).await;
     assert_eq!(late.recording, INTERRUPTED);
     meeting.both_are_told(&INTERRUPTED).await;
     // The message can be put away.
@@ -371,7 +369,7 @@ async fn it_can_be_killed_at_any_moment() {
         let asked = Instant::now();
         let mut quiet = Instant::now();
         while quiet.elapsed().as_secs() < 5 {
-            let state = server.api.join(&meeting.invites.guest.token, "Lou").await;
+            let state = server.api.join(&meeting.invite, "参加者C", None).await;
             let jobs = running_egress(&meeting.host.room_id).await;
             let told = RoomMetadata::from_json(&meeting.guest_client.room.metadata()).unwrap();
             if state.recording.is_active() || told.recording.is_active() || !jobs.is_empty() {

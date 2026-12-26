@@ -3,10 +3,11 @@
 # sound and pictures. Everything runs in a private copy that is removed at the end, so the stack of
 # scripts/up.sh does not have to run and is not touched. Needs macOS, Docker and `pnpm install`.
 #
-#   scripts/e2e.sh quick     about 4 minutes. Everything that a meeting needs, and who may see recordings
+#   scripts/e2e.sh quick     about 5 minutes. Everything that a meeting needs, from the first account to the
+#                            recordings on the next day, and who may come in and do what
 #   scripts/e2e.sh long      about 33 minutes. MINUTES=5 makes it shorter
-#   scripts/e2e.sh failure   about 5 minutes. LiveKit, Egress, the network and the pictures of one person and our
-#                            own server break during a recording
+#   scripts/e2e.sh failure   about 6 minutes. LiveKit, Egress, the network and the pictures of one person and our
+#                            own server break during a recording, and the server while somebody waits to be let in
 #
 # KEEP=1 keeps the recordings, pictures and logs, also those of LiveKit and Egress, and prints where they are.
 # Only you can open that folder. The logs can have invites and tokens in them, which open nothing after the run.

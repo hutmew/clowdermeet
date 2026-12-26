@@ -1,14 +1,13 @@
+import { entryText } from "../../logic/messages";
 import { Button } from "../parts/Button";
-import { Icon } from "../parts/Icon";
+import { HomeLink } from "../parts/HomeLink";
 import { Message } from "../parts/Message";
+import { Sentences } from "../parts/Sentences";
 
 export function CheckingView() {
   return (
     <Message icon="clock" title="招待を確認しています" text="会議の情報と参加する役割を確認しています。" role="status">
-      <a href="/" className="btn primary">
-        <Icon name="left" />
-        ミーティングを作成
-      </a>
+      <HomeLink className="btn primary" />
     </Message>
   );
 }
@@ -19,7 +18,7 @@ export function UnusableView({ problem, onRetry }: { problem: string | null; onR
     <Message
       icon={problem ? "info" : "link"}
       title={problem ? "招待を確認できませんでした" : "この招待リンクは使えません"}
-      text={problem ?? "リンクが正しいか、送ってくれた人に確認してください。"}
+      text={problem ?? <Sentences>{entryText.linkUnusable}</Sentences>}
       role="alert"
     >
       <Button icon="left" onClick={onRetry}>

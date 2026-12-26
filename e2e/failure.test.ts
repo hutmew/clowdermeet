@@ -7,7 +7,7 @@ import { after, before, describe, it } from "node:test";
 import type { Cable } from "./lib/cable.ts";
 import { round, say, talkIsRight, videoIsRight } from "./lib/finished.ts";
 import { allAreTold, Files, gather, heardBetween, notices, recordings } from "./lib/meeting.ts";
-import type { DesktopPerson, WebPerson } from "./lib/people.ts";
+import { DesktopPerson, WebPerson } from "./lib/people.ts";
 import { chordHertz, fullTime } from "./lib/signal.ts";
 import { run, sleep, Stack, until } from "./lib/stack.ts";
 import { shown, watch } from "./lib/video.ts";
@@ -17,6 +17,7 @@ const stack = new Stack("failure", 18080);
 let host: WebPerson;
 let coHost: WebPerson;
 let desktop: DesktopPerson;
+let link: string;
 let cable: Cable;
 
 /** Prints what each client shows whenever it changes. */
@@ -55,7 +56,7 @@ async function allHearOf(what: "failedVideo" | "interrupted") {
 }
 
 async function filesOf(n: number): Promise<Files> {
-  const recording = (await recordings(stack, host))[n];
+  const recording = (await recordings(host))[n];
   assert.ok(recording, `recording ${n + 1} is listed`);
   const folder = join(stack.recordings, recording.id);
   for (const name of readdirSync(folder)) say(`on disk: ${name}, ${round(statSync(join(folder, name)).size / 1e6)} MB`);
@@ -73,7 +74,7 @@ function isWhole(files: Files, from: number, to: number) {
 
 describe("something breaks during a recording", () => {
   before(async () => {
-    ({ host, coHost, desktop, cable } = await gather(stack));
+    ({ host, coHost, desktop, link, cable } = await gather(stack));
   }, { timeout: 180_000 });
 
   after(() => stack.stop());
@@ -266,7 +267,7 @@ describe("something breaks during a recording", () => {
     say(`everybody is told ${round((Date.now() - back) / 1000)} s after the server is there again`);
 
     const files = await filesOf(4);
-    const [recording] = (await recordings(stack, host)).slice(4);
+    const [recording] = (await recordings(host)).slice(4);
     assert.deepEqual([recording!.interrupted, recording!.video], [true, "complete"]);
     const listed = recording!.files.map(({ name }) => name);
     assert.deepEqual(readdirSync(files.folder).toSorted(), listed.toSorted(), "nothing is left over");
@@ -315,5 +316,26 @@ describe("something breaks during a recording", () => {
     say(`the video of the host stands still for ${round(frozenMs)} ms`);
     // Chrome alone takes 3 s.
     assert.ok(frozenMs > 200 && frozenMs < 600);
+  });
+
+  it("our server is killed while somebody waits at the door: they are still in the list and can be let in", async () => {
+    const visitor = await WebPerson.open(stack, "訪問", { hertz: 820, colour: "green" });
+    const app = new DesktopPerson(stack, "廊下", link, true);
+    await visitor.ask(link);
+    const bothWait = async () => (await coHost.whoAsks()).toSorted().join() === ["廊下", "訪問"].toSorted().join();
+    await until("both to be in the list", bothWait);
+    await stack.endServer("SIGKILL");
+    const isTold = "サーバーに接続できません。自動でもう一度試します。リクエストは2分ほど残ります。";
+    await visitor.page.getByText(isTold).waitFor();
+    await until("the desktop client to be told", async () => (await app.label("entry-offline")) === isTold);
+    await sleep(5000);
+    await stack.startServer();
+    await visitor.page.getByText(isTold).waitFor({ state: "hidden" });
+    await until("both to be in the list again", bothWait);
+    for (const name of ["廊下", "訪問"]) await coHost.letIn(name);
+    await visitor.isInside();
+    await until("the desktop client to be in the room", () => app.shows("leave"));
+    await until("the host to hear the visitor", async () => (await host.hears([820]))[820]! > 0.05);
+    assert.equal((await host.peopleListed()).length, 5);
   });
 });

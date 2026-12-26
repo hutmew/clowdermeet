@@ -1,27 +1,48 @@
-//! The menu that opens from a button.
+//! The menu that opens from a button, and the longer list to pick somebody from.
 
 use std::rc::Rc;
 
 use gpui_kit::base::{FocusTrapElement as _, Popover};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, App, Bounds, ElementId, Focusable as _, Pixels, Role, SharedString, Window, div, point,
-    px, size,
+    Anchor, App, Bounds, ElementId, Focusable as _, Pixels, Role, ScrollHandle, SharedString,
+    Window, div, point, px, size,
 };
 
 use super::button::{Button, Skin};
-use super::icon::Icon;
+use super::icon::{self, Icon};
 use super::space::Space;
 use super::theme::{self, Typed as _};
 
 /// One line of a menu.
 pub struct Choice {
-    pub id: &'static str,
-    pub icon: Icon,
+    pub id: SharedString,
+    pub icon: Option<Icon>,
     pub name: SharedString,
     /// Given for a choice between several, true for the one in force. That one gets a check mark.
     pub chosen: Option<bool>,
+    /// It opens a page in the browser, and has the sign for it.
+    pub leaves: bool,
     pub choose: Choose,
+}
+
+impl Choice {
+    pub fn new(
+        id: impl Into<SharedString>,
+        icon: impl Into<Option<Icon>>,
+        name: impl Into<SharedString>,
+        choose: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            icon: icon.into(),
+            name: name.into(),
+            chosen: None,
+            leaves: false,
+            choose: Rc::new(choose),
+        }
+    }
 }
 
 pub type Choose = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -37,7 +58,21 @@ pub fn menu(
     space: Space,
 ) -> Popover {
     let name = title.clone().unwrap_or_else(|| button.name());
-    lines(id, above, name, title, choices, space).trigger(button)
+    lines(id, above, name, title, choices, None, space).trigger(button)
+}
+
+/// Below the button and as wide as `width`. However many choices there are, the list is only as high as a few of
+/// them, and scrolls.
+pub fn list(
+    id: impl Into<ElementId>,
+    button: Button,
+    choices: Vec<Choice>,
+    width: Pixels,
+    space: Space,
+) -> Popover {
+    let name = button.name();
+    let height = (LINE_HEIGHT * 7.5).min(px(space.height) - px(24.));
+    lines(id, false, name, None, choices, Some((width, height)), space).trigger(button)
 }
 
 /// The same below something that does not open it. Whoever uses it says when it is open with
@@ -49,7 +84,7 @@ pub fn menu_below(
     choices: Vec<Choice>,
     space: Space,
 ) -> Popover {
-    lines(id, false, title.clone(), Some(title), choices, space)
+    lines(id, false, title.clone(), Some(title), choices, None, space)
         .trigger_with(|_, _, _| div().into_any_element())
         // Without a height it takes no clicks.
         .absolute()
@@ -65,6 +100,7 @@ fn lines(
     name: SharedString,
     title: Option<SharedString>,
     choices: Vec<Choice>,
+    list: Option<(Pixels, Pixels)>,
     space: Space,
 ) -> Popover {
     // The bars of the room keep every menu away from the upper and the lower edge.
@@ -96,12 +132,16 @@ fn lines(
             }
             let menu = cx.entity();
             let neighbours = lines.clone();
-            div()
+            let scroll = window
+                .use_keyed_state("scroll", cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone();
+            let scrolled = scroll.clone();
+            let padding = px(8.);
+            let words = div()
                 .focus_trap("menu", &focus)
                 .role(Role::Menu)
                 .aria_label(name)
-                .min_w(px(208.))
-                .p(px(8.))
                 .rounded(theme::radius(window))
                 .border_1()
                 .border_color(theme::LINE)
@@ -115,52 +155,84 @@ fn lines(
                         _ => return,
                     };
                     if let Some(at) = neighbours.iter().position(|line| line.is_focused(window)) {
-                        neighbours[(at + step) % neighbours.len()].focus(window, cx);
+                        let next = (at + step) % neighbours.len();
+                        neighbours[next].focus(window, cx);
+                        scrolled.scroll_to_item(next);
                         cx.stop_propagation();
                     }
+                });
+            let title = title.map(|title| {
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .typed(theme::SMALL)
+                    .text_color(theme::QUIET)
+                    .child(title)
+            });
+            let choices = choices.into_iter().zip(lines).map(|(choice, focus)| {
+                let menu = menu.clone();
+                let Choice {
+                    id,
+                    icon,
+                    name,
+                    chosen,
+                    leaves,
+                    choose,
+                } = choice;
+                let is_chosen = chosen == Some(true);
+                let skin = if is_chosen { CHOSEN } else { LINE };
+                let line = Button::new(id, name.clone(), skin);
+                match chosen {
+                    Some(chosen) => line.role(Role::MenuItemRadio).on(chosen),
+                    None => line.role(Role::MenuItem),
+                }
+                .track_focus(&focus)
+                .w_full()
+                .min_h(LINE_HEIGHT)
+                .px(px(14.))
+                .gap(px(11.))
+                .justify_start()
+                .children(icon.map(|icon| icon.view(px(17.), skin.ink)))
+                .child(div().min_w_0().truncate().child(name))
+                .when(leaves, |line| {
+                    line.child(Icon::Link.view(icon::SMALL, theme::QUIET).ml_auto())
                 })
-                .children(title.map(|title| {
+                .when(is_chosen, |line| {
+                    line.child(Icon::Check.view(px(17.), skin.ink).ml_auto())
+                })
+                .on_click(move |_, window, cx| {
+                    menu.update(cx, |menu, cx| menu.dismiss(window, cx));
+                    choose(window, cx);
+                })
+            });
+            match list {
+                None => words
+                    .min_w(px(208.))
+                    .p(padding)
+                    .children(title)
+                    .children(choices),
+                Some((width, height)) => words.w(width).child(
                     div()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .typed(theme::SMALL)
-                        .text_color(theme::QUIET)
-                        .child(title)
-                }))
-                .children(choices.into_iter().zip(lines).map(|(choice, focus)| {
-                    let menu = menu.clone();
-                    let Choice {
-                        id,
-                        icon,
-                        name,
-                        chosen,
-                        choose,
-                    } = choice;
-                    let is_chosen = chosen == Some(true);
-                    let skin = if is_chosen { CHOSEN } else { LINE };
-                    let line = Button::new(id, name.clone(), skin);
-                    match chosen {
-                        Some(chosen) => line.role(Role::MenuItemRadio).on(chosen),
-                        None => line.role(Role::MenuItem),
-                    }
-                    .track_focus(&focus)
-                    .w_full()
-                    .min_h(px(42.))
-                    .px(px(14.))
-                    .gap(px(11.))
-                    .justify_start()
-                    .child(icon.view(px(17.), skin.ink))
-                    .child(name)
-                    .when(is_chosen, |line| {
-                        line.child(Icon::Check.view(px(17.), skin.ink).ml_auto())
-                    })
-                    .on_click(move |_, window, cx| {
-                        menu.update(cx, |menu, cx| menu.dismiss(window, cx));
-                        choose(window, cx);
-                    })
-                }))
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .max_h(height)
+                        .child(
+                            div()
+                                .id("lines")
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .p(padding)
+                                .children(choices),
+                        )
+                        .vertical_scrollbar(&scroll),
+                ),
+            }
         })
 }
+
+const LINE_HEIGHT: Pixels = px(42.);
 
 /// Between a menu and the edge of the window.
 const BESIDE: Pixels = px(12.);

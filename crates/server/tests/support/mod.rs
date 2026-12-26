@@ -5,3 +5,4 @@ pub mod clicks;
 pub mod database;
 pub mod fakes;
 pub mod live;
+pub mod people;

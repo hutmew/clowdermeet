@@ -2,10 +2,13 @@
 // scripts/with-stack.sh --server pnpm --filter @clowdermeet/web e2e
 import { stat } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
-import type { RecordingManifest } from "../src/generated/protocol";
+import type { AppLoginResponse, RecordingManifest } from "../src/generated/protocol";
+import { waitLikeTheApp } from "./app";
 import {
+  answerRequest,
+  ask,
   chooseRecording,
-  createRoom,
+  createMeeting,
   expectPlaying,
   join,
   newPage,
@@ -14,6 +17,7 @@ import {
   people,
   voiceOf,
 } from "./fixtures";
+import { adminLink, newAccount, realPeople } from "./real-accounts";
 
 /** Three in the room, each with their role, and no recorder among them. */
 async function expectRoles(page: Page) {
@@ -33,14 +37,12 @@ const media = (element: HTMLMediaElement) => ({
 
 test("real server: record, come back after a reload, share, play, seek and save", async ({ browser }) => {
   test.setTimeout(240_000);
-  const host = await newPage(browser);
-  const coHost = await newPage(browser);
+  const [{ page: host }, { page: coHost, account }] = await realPeople(browser, ["参加者A", "参加者B"]);
   const guest = await newPage(browser);
-  await host.context().grantPermissions(["clipboard-read", "clipboard-write"]);
-  const links = await createRoom(host, "実サーバー確認");
-  await join(host, links.host, "司会", true);
-  await join(coHost, links.coHost, "相方");
-  await join(guest, links.guest, "ゲスト太郎", true);
+  const link = await createMeeting(host, { title: "実サーバー確認", coHosts: [account.name] });
+  await join(host, link, "司会", true);
+  await join(coHost, link, "相方");
+  await join(guest, link, "ゲスト太郎", true);
   await expectPlaying(host, "ゲスト太郎の映像");
   for (const page of [host, coHost, guest]) await expectRoles(page);
   await expect(listButton(guest)).toHaveCount(0);
@@ -125,17 +127,270 @@ test("real server: record, come back after a reload, share, play, seek and save"
   await expect(guest.locator(".player")).toHaveCount(0);
   expect(await asGuest()).toBe(403);
 
-  // A guest link made during the call works.
+  // The link that a co-host copies during the call is the same one.
   await coHost.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await openPeople(coHost);
-  await coHost.getByRole("button", { name: "ゲストの招待リンクをコピー" }).click();
+  await coHost.getByRole("button", { name: "招待リンクをコピー" }).click();
   await expect(coHost.getByText("コピーしました")).toBeVisible();
+  expect(await coHost.evaluate(() => navigator.clipboard.readText())).toBe(link);
   const invited = await newPage(browser);
-  await join(invited, await coHost.evaluate(() => navigator.clipboard.readText()), "後から");
+  await join(invited, link, "後から");
   await expect(invited.locator("footer").getByText("ゲスト", { exact: true })).toBeVisible();
 
   await invited.goto("/join/abc%ZZ");
   await expect(invited.getByRole("heading", { name: "この招待リンクは使えません" })).toBeVisible();
 
   for (const page of [host, coHost, guest, invited]) await page.context().close();
+});
+
+const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
+const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
+const radio = (page: Page, name: string) => page.getByRole("radio", { name, exact: true });
+const alert = (page: Page) => page.getByRole("alert");
+
+async function logIn(page: Page, email: string, password: string) {
+  await page.getByLabel("メールアドレス").fill(email);
+  await page.getByLabel("パスワード", { exact: true }).fill(password);
+  await button(page, "ログイン").click();
+}
+
+/** The sound of the others goes on arriving. */
+async function expectPlayingSound(page: Page) {
+  const sound = page.locator("body > audio").first();
+  const before = await sound.evaluate((audio: HTMLAudioElement) => audio.currentTime);
+  await expect.poll(() => sound.evaluate((audio: HTMLAudioElement) => audio.currentTime)).toBeGreaterThan(before + 0.5);
+}
+
+async function setPassword(page: Page, link: string, password: string) {
+  await page.goto(link);
+  await expect(heading(page, "パスワードの設定")).toBeVisible();
+  expect(new URL(page.url()).hash).toBe("");
+  await page.getByLabel("新しいパスワード", { exact: true }).fill(password);
+  await button(page, "設定してログイン").click();
+}
+
+/** Presses, and waits until the server has saved what that changes. */
+async function save(page: Page, press: () => Promise<unknown>) {
+  const answer = page.waitForResponse((response) => response.request().method() !== "GET");
+  await press();
+  expect((await answer).status()).toBe(200);
+}
+
+test("real server: from the first account to a meeting of two, and its settings", async ({ browser }) => {
+  const [first, second] = [newAccount("参加者C"), newAccount("参加者D")];
+  const host = await newPage(browser);
+  const other = await newPage(browser);
+  const wrong = "メールアドレスかパスワードが違います。";
+
+  // The page that the server's command leads to, and the own name.
+  const link = await adminLink(first.email);
+  await setPassword(host, link, "too short");
+  await expect(alert(host)).toHaveText("パスワードは15文字以上にしてください。");
+  await setPassword(host, link, first.password);
+  await expect(heading(host, "ホーム")).toBeVisible();
+  await expect(host.getByText(/^まだミーティングはありません。/)).toBeVisible();
+  await host.goto(link);
+  await expect(heading(host, "このリンクは使えません")).toBeVisible();
+  await host.goto("/settings");
+  await host.getByLabel("名前", { exact: true }).fill(first.name);
+  await button(host, "保存する").click();
+  await expect(host.getByText("名前を変更しました。")).toBeVisible();
+
+  // Somebody else gets an account.
+  await host.goto("/accounts");
+  await host.getByLabel("メールアドレス").fill(second.email);
+  await host.getByLabel("名前", { exact: true }).fill(second.name);
+  await button(host, "作成してリンクを発行").click();
+  const passwordLink = host.getByRole("textbox", { name: `${second.name}さんのパスワード設定用リンク` });
+  await setPassword(other, await passwordLink.inputValue(), second.password);
+  await expect(heading(other, "ホーム")).toBeVisible();
+  await other.goto("/accounts");
+  await expect(heading(other, "このページは表示できません")).toBeVisible();
+
+  // A meeting, which the co-host finds without a link.
+  await host.goto("/new");
+  await expect(radio(host, "リクエスト")).toBeChecked();
+  await host.getByRole("combobox", { name: "追加する人を選ぶ" }).selectOption({ label: second.name });
+  const mark = host.getByRole("checkbox", { name: `${second.name}さん：共同ホスト` });
+  await mark.check();
+  await button(host, "作成する").click();
+  const title = `${first.name}さんのミーティング`;
+  await expect(heading(host, title)).toBeVisible();
+  const [meeting, old] = [host.url(), await host.getByRole("textbox", { name: "招待リンク" }).inputValue()];
+  await other.goto("/");
+  await other.getByRole("link", { name: `${title}の設定` }).click();
+  await expect(heading(other, title)).toBeVisible();
+  await save(other, () => radio(other, "拒否").check());
+  await button(other, "招待リンクを作り直す").click();
+  await save(other, () => other.getByRole("dialog").getByRole("button", { name: "作り直す" }).click());
+  await expect(other.getByText(`に${second.name}さんが招待リンクを作り直しました。`)).toBeVisible();
+  await host.reload();
+  await expect(host.getByText(`に${second.name}さんが招待リンクを作り直しました。`)).toBeVisible();
+  await expect(host.getByRole("textbox", { name: "招待リンク" })).not.toHaveValue(old);
+  await expect(radio(host, "拒否")).toBeChecked();
+
+  // What the host changes is there after a reload, and counts for the other one at once.
+  await save(host, () => radio(host, "参加者全員").check());
+  await save(host, () => mark.uncheck());
+  await host.reload();
+  await expect(radio(host, "参加者全員")).toBeChecked();
+  await expect(mark).not.toBeChecked();
+  await radio(other, "許可").click();
+  await expect(heading(other, "このページは表示できません")).toBeVisible();
+  await other.goto("/");
+  await expect(other.getByText(`ホスト：${first.name}・招待メンバー`)).toBeVisible();
+  await other.getByRole("link", { name: `${title}の録画一覧` }).click();
+  await expect(other.getByText("完了した録画はまだありません。")).toBeVisible();
+  await other.goto(old);
+  await expect(heading(other, "この招待リンクは使えません")).toBeVisible();
+  // An invited person comes in although guests cannot.
+  await other.goto(await host.getByRole("textbox", { name: "招待リンク" }).inputValue());
+  await other.getByLabel("表示名").fill("出演者");
+  await button(other, "参加する").click();
+  await expect(button(other, "退出")).toBeVisible();
+  await other.goto("/");
+  expect(new URL(meeting).pathname).toMatch(/^\/meetings\/[^/]+$/);
+
+  // A new password ends the login in another browser. Logging out and in again.
+  const elsewhere = await newPage(browser);
+  await elsewhere.goto("/");
+  await logIn(elsewhere, first.email, "not the right password");
+  await expect(alert(elsewhere)).toHaveText(wrong);
+  await logIn(elsewhere, first.email, first.password);
+  await expect(heading(elsewhere, "ホーム")).toBeVisible();
+  await host.goto("/settings");
+  const logins = host.getByRole("region", { name: "ログイン中の端末" }).getByRole("listitem");
+  await expect(logins).toHaveCount(2);
+  const next = newAccount("").password;
+  await host.getByLabel("現在のパスワード", { exact: true }).fill("not the right password");
+  await host.getByLabel("新しいパスワード", { exact: true }).fill(next);
+  await button(host, "パスワードを変更する").click();
+  await expect(alert(host)).toHaveText("現在のパスワードが違います。");
+  await host.getByLabel("現在のパスワード", { exact: true }).fill(first.password);
+  await button(host, "パスワードを変更する").click();
+  await expect(host.getByText(/^パスワードを変更しました。/)).toBeVisible();
+  await expect(logins).toHaveCount(1);
+  await elsewhere.reload();
+  await expect(heading(elsewhere, "ログイン")).toBeVisible();
+  await logIn(elsewhere, first.email, next);
+  await expect(heading(elsewhere, "ホーム")).toBeVisible();
+  await button(elsewhere, `アカウント：${first.name}`).click();
+  await elsewhere.getByRole("menuitem", { name: "ログアウト" }).click();
+  await expect(heading(elsewhere, "ログイン")).toBeVisible();
+
+  // A stopped account is out at once, and in again when it goes on.
+  await host.goto("/accounts");
+  const choose = async (action: string) => {
+    await button(host, `${second.name}さんの操作`).click();
+    await host.getByRole("menuitem", { name: action, exact: true }).click();
+  };
+  await choose("停止する");
+  await host.getByRole("dialog").getByRole("button", { name: "停止する" }).click();
+  await expect(host.getByText("停止中")).toBeVisible();
+  await other.reload();
+  await logIn(other, second.email, second.password);
+  await expect(alert(other)).toHaveText(wrong);
+  await choose("再開する");
+  await expect(host.getByText("停止中")).toHaveCount(0);
+  await button(other, "ログイン").click();
+  await expect(heading(other, "ホーム")).toBeVisible();
+
+  for (const page of [host, other, elsewhere]) await page.context().close();
+});
+
+test("real server: ask and be let in, log in during the call, record, and take somebody out", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const [{ page: host }, { page: elsewhere, account }] = await realPeople(browser, ["参加者F", "参加者G"]);
+  const [guest, partner] = [await newPage(browser), await newPage(browser)];
+  const link = await createMeeting(host, { title: "お便りの会", coHosts: [account.name], guestEntry: "ask" });
+  await join(host, link, "司会");
+  await ask(guest, link, "ゲスト太郎");
+  await expect(host.getByTestId("requests-notice")).toContainText("参加のリクエストが1件あります。");
+  await expect(host).toHaveTitle("(1) 参加のリクエスト - clowdermeet");
+  await guest.reload();
+  await expect(guest.getByText(/^参加をリクエストしました。/)).toBeVisible();
+  await answerRequest(host, "ゲスト太郎", "許可");
+  await expect(button(guest, "退出")).toBeVisible();
+  await expect(people(host, 2)).toBeVisible();
+  await expect(host).toHaveTitle("clowdermeet");
+
+  // Somebody who has forgotten to log in is refused once, and does it during the call.
+  await ask(partner, link, "相方");
+  await answerRequest(host, "相方", "拒否");
+  await expect(alert(partner)).toHaveText("参加は許可されませんでした。");
+  await partner.reload();
+  await ask(partner, link, "相方");
+  await answerRequest(host, "相方", "許可");
+  await expect(button(partner, "退出")).toBeVisible();
+  await expect(voiceOf(host, "相方")).toContainText("ゲスト");
+  const logInHere = async () => {
+    await button(partner, "その他の操作").click();
+    await partner.getByRole("menuitem", { name: "ログイン" }).click();
+  };
+  await logInHere();
+  await logIn(partner, account.email, account.password);
+  await expect(partner.getByText("あなたの役割が「共同ホスト」に変わりました。")).toBeVisible();
+  await expect(partner.getByRole("dialog")).toHaveCount(0);
+  await expect(voiceOf(host, "相方")).toContainText("共同ホスト");
+  await expectPlayingSound(guest);
+
+  await chooseRecording(partner, "音声のみ");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("音声のみを録音中", { timeout: 30_000 });
+  await openPeople(partner);
+  await button(partner, "ゲスト太郎さんを退出させる").click();
+  const question = partner.getByRole("dialog");
+  await expect(question).toContainText("もう一度参加するには、ホストか共同ホストの許可が必要です。");
+  await question.getByRole("button", { name: "退出させる" }).click();
+  await expect(heading(guest, "会議から退出させられました")).toBeVisible();
+  await expect(people(partner, 2)).toBeVisible();
+  // The button that had the keyboard has gone with them.
+  await expect(partner.locator(".panel .scroller")).toBeFocused();
+  await button(guest, "もう一度参加する").click();
+  await ask(guest, link, "ゲスト太郎");
+  // Whoever is let in now reads first that it is recorded.
+  await answerRequest(partner, "ゲスト太郎", "許可");
+  await expect(button(guest, "録画中の会議に参加")).toBeVisible();
+  await expect(people(host, 2)).toBeVisible();
+  await button(guest, "録画中の会議に参加").click();
+  await expect(guest.getByTestId("recording-notice")).toHaveText("音声のみを録音中");
+  await chooseRecording(host, "録画を停止");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("", { timeout: 60_000 });
+
+  // The host changes the settings from inside, and the login of the other one ends in another place.
+  // Whoever has them open sees it.
+  for (const page of [host, partner]) await button(page, "ミーティングの設定").click();
+  await expect(radio(partner, "リクエスト")).toBeChecked();
+  await save(host, () => radio(host, "拒否").check());
+  await expect(radio(partner, "拒否")).toBeChecked();
+  for (const page of [host, partner]) await page.keyboard.press("Escape");
+  await button(guest, "退出").click();
+  await button(guest, "もう一度参加する").click();
+  await expect(heading(guest, "招待された人だけが参加できます")).toBeVisible();
+  await elsewhere.goto("/settings");
+  await button(elsewhere, "ほかの端末をすべてログアウト").click();
+  await elsewhere.getByRole("dialog").getByRole("button", { name: "ログアウトさせる" }).click();
+  await expect(partner.getByText("あなたの役割が「ゲスト」に変わりました。")).toBeVisible();
+  await expect(button(partner, "退出")).toBeVisible();
+  await expect(partner.getByRole("button", { name: "ミーティングの設定" })).toHaveCount(0);
+
+  for (const page of [host, elsewhere, guest, partner]) await page.context().close();
+});
+
+test("real server: the desktop app gets a login through the browser", async ({ browser }) => {
+  const [{ page, account }] = await realPeople(browser, ["参加者E"]);
+  const app = await waitLikeTheApp();
+  try {
+    await page.goto(app.address);
+    await expect(page.getByText(`${account.name}さんとしてログイン`)).toBeVisible();
+    await button(page, "許可する").click();
+    await expect(page.getByRole("heading", { name: "アプリに戻ってください" })).toBeVisible();
+    const data = { code: app.codes[0], verifier: app.verifier };
+    const answer = await page.request.post(new URL("/api/app-logins/token", process.env.CLOWDERMEET_SERVER).href, { data });
+    expect(((await answer.json()) as AppLoginResponse).account.display_name).toBe(account.name);
+    await page.goto("/settings");
+    await expect(page.getByRole("button", { name: "clowdermeet アプリをログアウトさせる" })).toBeVisible();
+  } finally {
+    app.close();
+  }
+  await page.context().close();
 });

@@ -51,35 +51,30 @@ async fn role_by_action() {
     let forbidden = StatusCode::FORBIDDEN;
     let unknown = StatusCode::UNAUTHORIZED;
     // start, upgrade, stop, list, file
-    let table: [(&str, Option<&str>, [StatusCode; 5]); 8] = [
-        ("host", Some(&room.host.session_token.0), [allowed; 5]),
-        ("co-host", Some(&room.co_host.session_token.0), [allowed; 5]),
-        ("guest", Some(&room.guest.session_token.0), [forbidden; 5]),
-        (
-            "host of another room",
-            Some(&other.host.session_token.0),
-            [forbidden; 5],
-        ),
-        ("no token", None, [unknown; 5]),
-        ("made up token", Some("0123abcd"), [unknown; 5]),
-        // Invite tokens are not session tokens.
-        (
-            "host invite",
-            Some(&room.invites.host.token.0),
-            [unknown; 5],
-        ),
+    let table: [(&str, Caller, [StatusCode; 5]); 10] = [
+        ("host", room.host.login(), [allowed; 5]),
+        ("co-host", room.co_host.login(), [allowed; 5]),
+        ("invited", room.invited.login(), [forbidden; 5]),
+        ("guest", (&room.guest).into(), [forbidden; 5]),
+        // The session alone is that of a guest.
+        ("host logged out", room.host.session(), [forbidden; 5]),
+        ("host of another room", (&other.host).into(), [forbidden; 5]),
+        ("nobody", ().into(), [unknown; 5]),
+        ("made up session", Caller::session("0123abcd"), [unknown; 5]),
+        // The link of the meeting is no session.
+        ("link", Caller::session(&room.invite.0), [unknown; 5]),
         (
             "media token",
-            Some(&room.host.livekit_token.0),
+            Caller::session(&room.host.livekit_token.0),
             [unknown; 5],
         ),
     ];
 
-    for (who, session, expected) in table {
+    for (who, caller, expected) in table {
         for ((action, method, path, mode), expected) in actions.iter().zip(expected) {
             // A role the client claims changes nothing.
             let body = mode.map(|mode| json!({"mode": mode, "role": "host"}));
-            let (status, value) = server.call(method.clone(), path, session, body).await;
+            let (status, value) = server.call(method.clone(), path, &caller, body).await;
             assert_eq!(status, expected, "{who} {action}: {value}");
             if expected != allowed {
                 let error: ApiError = serde_json::from_value(value).unwrap();
@@ -110,17 +105,20 @@ async fn a_refused_call_changes_nothing() {
 async fn late_joiners_are_told_before_and_on_joining() {
     let server = server().await;
     let room = server.room().await;
-    let info = format!("/api/invites/{}", room.invites.guest.token.0);
-    let get = async || server.call(Method::GET, &info, None, None).await.1;
+    let info = format!("/api/invites/{}", room.invite.0);
+    let get = async || server.call(Method::GET, &info, (), None).await.1;
     assert_eq!(
         get().await,
-        json!({"room_title": "Radio", "role": "guest", "recording_active": false})
+        json!({
+            "room_title": "Radio", "role": "guest", "entry": "open", "recording_active": false,
+            "logged_in_as": null,
+        })
     );
 
     let (status, value) = server.put(&room.host, "audio").await;
     assert_eq!((status, value), (StatusCode::OK, audio_only()));
     assert_eq!(get().await["recording_active"], true);
-    let late = server.join(&room.invites.guest.token).await;
+    let late = server.join(&room.invite, ()).await;
     assert_eq!(serde_json::to_value(&late.recording).unwrap(), audio_only());
     assert_eq!(server.last_told(), late.recording);
 
@@ -232,22 +230,22 @@ async fn nothing_starts_while_a_recording_is_being_stopped() {
 async fn an_empty_room_or_a_silent_media_server_means_no_recording() {
     let server = server().await;
     let room = server.room().await;
-    server.media.people.store(0, SeqCst);
+    server.media.everybody_leaves();
     assert_eq!(
         server.put(&room.host, "audio").await.0,
         StatusCode::CONFLICT
     );
 
-    server.media.people.store(1, SeqCst);
+    server.media.connect(&room.host);
     server.media.down.store(true, SeqCst);
     assert_eq!(
         server.put(&room.host, "audio").await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let path = format!("/api/invites/{}/join", room.invites.guest.token.0);
-    let body = json!({"display_name": "Late"});
+    let path = format!("/api/invites/{}/join", room.invite.0);
+    let body = json!({"display_name": "参加者C"});
     assert_eq!(
-        server.call(Method::POST, &path, None, Some(body)).await.0,
+        server.call(Method::POST, &path, (), Some(body)).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(server.audio.starts.load(SeqCst), 0);
@@ -309,7 +307,7 @@ async fn a_recorder_that_ends_because_the_room_closed_is_no_failure() {
     let server = server().await;
     let room = server.room().await;
     server.put(&room.host, "audio").await;
-    server.media.people.store(0, SeqCst);
+    server.media.everybody_leaves();
     server.audio.ended.store(true, SeqCst);
     server
         .wait_for(&room, |state| *state == RecordingState::Idle)
@@ -448,8 +446,8 @@ async fn a_video_that_cannot_be_stopped_keeps_the_room_at_stopping() {
     );
 
     // The video may still be recording, so nobody is told otherwise and nothing new starts.
-    let info = format!("/api/invites/{}", room.invites.guest.token.0);
-    let (_, info) = server.call(Method::GET, &info, None, None).await;
+    let info = format!("/api/invites/{}", room.invite.0);
+    let (_, info) = server.call(Method::GET, &info, (), None).await;
     assert_eq!(info["recording_active"], true);
     assert_eq!(server.last_told(), RecordingState::Stopping);
     assert_eq!(
@@ -729,7 +727,8 @@ fn page_token(room: &Room, job: &str) -> String {
 
 impl Server {
     async fn clock(&self, token: &str) -> (StatusCode, Value) {
-        self.call(Method::POST, "/api/egress/clock", Some(token), None)
+        let who = Caller::session(token);
+        self.call(Method::POST, "/api/egress/clock", who, None)
             .await
     }
 }
@@ -942,6 +941,7 @@ async fn whoever_is_still_in_the_call_is_told_what_is_true_after_a_restart() {
     let with = |recording: RecordingState| RoomMetadata {
         recording,
         recording_access: RecordingAccess::Everyone,
+        guest_entry: GuestEntry::Open,
     };
     let interrupted = RecordingState::Failed {
         reason: FailureReason::Interrupted,
@@ -1055,13 +1055,13 @@ async fn the_recording_ends_when_everyone_has_left() {
     server.put(&room.host, "video").await;
 
     // Gone for less than the grace period, as on a page reload.
-    server.media.people.store(0, SeqCst);
+    server.media.everybody_leaves();
     tokio::time::sleep(GRACE / 4).await;
-    server.media.people.store(1, SeqCst);
+    server.media.connect(&room.host);
     tokio::time::sleep(GRACE * 2).await;
     assert_eq!(server.audio.stops.load(SeqCst), 0);
 
-    server.media.people.store(0, SeqCst);
+    server.media.everybody_leaves();
     server
         .wait_for(&room, |state| *state == RecordingState::Idle)
         .await;
@@ -1082,11 +1082,11 @@ async fn files_are_served_to_the_room_and_nothing_else_is() {
         .iter()
         .map(|file| (&*file.name, file.size_bytes, file.kind.clone()))
         .collect();
-    let ann = RecordingFileKind::ParticipantAudio {
+    let own_file = RecordingFileKind::ParticipantAudio {
         participant_id: ParticipantId("p1".into()),
-        display_name: "Ann".into(),
+        display_name: "参加者A".into(),
     };
-    assert_eq!(listed[0], ("p1.wav", 8, ann));
+    assert_eq!(listed[0], ("p1.wav", 8, own_file));
     assert_eq!(listed[1].2, RecordingFileKind::MixedAudio);
     assert_eq!(listed[2].2, RecordingFileKind::Manifest);
     assert_eq!(
@@ -1094,7 +1094,7 @@ async fn files_are_served_to_the_room_and_nothing_else_is() {
         ("video.mp4", &RecordingFileKind::CompositeVideo)
     );
 
-    let session = Some(&*room.host.session_token.0);
+    let session = &room.host;
     let base = format!("/api/recordings/{}/files", recording.id);
     let (status, body) = server
         .call(Method::GET, &format!("{base}/p1.wav"), session, None)
@@ -1110,15 +1110,24 @@ async fn files_are_served_to_the_room_and_nothing_else_is() {
     );
 
     let ranged = server
-        .http
-        .get(format!("{}{base}/p1.wav", server.base))
-        .bearer_auth(&room.host.session_token.0)
+        .request(Method::GET, &format!("{base}/p1.wav"), &room.host)
         .header("range", "bytes=5-")
         .send()
         .await
         .unwrap();
     assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(ranged.text().await.unwrap(), "one");
+
+    // The one refusal without an `ApiError`. Players look at the header.
+    let behind = server
+        .request(Method::GET, &format!("{base}/p1.wav"), &room.host)
+        .header("range", "bytes=8-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(behind.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(behind.headers()["content-range"], "bytes */8");
+    assert_eq!(behind.text().await.unwrap(), "");
 
     std::fs::write(server.dir.path().join("secret"), b"secret").unwrap();
     for name in [
@@ -1153,7 +1162,7 @@ async fn a_running_recording_serves_no_files() {
     let folder = std::fs::read_dir(server.dir.path()).unwrap().next();
     let id = folder.unwrap().unwrap().file_name().into_string().unwrap();
     let file = format!("/api/recordings/{id}/files/mixed.wav");
-    let session = Some(&*room.host.session_token.0);
+    let session = &room.host;
     let get = async || server.call(Method::GET, &file, session, None).await.0;
     assert_eq!(get().await, StatusCode::NOT_FOUND);
     server.delete(&room.host).await;
@@ -1191,24 +1200,29 @@ async fn shutting_down_finishes_running_recordings() {
 }
 
 #[tokio::test]
-async fn guests_get_recordings_only_while_the_host_allows_it() {
+async fn guests_and_invited_people_get_recordings_only_while_the_host_allows_it() {
     let server = server().await;
     let room = server.room().await;
     server.put(&room.host, "audio").await;
     server.delete(&room.host).await;
     let recording = server.recordings(&room.host).await.remove(0).id;
     let file = format!("/api/recordings/{recording}/files/mixed.wav");
-    let guest = Some(&*room.guest.session_token.0);
-    let statuses = async || {
-        let (list, _) = server.list(&room.guest).await;
-        let (file, _) = server.call(Method::GET, &file, guest, None).await;
+    let statuses = async |who: &InCall| {
+        let (list, _) = server.list(who).await;
+        let (file, _) = server.call(Method::GET, &file, who, None).await;
         [list, file]
     };
-    assert_eq!(statuses().await, [StatusCode::FORBIDDEN; 2]);
-    server.allow(&room.host, RecordingAccess::Everyone).await;
-    assert_eq!(statuses().await, [StatusCode::OK; 2]);
-    server.allow(&room.host, RecordingAccess::Hosts).await;
-    assert_eq!(statuses().await, [StatusCode::FORBIDDEN; 2]);
+    let (hosts, everyone) = (RecordingAccess::Hosts, RecordingAccess::Everyone);
+    for (access, expected) in [
+        (hosts, StatusCode::FORBIDDEN),
+        (everyone, StatusCode::OK),
+        (hosts, StatusCode::FORBIDDEN),
+    ] {
+        server.allow(&room.host, access).await;
+        for who in [&room.guest, &room.invited] {
+            assert_eq!(statuses(who).await, [expected; 2], "{access:?}");
+        }
+    }
     assert_eq!(server.list(&room.co_host).await.0, StatusCode::OK);
 }
 
@@ -1222,8 +1236,7 @@ async fn a_browser_gets_files_with_the_cookie_from_joining() {
     let recording = server.recordings(&room.host).await.remove(0).id;
     let cookie = async |invite: &InviteToken| {
         let answer = server
-            .http
-            .post(format!("{}/api/invites/{}/join", server.base, invite.0))
+            .request(Method::POST, &format!("/api/invites/{}/join", invite.0), ())
             .json(&json!({"display_name": "Someone"}))
             .send()
             .await
@@ -1236,26 +1249,33 @@ async fn a_browser_gets_files_with_the_cookie_from_joining() {
         );
         value.to_owned()
     };
-    let host = cookie(&room.invites.host.token).await;
-    let guest = cookie(&room.invites.guest.token).await;
-    let stranger = cookie(&other.invites.host.token).await;
+    let guest = cookie(&room.invite).await;
+    let stranger = cookie(&other.invite).await;
+    assert!(guest.starts_with(&format!("clowdermeet-files-{}=", room.id)));
+    let login = |who: &InCall| format!("clowdermeet-login={}", who.somebody().login.0);
+    let (host, invited) = (login(&room.host), login(&room.invited));
     let get = async |path: &str, cookies: &str| {
-        let request = server.http.get(format!("{}{path}", server.base));
+        let request = server.request(Method::GET, path, ());
         let answer = request.header(header::COOKIE, cookies).send().await;
         let answer = answer.unwrap();
         (answer.status(), answer.headers().clone())
     };
     let file = format!("/api/recordings/{recording}/files/mixed.wav");
-    // The host tried the guest link in another tab.
+    // The host has opened the link in another tab without a login, and is the host all the same.
     let both = format!("theme=dark; {guest}; {host}");
     let (status, headers) = get(&file, &both).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(get(&file, &host).await.0, StatusCode::OK);
+    assert_eq!(get(&file, &invited).await.0, StatusCode::FORBIDDEN);
     assert_eq!(get(&file, &guest).await.0, StatusCode::FORBIDDEN);
     assert_eq!(get(&file, &stranger).await.0, StatusCode::UNAUTHORIZED);
-    // Other pages could make a browser send it, so it is good for nothing else.
+    server.allow(&room.host, RecordingAccess::Everyone).await;
+    assert_eq!(get(&file, &guest).await.0, StatusCode::OK);
+    assert_eq!(get(&file, &stranger).await.0, StatusCode::UNAUTHORIZED);
+    // It is for players and downloads and good for nothing else.
     let list = format!("/api/rooms/{}/recordings", room.id);
-    assert_eq!(get(&list, &host).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(get(&list, &guest).await.0, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -1270,9 +1290,9 @@ async fn a_running_transfer_ends_when_the_permission_does() {
     let size = 200_000_000;
     let path = server.dir.path().join(&recording.0).join("mixed.wav");
     std::fs::File::create(path).unwrap().set_len(size).unwrap();
-    let url = format!("{}/api/recordings/{recording}/files/mixed.wav", server.base);
-    let open = async |who: &JoinResponse| {
-        let request = server.http.get(&url).bearer_auth(&who.session_token.0);
+    let file = format!("/api/recordings/{recording}/files/mixed.wav");
+    let open = async |who: &InCall| {
+        let request = server.request(Method::GET, &file, who);
         let answer = request.send().await.unwrap();
         assert_eq!(answer.content_length(), Some(size));
         answer

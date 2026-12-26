@@ -1,10 +1,16 @@
 import type { ComponentProps } from "react";
 
+/**
+ * Of a name, as MAX_NAME_CHARS in crates/server/src/accounts.rs. The browser counts some characters twice, such as
+ * emoji, so it never lets through more than the server.
+ */
+const maxLength = 64;
+
 export function Field({ label, ...input }: ComponentProps<"input"> & { label: string }) {
   return (
     <label className="field">
       {label}
-      <input autoComplete="off" maxLength={60} {...input} />
+      <input autoComplete="off" maxLength={maxLength} {...input} />
     </label>
   );
 }

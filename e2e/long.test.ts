@@ -79,7 +79,7 @@ describe(`${minutes} minutes with three people and video`, () => {
         await host.perform("talk");
         reload.gone = Date.now();
         await coHost.page.reload();
-        await coHost.page.getByRole("button", { name: "退出" }).waitFor();
+        await coHost.isInside();
         reload.back = Date.now();
       }
     }
@@ -89,7 +89,7 @@ describe(`${minutes} minutes with three people and video`, () => {
     await allAreTold([host, coHost, desktop], "", 150);
     say(`everybody can go on ${round((Date.now() - asked) / 1000)} s after stop`);
     assert.ok(Date.now() - asked < 10_000, "a stop does not take longer the longer the recording is");
-    const [recording] = await recordings(stack, host);
+    const [recording] = await recordings(host);
     say(`the video is finished ${round((Date.now() - asked) / 1000)} s after stop`);
     assert.equal(recording?.video, "complete");
     files = new Files(join(stack.recordings, recording.id));

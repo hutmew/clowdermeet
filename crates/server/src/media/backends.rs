@@ -1,11 +1,12 @@
 //! What the server needs from the media server and the two recorders.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use clowdermeet_protocol::{
-    LivekitToken, ParticipantAttributes, ParticipantId, RecordingId, RecordingManifest, RoomId,
-    RoomMetadata, UnixMillis,
+    LivekitToken, ParticipantAttributes, ParticipantId, RecordingId, RecordingManifest, Role,
+    RoomId, RoomMetadata, UnixMillis,
 };
 pub use clowdermeet_recorder::pieces_of;
 use clowdermeet_recorder::{RecorderConfig, RecorderHandle};
@@ -24,8 +25,8 @@ pub struct BadWebhook;
 /// Who is in a media room.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Occupants {
-    /// Not counting recorders.
-    pub people: usize,
+    /// With the role that everybody sees next to them, if there is one. Recorders are no people.
+    pub people: HashMap<ParticipantId, Option<Role>>,
     /// Ids of the video jobs that have joined the room to record it. They stay for a while after they
     /// have ended.
     pub video_jobs: Vec<String>,
@@ -61,6 +62,18 @@ pub trait MediaServer: Send + Sync {
 
     /// Nobody, if the room does not exist.
     async fn occupants(&self, room: &RoomId) -> anyhow::Result<Occupants>;
+
+    /// Changes what everybody sees about a participant. Does nothing if nobody with this id is in the room.
+    async fn set_attributes(
+        &self,
+        room: &RoomId,
+        participant: &ParticipantId,
+        attributes: &ParticipantAttributes,
+    ) -> anyhow::Result<()>;
+
+    /// Ends the connection of a participant and stops the tokens that they have. Succeeds too if they are not
+    /// there.
+    async fn remove(&self, room: &RoomId, participant: &ParticipantId) -> anyhow::Result<()>;
 
     /// The room and the id of the video job whose page has this token.
     fn video_job(&self, token: &LivekitToken) -> Option<(RoomId, String)>;

@@ -14,11 +14,13 @@ use clowdermeet_server::media::livekit::LiveKit;
 use clowdermeet_server::{App, Config, Store, Timing, serve};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::database::new_database;
+pub use super::people::*;
 
 pub const KEY: &str = "test-key";
 pub const SECRET: &str = "test-secret-that-is-long-enough-to-sign";
@@ -28,21 +30,94 @@ pub const VIDEO_ABSENT: Duration = Duration::from_millis(200);
 pub const VIDEO_SILENT: Duration = Duration::from_millis(300);
 pub const LATE_VIDEO: Duration = Duration::from_secs(2);
 pub const FILE_CHECK: Duration = Duration::from_millis(50);
+pub const ROLES: Duration = Duration::from_millis(50);
+pub const HOUR: Duration = Duration::from_secs(3600);
 /// What Egress writes. Its pictures say that it begins 1438 ms after the audio files.
 pub const VIDEO: &[u8] = include_bytes!("../../../recorder/tests/data/egress.mp4");
 pub const VIDEO_STARTED_AT: u64 = 1_000 + 1_438;
 /// A little more than the video.
 const AUDIO_SECONDS: u64 = 7;
 
+/// Who is connected to each room, and what everybody sees next to them.
+pub type Connected = HashMap<RoomId, HashMap<ParticipantId, Option<Role>>>;
+
 pub struct FakeMedia {
     /// The real one for what works offline: tokens and webhook signatures.
     pub offline: LiveKit,
     pub video: Arc<FakeVideo>,
-    pub people: AtomicUsize,
+    pub connected: Mutex<Connected>,
     pub down: AtomicBool,
+    /// Questions about these rooms fail.
+    pub broken: Mutex<HashSet<RoomId>>,
+    /// Questions about these rooms are never answered.
+    pub stuck: Mutex<HashSet<RoomId>>,
     pub told: Mutex<Vec<RoomMetadata>>,
     /// What each room has now. Like its people, it outlives the server.
     pub rooms: Mutex<HashMap<RoomId, RoomMetadata>>,
+    /// How often a room was opened for somebody who comes in.
+    pub opened: AtomicUsize,
+    /// Every change of what is seen next to somebody.
+    pub labelled: Mutex<Vec<(ParticipantId, Role)>>,
+    /// Everybody whom the server did not want there any more, also if they were not connected.
+    pub removed: Mutex<Vec<ParticipantId>>,
+    /// Nobody can be taken out.
+    pub fail_remove: AtomicBool,
+}
+
+impl FakeMedia {
+    /// Somebody connects with their token, which has the role from when it was made.
+    pub fn connect(&self, who: &JoinResponse) {
+        self.connect_as(&who.room_id, &who.participant_id, Some(who.role));
+    }
+
+    pub fn connect_as(&self, room: &RoomId, person: &ParticipantId, shown: Option<Role>) {
+        let mut connected = self.connected.lock().unwrap();
+        let people = connected.entry(room.clone()).or_default();
+        people.insert(person.clone(), shown);
+        // The real one has a room as soon as somebody is there.
+        self.rooms.lock().unwrap().entry(room.clone()).or_default();
+    }
+
+    pub fn leave(&self, who: &JoinResponse) {
+        let mut connected = self.connected.lock().unwrap();
+        let people = connected.entry(who.room_id.clone()).or_default();
+        people.remove(&who.participant_id);
+    }
+
+    pub fn everybody_leaves(&self) {
+        self.connected.lock().unwrap().clear();
+    }
+
+    /// None if they are not there.
+    pub fn shown(&self, who: &JoinResponse) -> Option<Role> {
+        let connected = self.connected.lock().unwrap();
+        *connected.get(&who.room_id)?.get(&who.participant_id)?
+    }
+
+    pub fn is_there(&self, who: &JoinResponse) -> bool {
+        let connected = self.connected.lock().unwrap();
+        let people = connected.get(&who.room_id);
+        people.is_some_and(|people| people.contains_key(&who.participant_id))
+    }
+
+    pub fn was_removed(&self, who: &JoinResponse) -> bool {
+        self.removed.lock().unwrap().contains(&who.participant_id)
+    }
+
+    /// Everything that a stranger could make the media server do.
+    pub fn calls(&self) -> usize {
+        let told = self.told.lock().unwrap().len();
+        told + self.opened.load(SeqCst) + self.removed.lock().unwrap().len()
+    }
+
+    async fn answer(&self, room: &RoomId) -> anyhow::Result<()> {
+        if self.stuck.lock().unwrap().contains(room) {
+            std::future::pending::<()>().await;
+        }
+        let is_broken = self.broken.lock().unwrap().contains(room);
+        anyhow::ensure!(!is_broken && !self.down.load(SeqCst), "down");
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -61,8 +136,10 @@ impl MediaServer for FakeMedia {
         self.offline.recorder_token(room, identity)
     }
 
-    async fn open_room(&self, _: &RoomId) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.down.load(SeqCst), "down");
+    async fn open_room(&self, room: &RoomId) -> anyhow::Result<()> {
+        self.answer(room).await?;
+        self.opened.fetch_add(1, SeqCst);
+        self.rooms.lock().unwrap().entry(room.clone()).or_default();
         Ok(())
     }
 
@@ -73,7 +150,7 @@ impl MediaServer for FakeMedia {
     }
 
     async fn set_metadata(&self, room: &RoomId, metadata: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.down.load(SeqCst), "down");
+        self.answer(room).await?;
         let metadata = RoomMetadata::from_json(metadata)?;
         self.told.lock().unwrap().push(metadata.clone());
         self.rooms.lock().unwrap().insert(room.clone(), metadata);
@@ -81,13 +158,14 @@ impl MediaServer for FakeMedia {
     }
 
     async fn occupants(&self, room: &RoomId) -> anyhow::Result<Occupants> {
-        anyhow::ensure!(!self.down.load(SeqCst), "down");
+        self.answer(room).await?;
         let dead = self.video.dead.lock().unwrap();
         let elsewhere = self.video.rooms.lock().unwrap();
         let is_here = |id: &String| elsewhere.get(id).is_none_or(|other| other == room);
         let jobs = self.video.jobs.lock().unwrap();
+        let connected = self.connected.lock().unwrap();
         Ok(Occupants {
-            people: self.people.load(SeqCst),
+            people: connected.get(room).cloned().unwrap_or_default(),
             video_jobs: jobs
                 .iter()
                 .filter(|(id, (status, _))| !status.has_ended() && !dead.contains(*id))
@@ -95,6 +173,33 @@ impl MediaServer for FakeMedia {
                 .map(|(id, _)| id.clone())
                 .collect(),
         })
+    }
+
+    async fn set_attributes(
+        &self,
+        room: &RoomId,
+        participant: &ParticipantId,
+        attributes: &ParticipantAttributes,
+    ) -> anyhow::Result<()> {
+        self.answer(room).await?;
+        let mut connected = self.connected.lock().unwrap();
+        let people = connected.get_mut(room);
+        if let Some(shown) = people.and_then(|people| people.get_mut(participant)) {
+            *shown = Some(attributes.role);
+            let change = (participant.clone(), attributes.role);
+            self.labelled.lock().unwrap().push(change);
+        }
+        Ok(())
+    }
+
+    async fn remove(&self, room: &RoomId, participant: &ParticipantId) -> anyhow::Result<()> {
+        self.answer(room).await?;
+        anyhow::ensure!(!self.fail_remove.load(SeqCst), "not now");
+        self.removed.lock().unwrap().push(participant.clone());
+        if let Some(people) = self.connected.lock().unwrap().get_mut(room) {
+            people.remove(participant);
+        }
+        Ok(())
     }
 
     fn video_job(&self, token: &LivekitToken) -> Option<(RoomId, String)> {
@@ -148,7 +253,7 @@ impl AudioRecorder for FakeAudio {
             duration_samples: AUDIO_SECONDS * 48_000,
             participants: vec![AudioTrack {
                 participant_id: ParticipantId("p1".into()),
-                display_name: "Ann".into(),
+                display_name: "参加者A".into(),
                 file: "p1.wav".into(),
                 offset_samples: 0,
                 gaps: vec![],
@@ -290,75 +395,51 @@ pub struct Server {
     pub dir: Arc<TempDir>,
     pub web_dir: Arc<TempDir>,
     pub database: String,
+    /// The same database, for what no route can do.
+    pub store: Store,
+    pub pool: PgPool,
+    config: Config,
+    accounts: AtomicUsize,
 }
 
+/// A meeting with one of each role in the call. Whoever has its link comes in.
 pub struct Room {
     pub id: RoomId,
-    pub invites: RoomInvites,
-    pub host: JoinResponse,
-    pub co_host: JoinResponse,
-    pub guest: JoinResponse,
+    pub invite: InviteToken,
+    pub host: InCall,
+    pub co_host: InCall,
+    pub invited: InCall,
+    pub guest: InCall,
+}
+
+impl Room {
+    pub fn path(&self, rest: &str) -> String {
+        format!("/api/rooms/{}/{rest}", self.id)
+    }
+
+    pub fn everybody(&self) -> [&InCall; 4] {
+        [&self.host, &self.co_host, &self.invited, &self.guest]
+    }
 }
 
 pub async fn server() -> Server {
-    server_with(Duration::from_secs(3600), Duration::from_secs(3600)).await
+    server_with(|_| {}).await
 }
 
-pub async fn server_with(invite_ttl: Duration, session_ttl: Duration) -> Server {
+pub async fn server_with(change: impl FnOnce(&mut Config)) -> Server {
+    start(change, new_database().await).await
+}
+
+pub async fn start(change: impl FnOnce(&mut Config), database: String) -> Server {
     let folder = || Arc::new(TempDir::new().unwrap());
-    let database = new_database().await;
-    start(invite_ttl, session_ttl, folder(), folder(), database).await
-}
-
-pub async fn start(
-    invite_ttl: Duration,
-    session_ttl: Duration,
-    dir: Arc<TempDir>,
-    web_dir: Arc<TempDir>,
-    database: String,
-) -> Server {
-    let (video, rooms) = Default::default();
-    start_with(
-        invite_ttl,
-        session_ttl,
-        dir,
-        web_dir,
-        database,
-        video,
-        rooms,
-    )
-    .await
-}
-
-async fn start_with(
-    invite_ttl: Duration,
-    session_ttl: Duration,
-    dir: Arc<TempDir>,
-    web_dir: Arc<TempDir>,
-    database: String,
-    video: FakeVideo,
-    rooms: HashMap<RoomId, RoomMetadata>,
-) -> Server {
-    let audio = Arc::new(AudioLog::default());
-    let video = Arc::new(FakeVideo {
-        dir: dir.path().to_owned(),
-        ..video
-    });
-    let media = Arc::new(FakeMedia {
-        offline: LiveKit::new("ws://127.0.0.1:1", KEY, SECRET),
-        video: video.clone(),
-        people: AtomicUsize::new(3),
-        down: AtomicBool::new(false),
-        told: Mutex::default(),
-        rooms: Mutex::new(rooms),
-    });
-    let config = Config {
+    let (dir, web_dir) = (folder(), folder());
+    let mut config = Config {
         web_origin: "http://web.test".into(),
         livekit_url: "ws://media.test".into(),
         recordings_dir: dir.path().to_owned(),
         web_dir: web_dir.path().to_owned(),
-        invite_ttl,
-        session_ttl,
+        login_ttl: HOUR,
+        session_ttl: HOUR,
         timing: Timing {
             poll: Duration::from_millis(20),
             empty_grace: GRACE,
@@ -367,12 +448,55 @@ async fn start_with(
             video_silent: VIDEO_SILENT,
             late_video: LATE_VIDEO,
             file_check: FILE_CHECK,
+            roles: ROLES,
+            media_patience: Duration::from_millis(500),
             ..Timing::default()
         },
     };
+    change(&mut config);
+    let before = Before::default();
+    start_with(config, dir, web_dir, database, before).await
+}
+
+/// What outlives a server.
+#[derive(Default)]
+struct Before {
+    video: FakeVideo,
+    rooms: HashMap<RoomId, RoomMetadata>,
+    connected: Connected,
+    accounts: usize,
+}
+
+async fn start_with(
+    config: Config,
+    dir: Arc<TempDir>,
+    web_dir: Arc<TempDir>,
+    database: String,
+    before: Before,
+) -> Server {
+    let audio = Arc::new(AudioLog::default());
+    let video = Arc::new(FakeVideo {
+        dir: dir.path().to_owned(),
+        ..before.video
+    });
+    let media = Arc::new(FakeMedia {
+        offline: LiveKit::new("ws://127.0.0.1:1", KEY, SECRET),
+        video: video.clone(),
+        connected: Mutex::new(before.connected),
+        down: AtomicBool::new(false),
+        broken: Mutex::default(),
+        stuck: Mutex::default(),
+        told: Mutex::default(),
+        rooms: Mutex::new(before.rooms),
+        opened: AtomicUsize::new(0),
+        labelled: Mutex::default(),
+        removed: Mutex::default(),
+        fail_remove: AtomicBool::new(false),
+    });
+    let store = Store::open(&database).await.unwrap();
     let app = App::new(
-        config,
-        Store::open(&database).await.unwrap(),
+        config.clone(),
+        store.clone(),
         media.clone(),
         Arc::new(FakeAudio(audio.clone())),
         video.clone(),
@@ -396,7 +520,11 @@ async fn start_with(
         video,
         dir,
         web_dir,
+        pool: PgPool::connect(&database).await.unwrap(),
         database,
+        store,
+        config,
+        accounts: AtomicUsize::new(before.accounts),
     }
 }
 
@@ -415,104 +543,242 @@ impl Server {
     }
 
     async fn next(self) -> Self {
-        let hour = Duration::from_secs(3600);
-        let video = FakeVideo {
-            jobs: Mutex::new(self.video.jobs.lock().unwrap().clone()),
-            rooms: Mutex::new(self.video.rooms.lock().unwrap().clone()),
-            starts: AtomicUsize::new(self.video.starts.load(SeqCst)),
-            ..Default::default()
+        let before = Before {
+            video: FakeVideo {
+                jobs: Mutex::new(self.video.jobs.lock().unwrap().clone()),
+                rooms: Mutex::new(self.video.rooms.lock().unwrap().clone()),
+                starts: AtomicUsize::new(self.video.starts.load(SeqCst)),
+                ..Default::default()
+            },
+            rooms: self.media.rooms.lock().unwrap().clone(),
+            connected: self.media.connected.lock().unwrap().clone(),
+            accounts: self.accounts.load(SeqCst),
         };
-        let rooms = self.media.rooms.lock().unwrap().clone();
         let (dir, web_dir, database) = (self.dir, self.web_dir, self.database);
-        start_with(hour, hour, dir, web_dir, database, video, rooms).await
+        start_with(self.config, dir, web_dir, database, before).await
+    }
+
+    pub fn request(
+        &self,
+        method: Method,
+        path: &str,
+        who: impl Into<Caller>,
+    ) -> reqwest::RequestBuilder {
+        let request = self.http.request(method, format!("{}{path}", self.base));
+        sent_by(request, &who.into())
     }
 
     pub async fn call(
         &self,
         method: Method,
         path: &str,
-        session: Option<&str>,
+        who: impl Into<Caller>,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let mut request = self.http.request(method, format!("{}{path}", self.base));
-        if let Some(session) = session {
-            request = request.header("authorization", format!("Bearer {session}"));
-        }
+        let mut request = self.request(method, path, who);
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await.unwrap();
-        let status = response.status();
-        let bytes = response.bytes().await.unwrap();
-        let value = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-        (status, value)
+        answer_of(request.send().await.unwrap()).await
     }
 
-    pub async fn create(&self) -> CreateRoomResponse {
-        self.create_for(RecordingAccess::Hosts).await
-    }
-
-    pub async fn create_for(&self, access: RecordingAccess) -> CreateRoomResponse {
-        let body = json!({
-            "title": "Radio",
-            "host_name": "Hana",
-            "co_host_names": ["Ken"],
-            "recording_access": access,
-        });
-        let (status, value) = self
-            .call(Method::POST, "/api/rooms", None, Some(body))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
+    /// The answer to a call that has to work.
+    pub async fn ask<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        who: impl Into<Caller>,
+        body: Option<Value>,
+    ) -> T {
+        let (status, value) = self.call(method, path, who, body).await;
+        assert!(status.is_success(), "{path}: {status} {value}");
         serde_json::from_value(value).unwrap()
     }
 
-    pub async fn join(&self, invite: &InviteToken) -> JoinResponse {
-        let path = format!("/api/invites/{}/join", invite.0);
-        let body = json!({"display_name": "Someone"});
-        let (status, value) = self.call(Method::POST, &path, None, Some(body)).await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        serde_json::from_value(value).unwrap()
+    /// Changes the database behind the server's back, for instance to make something older.
+    pub async fn sql(&self, change: &str) -> u64 {
+        let change = sqlx::query(sqlx::AssertSqlSafe(change.to_owned()));
+        change.execute(&self.pool).await.unwrap().rows_affected()
     }
 
-    pub async fn room(&self) -> Room {
-        let CreateRoomResponse { room_id, invites } = self.create().await;
-        Room {
-            id: room_id,
-            host: self.join(&invites.host.token).await,
-            co_host: self.join(&invites.co_hosts[0].token).await,
-            guest: self.join(&invites.guest.token).await,
-            invites,
+    pub async fn count(&self, query: &str) -> i64 {
+        let query = sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()));
+        query.fetch_one(&self.pool).await.unwrap()
+    }
+
+    /// Makes a change at the moment at which `asking` waits for the row of `table` with this id, so after it has
+    /// looked at everything for the first time.
+    pub async fn overtake<T>(
+        &self,
+        (table, id): (&str, &str),
+        change: &str,
+        asking: impl Future<Output = T>,
+    ) -> T {
+        let mut first = self.pool.begin().await.unwrap();
+        let lock = format!("select from {table} where id = '{id}' for no key update");
+        let lock = sqlx::query(sqlx::AssertSqlSafe(lock));
+        lock.execute(&mut *first).await.unwrap();
+        let change = async {
+            let waits = "select count(*) from pg_stat_activity
+                where datname = current_database() and wait_event_type = 'Lock'";
+            self.until("somebody waits", async || self.count(waits).await > 0)
+                .await;
+            let change = sqlx::query(sqlx::AssertSqlSafe(change.to_owned()));
+            change.execute(&mut *first).await.unwrap();
+            first.commit().await.unwrap();
+        };
+        tokio::join!(asking, change).0
+    }
+
+    /// A new account, logged in, with a name that is not taken.
+    pub async fn account(&self) -> Somebody {
+        let number = self.accounts.fetch_add(1, SeqCst) + 1;
+        let (email, name) = (
+            format!("sanka{number}@example.com"),
+            format!("参加者{number}"),
+        );
+        new_account(&self.store, &email, &name, self.config.login_ttl).await
+    }
+
+    /// Another login of an account that has logged in before.
+    pub async fn log_in(&self, account: &AccountId) -> Somebody {
+        let query = sqlx::query_scalar("select password_hash from accounts where id = $1");
+        let hash: String = query.bind(&account.0).fetch_one(&self.pool).await.unwrap();
+        let device = device();
+        let entered = self
+            .store
+            .log_in(account, &hash, &device, self.config.login_ttl);
+        let entered = entered.await.unwrap().unwrap();
+        Somebody {
+            account: entered.account,
+            login: entered.login,
         }
     }
 
-    pub async fn put(&self, who: &JoinResponse, mode: &str) -> (StatusCode, Value) {
+    /// A meeting of this account.
+    pub async fn create(&self, host: &Somebody, settings: Value) -> Meeting {
+        let mut body = json!({
+            "title": "Radio", "invited": [], "guest_entry": "open", "recording_access": "hosts",
+        });
+        for (name, value) in settings.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        self.ask(Method::POST, "/api/rooms", host, Some(body)).await
+    }
+
+    pub async fn try_to_join(
+        &self,
+        invite: &InviteToken,
+        who: impl Into<Caller>,
+        request: Option<&RequestToken>,
+    ) -> (StatusCode, Value) {
+        let path = format!("/api/invites/{}/join", invite.0);
+        let body = json!({"display_name": "Someone", "request": request});
+        self.call(Method::POST, &path, who, Some(body)).await
+    }
+
+    /// Without connecting to the media room.
+    pub async fn join(&self, invite: &InviteToken, who: impl Into<Caller>) -> JoinResponse {
+        let (status, value) = self.try_to_join(invite, who, None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// Comes in with the login of this account, or as a guest, and connects.
+    pub async fn come_in(&self, invite: &InviteToken, account: Option<&Somebody>) -> InCall {
+        let who = account.map(Caller::from).unwrap_or_default();
+        let joined = self.join(invite, who).await;
+        self.media.connect(&joined);
+        InCall {
+            account: account.cloned(),
+            joined,
+        }
+    }
+
+    pub async fn rejoin(&self, who: impl Into<Caller>, room: &RoomId) -> (StatusCode, Value) {
+        let path = format!("/api/rooms/{room}/rejoin");
+        self.call(Method::POST, &path, who, None).await
+    }
+
+    pub async fn room(&self) -> Room {
+        let (host, co_host, invited) = tokio::join!(self.account(), self.account(), self.account());
+        let list = json!({"invited": [
+            {"account_id": co_host.id(), "co_host": true},
+            {"account_id": invited.id(), "co_host": false},
+        ]});
+        let meeting = self.create(&host, list).await;
+        let invite = InviteToken::from_link(&meeting.url).unwrap();
+        let come_in = |account| self.come_in(&invite, account);
+        Room {
+            id: meeting.room_id,
+            host: come_in(Some(&host)).await,
+            co_host: come_in(Some(&co_host)).await,
+            invited: come_in(Some(&invited)).await,
+            guest: come_in(None).await,
+            invite,
+        }
+    }
+
+    pub async fn meeting(&self, who: impl Into<Caller>, room: &RoomId) -> Meeting {
+        self.ask(Method::GET, &format!("/api/rooms/{room}"), who, None)
+            .await
+    }
+
+    pub async fn set_guest_entry(&self, room: &Room, guest_entry: &str) {
+        let body = json!({ "guest_entry": guest_entry });
+        let path = room.path("guest-entry");
+        let _: Meeting = self.ask(Method::PUT, &path, &room.host, Some(body)).await;
+    }
+
+    /// Asks again and again until it is true.
+    pub async fn until(&self, what: &str, is_true: impl AsyncFn() -> bool) {
+        for _ in 0..500 {
+            if is_true().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    pub async fn until_shown(&self, who: &JoinResponse, role: Role) {
+        let is_shown = async || self.media.shown(who) == Some(role);
+        self.until(&format!("shown as {role:?}"), is_shown).await;
+    }
+
+    pub async fn until_gone(&self, who: &JoinResponse) {
+        self.until("taken out", async || !self.media.is_there(who))
+            .await;
+    }
+
+    /// Enough rounds that everything has been corrected that would be.
+    pub async fn some_rounds(&self) {
+        tokio::time::sleep(ROLES * 5).await;
+    }
+
+    pub async fn put(&self, who: &InCall, mode: &str) -> (StatusCode, Value) {
         let path = format!("/api/rooms/{}/recording", who.room_id);
         let body = json!({ "mode": mode });
-        self.call(Method::PUT, &path, Some(&who.session_token.0), Some(body))
-            .await
+        self.call(Method::PUT, &path, who, Some(body)).await
     }
 
-    pub async fn delete(&self, who: &JoinResponse) -> (StatusCode, Value) {
+    pub async fn delete(&self, who: &InCall) -> (StatusCode, Value) {
         let path = format!("/api/rooms/{}/recording", who.room_id);
-        self.call(Method::DELETE, &path, Some(&who.session_token.0), None)
-            .await
+        self.call(Method::DELETE, &path, who, None).await
     }
 
-    pub async fn allow(&self, who: &JoinResponse, access: RecordingAccess) -> (StatusCode, Value) {
+    pub async fn allow(&self, who: &InCall, access: RecordingAccess) -> (StatusCode, Value) {
         let path = format!("/api/rooms/{}/recording-access", who.room_id);
         let body = json!({ "recording_access": access });
-        self.call(Method::PUT, &path, Some(&who.session_token.0), Some(body))
-            .await
+        self.call(Method::PUT, &path, who, Some(body)).await
     }
 
-    pub async fn list(&self, who: &JoinResponse) -> (StatusCode, Value) {
+    pub async fn list(&self, who: &InCall) -> (StatusCode, Value) {
         let path = format!("/api/rooms/{}/recordings", who.room_id);
-        self.call(Method::GET, &path, Some(&who.session_token.0), None)
-            .await
+        self.call(Method::GET, &path, who, None).await
     }
 
-    pub async fn recordings(&self, who: &JoinResponse) -> Vec<RecordingSummary> {
+    pub async fn recordings(&self, who: &InCall) -> Vec<RecordingSummary> {
         let (status, value) = self.list(who).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         serde_json::from_value::<RecordingList>(value)
@@ -521,7 +787,7 @@ impl Server {
     }
 
     /// The same once no video is being finished any more.
-    pub async fn finished_recordings(&self, who: &JoinResponse) -> Vec<RecordingSummary> {
+    pub async fn finished_recordings(&self, who: &InCall) -> Vec<RecordingSummary> {
         for _ in 0..500 {
             let recordings = self.recordings(who).await;
             let is_open =
@@ -554,7 +820,7 @@ impl Server {
 
     /// The state as somebody who joins now gets it.
     pub async fn state(&self, room: &Room) -> RecordingState {
-        self.join(&room.invites.guest.token).await.recording
+        self.join(&room.invite, ()).await.recording
     }
 
     pub async fn wait_for(&self, room: &Room, wanted: impl Fn(&RecordingState) -> bool) {
@@ -588,6 +854,34 @@ impl Server {
     pub fn last_told(&self) -> RecordingState {
         self.metadata().recording
     }
+}
+
+/// Both together, in 40 rounds. In the earlier ones the first begins later and in the later ones the second, so
+/// that each of them wins now and then, however busy the computer is.
+pub async fn at_the_same_moment<A, B>(
+    round: u64,
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> (A, B) {
+    let after = |steps| tokio::time::sleep(Duration::from_micros(500 * steps));
+    tokio::join!(
+        async {
+            after(20_u64.saturating_sub(round)).await;
+            first.await
+        },
+        async {
+            after(round.saturating_sub(20)).await;
+            second.await
+        },
+    )
+}
+
+pub async fn answer_of(response: reqwest::Response) -> (StatusCode, Value) {
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, value)
 }
 
 pub fn recording(mode: &str, video_lost: bool) -> Value {

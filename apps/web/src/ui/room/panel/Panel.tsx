@@ -12,6 +12,7 @@ import type { RoomViewProps } from "../room";
 import { AccessSetting } from "./AccessSetting";
 import { GuestLinkButton } from "./GuestLinkButton";
 import { People, peopleTitle } from "./People";
+import { Requests } from "./Requests";
 
 type Props = {
   ref: RefObject<HTMLElement | null>;
@@ -23,7 +24,7 @@ type Props = {
 
 /** The side panel: at its head either tabs or a title, and below them what was chosen. */
 export function Panel({ ref, room, panel, opener }: Props) {
-  const { others, look, ai, access, guestLink, records } = room;
+  const { others, look, ai, access, guestLink, requests, settings, records } = room;
   const scroller = useRef<HTMLDivElement>(null);
   // An answer stands above the lines.
   const follows = panel === "log" && !ai?.answer;
@@ -44,11 +45,12 @@ export function Panel({ ref, room, panel, opener }: Props) {
         {isWritten && ai?.answer && <AnswerView {...ai.answer} />}
         {panel === "notes" && ai?.notes && <Notes notes={ai.notes} onToggle={ai.actions.toggleTask} />}
         {panel === "log" && ai?.transcript && <Transcript lines={ai.transcript} />}
+        {panel === "people" && requests && <Requests {...requests} />}
         {panel === "people" && <People room={room} />}
         {panel === "records" && records}
       </div>
       {isWritten && ai && <Ask onSend={ai.actions.question} />}
-      {panel === "people" && guestLink && <GuestLinkButton {...guestLink} />}
+      {panel === "people" && guestLink && <GuestLinkButton {...guestLink} onSettings={settings?.onOpen} />}
       {panel === "records" && access && <AccessSetting {...access} />}
     </aside>
   );

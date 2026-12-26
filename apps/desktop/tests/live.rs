@@ -1,5 +1,5 @@
 //! Desktop clients in one process against the real server and media stack, without a window and
-//! without any audio device.
+//! without any audio device. Here is the call itself, and in `live/accounts.rs` who may do what in it.
 //!
 //!     scripts/with-stack.sh --server cargo test -p clowdermeet-desktop -- --ignored
 
@@ -18,8 +18,8 @@ use clowdermeet_desktop::call::{
 use clowdermeet_desktop::permission::Permission;
 use clowdermeet_desktop::ui::GOODBYE;
 use clowdermeet_protocol::{
-    AudioTrack, CreateRoomRequest, CreateRoomResponse, InviteToken, LivekitToken, RecordingAccess,
-    RecordingManifest, RecordingMode, RecordingState, Role, RoomId, UnixMillis,
+    AudioTrack, InviteToken, InvitedAccount, LivekitToken, ParticipantId, RecordingManifest,
+    RecordingMode, RecordingState, Role, RoomId, UnixMillis,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -28,7 +28,12 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-/// One client. Its own runtime stands for its own process.
+#[path = "live/accounts.rs"]
+mod accounts;
+mod support;
+use support::stack::{create_meeting, log_in, server};
+
+/// One client, and a guest until it logs in. Its own runtime stands for its own process.
 struct Client {
     runtime: Runtime,
     backend: Online,
@@ -42,9 +47,34 @@ impl Client {
         Self { runtime, backend }
     }
 
+    /// With an account that nobody has used before.
+    async fn log_in(&self, co_host: bool) -> InvitedAccount {
+        let login = log_in().await;
+        let account = self.backend.resume_login(login.login_token).await;
+        InvitedAccount {
+            account_id: account.unwrap().id,
+            co_host,
+        }
+    }
+
+    /// Logs in and makes a meeting that everybody can enter. Returns its link.
+    async fn host(&self) -> InviteToken {
+        self.host_with(Vec::new()).await
+    }
+
+    async fn host_with(&self, invited: Vec<InvitedAccount>) -> InviteToken {
+        let login = log_in().await.login_token;
+        self.backend.resume_login(login.clone()).await.unwrap();
+        let meeting = create_meeting(&login, invited).await;
+        InviteToken::from_link(&meeting.url).unwrap()
+    }
+
     async fn join(&self, invite: &InviteToken, name: &str) -> Joined {
-        let joined = self.backend.join(invite.clone(), name.into()).await;
-        joined.map_err(|failure| failure.to_string()).unwrap()
+        let joined = self
+            .backend
+            .join(invite.clone(), name.into(), None, true)
+            .await;
+        joined.map_err(|not_joined| not_joined.failure).unwrap()
     }
 
     async fn record(&self, access: &RoomAccess, request: RecordingRequest) -> RecordingState {
@@ -82,16 +112,32 @@ impl Recorded {
         track
     }
 
-    /// When the tone of somebody was heard for the last time.
-    fn last_heard(&self, name: &str) -> UnixMillis {
+    /// Each sample with the tone of somebody in it, by its place in their file.
+    fn heard(&self, name: &str) -> impl Iterator<Item = usize> {
         let file = self.folder.join(&self.track(name).file);
         let samples = hound::WavReader::open(file).unwrap().into_samples::<i16>();
         let loud = samples.enumerate().filter(|(_, sample)| {
             f64::from(sample.as_ref().unwrap().unsigned_abs()) > Tone::AMPLITUDE / 4.0
         });
-        let (last, _) = loud.last().expect("the person was heard");
-        let rate = u64::from(self.manifest.sample_rate);
-        UnixMillis(self.manifest.started_at.0 + last as u64 * 1000 / rate)
+        loud.map(|(place, _)| place)
+    }
+
+    fn length_of(&self, samples: usize) -> Duration {
+        Duration::from_secs(1) * samples as u32 / self.manifest.sample_rate
+    }
+
+    /// When the tone of somebody was heard for the last time.
+    fn last_heard(&self, name: &str) -> UnixMillis {
+        let last = self.heard(name).last().expect("the person was heard");
+        UnixMillis(self.manifest.started_at.0 + self.length_of(last).as_millis() as u64)
+    }
+
+    /// Between two moments at which somebody was heard.
+    fn longest_silence(&self, name: &str) -> Duration {
+        let mut heard = self.heard(name);
+        let mut before = heard.next().expect("the person was heard");
+        let pauses = heard.map(|now| now - std::mem::replace(&mut before, now));
+        self.length_of(pauses.max().unwrap_or_default())
     }
 }
 
@@ -102,26 +148,6 @@ fn alone() -> MutexGuard<'static, ()> {
     // A test that failed has no say in the next one.
     let turn = ONE_AT_A_TIME.lock();
     turn.unwrap_or_else(PoisonError::into_inner)
-}
-
-fn server() -> String {
-    std::env::var("CLOWDERMEET_SERVER").expect("run this with scripts/with-stack.sh --server")
-}
-
-async fn create_room() -> CreateRoomResponse {
-    let request = CreateRoomRequest {
-        title: "テスト".into(),
-        host_name: "花子".into(),
-        co_host_names: vec!["次郎".into()],
-        recording_access: RecordingAccess::Hosts,
-    };
-    let answer = reqwest::Client::new()
-        .post(format!("{}/api/rooms", server()))
-        .json(&request)
-        .send()
-        .await
-        .expect("the server runs");
-    answer.json().await.unwrap()
 }
 
 async fn until(joined: &mut Joined, what: &str, reached: impl FnMut(&CallState) -> bool) {
@@ -151,9 +177,9 @@ fn the_others_see_that_we_left_even_if_the_process_ends_right_after() {
     let _alone = alone();
     let (host, guest) = (Client::new(), Client::new());
     let mut hosts_view = host.runtime.block_on(async {
-        let room = create_room().await;
-        let mut hosts_view = host.join(&room.invites.host.token, "花子").await;
-        let guests_view = guest.join(&room.invites.guest.token, "太郎").await;
+        let invite = host.host().await;
+        let mut hosts_view = host.join(&invite, "参加者A").await;
+        let guests_view = guest.join(&invite, "参加者D").await;
         until(&mut hosts_view, "the guest came", hears_somebody).await;
 
         // As when the window is closed: first the call loses its owner, then the app quits.
@@ -175,11 +201,11 @@ fn coming_and_going_leaves_nothing_running() {
     let _alone = alone();
     let (host, guest) = (Client::new(), Client::new());
     host.runtime.block_on(async {
-        let room = create_room().await;
-        let _hosts_view = host.join(&room.invites.host.token, "花子").await;
+        let invite = host.host().await;
+        let _hosts_view = host.join(&invite, "参加者A").await;
         let mut running = Vec::new();
         for _ in 0..4 {
-            let mut guests_view = guest.join(&room.invites.guest.token, "太郎").await;
+            let mut guests_view = guest.join(&invite, "参加者D").await;
             until(&mut guests_view, "the host is there", hears_somebody).await;
             // The host's audio itself comes a little later, and only then is it listened to.
             sleep(Duration::from_secs(1)).await;
@@ -277,12 +303,12 @@ fn quitting_during_a_slow_join_leaves_nobody_behind() {
     let _alone = alone();
     let host = Client::new();
     host.runtime.block_on(async {
-        let invites = create_room().await.invites;
-        let mut hosts_view = host.join(&invites.host.token, "花子").await;
+        let invite = host.host().await;
+        let mut hosts_view = host.join(&invite, "参加者A").await;
         let api = Api::new(server().parse().unwrap()).unwrap();
         // Joining takes about a second this way. This hits all of its steps.
         for delay in (0..1200).step_by(80) {
-            let guest = api.join(&invites.guest.token, "太郎".into()).await;
+            let guest = api.join(&invite, "参加者D".into(), None).await;
             let (mut joined, _) = guest.unwrap();
             joined.livekit_url = slow_way_to(&joined.livekit_url).await;
             let leave = watch::Sender::new(());
@@ -315,21 +341,24 @@ fn quitting_during_a_slow_join_leaves_nobody_behind() {
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn everybody_sees_the_roles_of_the_others() {
     let _alone = alone();
-    let client = Client::new();
-    client.runtime.block_on(async {
-        let invites = create_room().await.invites;
+    let [host, co_host, invited, guest] = std::array::from_fn(|_| Client::new());
+    host.runtime.block_on(async {
+        let list = vec![co_host.log_in(true).await, invited.log_in(false).await];
+        let invite = host.host_with(list).await;
         let mut views = [
-            client.join(&invites.host.token, "花子").await,
-            client.join(&invites.co_hosts[0].token, "次郎").await,
-            client.join(&invites.guest.token, "太郎").await,
+            host.join(&invite, "参加者A").await,
+            co_host.join(&invite, "参加者B").await,
+            invited.join(&invite, "参加者C").await,
+            guest.join(&invite, "参加者D").await,
         ];
         let expected = [
-            ("花子", Some(Role::Host)),
-            ("次郎", Some(Role::CoHost)),
-            ("太郎", Some(Role::Guest)),
+            ("参加者A", Role::Host),
+            ("参加者B", Role::CoHost),
+            ("参加者C", Role::Invited),
+            ("参加者D", Role::Guest),
         ];
         for view in &mut views {
-            until(view, "three people with their roles", |state| {
+            until(view, "four people with their roles", |state| {
                 expected.iter().all(|(name, role)| {
                     let mut members = state.members.iter();
                     members.any(|member| member.name == *name && member.role == *role)
@@ -337,7 +366,9 @@ fn everybody_sees_the_roles_of_the_others() {
             })
             .await;
         }
-        client.backend.leave().await;
+        for client in [&host, &co_host, &invited, &guest] {
+            client.backend.leave().await;
+        }
     });
 }
 
@@ -345,20 +376,21 @@ fn everybody_sees_the_roles_of_the_others() {
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn whoever_comes_in_during_a_recording_is_told() {
     let _alone = alone();
-    let client = Client::new();
-    client.runtime.block_on(async {
-        let invites = create_room().await.invites;
-        let host = client.join(&invites.host.token, "花子").await;
+    let (host, guest) = (Client::new(), Client::new());
+    host.runtime.block_on(async {
+        let invite = host.host().await;
+        let hosts_view = host.join(&invite, "参加者A").await;
         let start = RecordingRequest::Start(RecordingMode::Audio);
-        client.record(&host.access, start).await;
-        let mut guest = client.join(&invites.guest.token, "太郎").await;
-        until(&mut guest, "the guest is told", |state| {
+        host.record(&hosts_view.access, start).await;
+        let mut guests_view = guest.join(&invite, "参加者D").await;
+        until(&mut guests_view, "the guest is told", |state| {
             matches!(state.recording, Some(RecordingState::Recording { .. }))
         })
         .await;
-        let stopped = client.record(&host.access, RecordingRequest::Stop).await;
-        assert_eq!(stopped, RecordingState::Idle);
-        client.backend.leave().await;
+        let stopped = host.record(&hosts_view.access, RecordingRequest::Stop);
+        assert_eq!(stopped.await, RecordingState::Idle);
+        guest.backend.leave().await;
+        host.backend.leave().await;
     });
 }
 
@@ -366,12 +398,12 @@ fn whoever_comes_in_during_a_recording_is_told() {
 #[ignore = "needs scripts/with-stack.sh --server"]
 fn a_lost_connection_does_not_make_somebody_another_participant() {
     let _alone = alone();
-    let client = Client::new();
+    let (client, whoever_was_lost) = (Client::new(), Client::new());
     client.runtime.block_on(async {
-        let invites = create_room().await.invites;
-        let mut hosts_view = client.join(&invites.host.token, "花子").await;
+        let invite = client.host().await;
+        let mut hosts_view = client.join(&invite, "参加者A").await;
         let api = Api::new(server().parse().unwrap()).unwrap();
-        let guest = api.join(&invites.guest.token, "太郎".into()).await;
+        let guest = api.join(&invite, "参加者D".into(), None).await;
         let (mut joined, _) = guest.unwrap();
         let (url, way) = way_to(&joined.livekit_url).await;
         joined.livekit_url = url;
@@ -432,8 +464,8 @@ fn a_lost_connection_does_not_make_somebody_another_participant() {
             access,
             muted: true,
         };
-        let back = client.backend.rejoin(lost).await;
-        let mut back = back.map_err(|failure| failure.to_string()).unwrap();
+        let back = whoever_was_lost.backend.rejoin(lost, true).await;
+        let mut back = back.map_err(|not_joined| not_joined.failure).unwrap();
         assert_eq!(back.call.state.borrow().microphone, Microphone::Muted);
         until(&mut back, "the host is there", hears_somebody).await;
         until(&mut hosts_view, "the guest is back and muted", &muted).await;
@@ -444,9 +476,10 @@ fn a_lost_connection_does_not_make_somebody_another_participant() {
 
         client.record(&hosts_view.access, RecordingRequest::Stop).await;
         let recorded = Recorded::of(&hosts_view.access.room);
-        println!("{:?}", recorded.track("太郎"));
-        assert_eq!(recorded.track("太郎").participant_id, ourselves);
-        assert!(recorded.last_heard("太郎") >= heard);
+        println!("{:?}", recorded.track("参加者D"));
+        assert_eq!(recorded.track("参加者D").participant_id, ourselves);
+        assert!(recorded.last_heard("参加者D") >= heard);
+        whoever_was_lost.backend.leave().await;
         client.backend.leave().await;
     });
 }
@@ -458,10 +491,10 @@ fn the_last_words_before_leaving_have_time_to_arrive() {
     let _alone = alone();
     let [host, leaver, quitter] = [Client::new(), Client::new(), Client::new()];
     host.runtime.block_on(async {
-        let invites = create_room().await.invites;
-        let hosts_view = host.join(&invites.host.token, "花子").await;
-        let mut leavers_view = leaver.join(&invites.guest.token, "太郎").await;
-        let _quitters_view = quitter.join(&invites.guest.token, "三郎").await;
+        let invite = host.host().await;
+        let hosts_view = host.join(&invite, "参加者A").await;
+        let mut leavers_view = leaver.join(&invite, "参加者D").await;
+        let _quitters_view = quitter.join(&invite, "参加者C").await;
         let access = &hosts_view.access;
         let start = RecordingRequest::Start(RecordingMode::Audio);
         host.record(access, start).await;
@@ -481,7 +514,7 @@ fn the_last_words_before_leaving_have_time_to_arrive() {
         host.record(access, RecordingRequest::Stop).await;
 
         let recorded = Recorded::of(&access.room);
-        for (name, asked, gone) in [("太郎", pressed, left), ("三郎", left, quit)] {
+        for (name, asked, gone) in [("参加者D", pressed, left), ("参加者C", left, quit)] {
             assert!(
                 gone.0 - asked.0 >= 300,
                 "gone after {} ms",
@@ -504,10 +537,10 @@ fn nothing_is_sent_until_macos_allows_the_microphone() {
     let _alone = alone();
     let client = Client::new();
     client.runtime.block_on(async {
-        let invites = create_room().await.invites;
-        let mut hosts_view = client.join(&invites.host.token, "花子").await;
+        let invite = client.host().await;
+        let mut hosts_view = client.join(&invite, "参加者A").await;
         let api = Api::new(server().parse().unwrap()).unwrap();
-        let guest = api.join(&invites.guest.token, "太郎".into()).await;
+        let guest = api.join(&invite, "参加者D".into(), None).await;
         let (joined, _) = guest.unwrap();
         let macos = watch::Sender::new(Permission::Undecided);
         let leave = watch::Sender::new(());
@@ -581,7 +614,7 @@ async fn guest_who_is_not_taken(
     leave: &watch::Sender<()>,
 ) -> (Call, watch::Sender<bool>) {
     let api = Api::new(server().parse().unwrap()).unwrap();
-    let (mut joined, _) = api.join(invite, "太郎".into()).await.unwrap();
+    let (mut joined, _) = api.join(invite, "参加者D".into(), None).await.unwrap();
     let (url, brake) = way_with_a_brake_to(&joined.livekit_url).await;
     joined.livekit_url = url;
     let macos = watch::Sender::new(Permission::Undecided);
@@ -607,10 +640,10 @@ fn a_microphone_that_is_not_taken_is_sent_again() {
     let _alone = alone();
     let client = Client::new();
     client.runtime.block_on(async {
-        let invites = create_room().await.invites;
-        let mut hosts_view = client.join(&invites.host.token, "花子").await;
+        let invite = client.host().await;
+        let mut hosts_view = client.join(&invite, "参加者A").await;
         let leave = watch::Sender::new(());
-        let (mut guest, brake) = guest_who_is_not_taken(&invites.guest.token, &leave).await;
+        let (mut guest, brake) = guest_who_is_not_taken(&invite, &leave).await;
         // The call goes on meanwhile.
         for muted in [true, false] {
             guest.control.send(Command::SetMuted(muted));
@@ -638,9 +671,9 @@ fn leaving_does_not_wait_for_a_microphone_that_is_not_taken() {
     let _alone = alone();
     let client = Client::new();
     client.runtime.block_on(async {
-        let invites = create_room().await.invites;
+        let invite = client.host().await;
         let leave = watch::Sender::new(());
-        let (guest, _brake) = guest_who_is_not_taken(&invites.guest.token, &leave).await;
+        let (guest, _brake) = guest_who_is_not_taken(&invite, &leave).await;
         leave.send_replace(());
         let left = timeout(GOODBYE, leave.closed()).await;
         assert!(left.is_ok(), "{:?}", guest.state.borrow());
@@ -653,9 +686,9 @@ fn a_wrong_token_and_a_missing_media_server_are_told_apart() {
     let _alone = alone();
     let client = Client::new();
     client.runtime.block_on(async {
-        let invites = create_room().await.invites;
+        let invite = client.host().await;
         let api = Api::new(server().parse().unwrap()).unwrap();
-        let guest = api.join(&invites.guest.token, "太郎".into()).await;
+        let guest = api.join(&invite, "参加者D".into(), None).await;
         let (joined, _) = guest.unwrap();
         let enter = async |joined| {
             let granted = watch::Sender::new(Permission::Granted).subscribe();

@@ -7,7 +7,7 @@ import type { RoomViewProps } from "../room";
 type Props = { room: RoomViewProps; button: RefObject<HTMLButtonElement | null> };
 
 /** Everything else, and what has no button of its own in a narrow window. */
-export function MoreMenu({ room: { look, ai, records, actions }, button }: Props) {
+export function MoreMenu({ room: { look, ai, records, settings, onLogin, actions }, button }: Props) {
   const open = look.menu === "more";
   const items: (MenuItem | false | undefined)[] = [
     Boolean(records) && { icon: "folder", label: "録画一覧", onSelect: () => actions.setPanel("records") },
@@ -19,6 +19,13 @@ export function MoreMenu({ room: { look, ai, records, actions }, button }: Props
     },
     { icon: "grid", label: "レイアウト", onSelect: () => actions.setMenu("layout") },
     actions.toggleFullscreen && { icon: "full", label: "全画面表示", onSelect: actions.toggleFullscreen },
+    settings && {
+      icon: "users",
+      label: "ミーティングの設定",
+      addition: "meeting-settings",
+      onSelect: settings.onOpen,
+    },
+    onLogin && { icon: "users", label: "ログイン", addition: "login", onSelect: onLogin },
     { icon: "link", label: "ソースコード", addition: "source-link", href: sourceUrl },
   ];
   return (

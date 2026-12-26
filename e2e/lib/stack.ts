@@ -180,6 +180,12 @@ export class Stack {
     await this.answers(this.server, `${this.api}/api/invites/none`);
   }
 
+  /** Makes an administrator with this address, as whoever runs a server does. Returns the page for their password. */
+  async account(address: string): Promise<string> {
+    const { stdout } = await run(serverProgram, ["admin-link", address], { cwd: this.folder, env: this.env });
+    return stdout.trim();
+  }
+
   private answers(child: ChildProcess, url: string) {
     const ended = once(child, "exit").then(([code]) => {
       throw new Error(`the program behind ${url} ended with ${code}. KEEP=1 keeps its log`);
@@ -264,8 +270,19 @@ export class Stack {
   /** Everything is switched off overnight, and all that has a date in the database gets a day older. */
   async nextDay() {
     await this.endServer("SIGTERM");
-    const dates = { invites: "expires_at", sessions: "expires_at", rooms: "created_at", participants: "joined_at" };
-    const older = Object.entries(dates).map(([table, date]) => `update ${table} set ${date} = ${date} - interval '1 day'`);
+    const dates = {
+      accounts: ["created_at"],
+      password_links: ["expires_at"],
+      logins: ["created_at", "last_used_at", "expires_at"],
+      rooms: ["created_at", "last_used_at", "invite_replaced_at"],
+      participants: ["joined_at", "seen_at"],
+      sessions: ["expires_at"],
+      entry_requests: ["asked_at", "seen_at", "decided_at"],
+    };
+    const older = Object.entries(dates).map(([table, columns]) => {
+      const changes = columns.map((column) => `${column} = ${column} - interval '1 day'`);
+      return `update ${table} set ${changes.join(", ")}`;
+    });
     older.push("update recordings set started_at = started_at - 86400000, ended_at = ended_at - 86400000");
     const psql = ["psql", "--username", "clowdermeet", "--set", "ON_ERROR_STOP=1", "--command", older.join("; ")];
     await run("docker", ["exec", await this.container("postgres"), ...psql]);

@@ -1,21 +1,24 @@
 //! The rooms of LiveKit: tokens, metadata, who is there, webhooks. `egress.rs` records them.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use clowdermeet_protocol::{
-    LivekitToken, ParticipantAttributes, ParticipantId, RoomId, RoomMetadata,
+    LivekitToken, ParticipantAttributes, ParticipantId, Role, RoomId, RoomMetadata,
 };
 use livekit_api::access_token::{AccessToken, TokenVerifier, VideoGrants};
-use livekit_api::services::room::{CreateRoomOptions, RoomClient};
+use livekit_api::services::room::{
+    CreateRoomOptions, RemoveParticipantOptions, RoomClient, UpdateParticipantOptions,
+};
 use livekit_api::services::{ServerError, ServerErrorCode, ServiceError};
 use livekit_api::webhooks::WebhookReceiver;
 use livekit_protocol as proto;
 
 use super::backends::{BadWebhook, MediaServer, Occupants, RoomEvent};
 
-/// Only for getting in. The media server renews the token of whoever is connected.
+/// Only for getting in. The media server renews the token of whoever is connected. Not longer than 10 minutes:
+/// after `remove` the media server refuses the tokens of a participant for 11 minutes and then forgets it.
 const TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long a room and its metadata outlive the last participant.
 const DEPARTURE_TIMEOUT_SECONDS: u32 = 60;
@@ -98,6 +101,16 @@ fn is_person(participant: &proto::ParticipantInfo) -> bool {
         && !participant.permission.as_ref().is_some_and(|p| p.hidden)
 }
 
+/// What everybody sees next to a participant. None if there is nothing, or something that we do not know.
+fn shown_role(participant: &proto::ParticipantInfo) -> Option<Role> {
+    let role = participant.attributes.get("role")?;
+    serde_json::from_value(role.as_str().into()).ok()
+}
+
+fn to_map(attributes: &ParticipantAttributes) -> serde_json::Result<HashMap<String, String>> {
+    serde_json::from_value(serde_json::to_value(attributes)?)
+}
+
 /// Egress joins the room it records, with the job id as its identity.
 fn is_video_job(participant: &proto::ParticipantInfo) -> bool {
     use proto::participant_info::{Kind, State};
@@ -113,7 +126,7 @@ impl MediaServer for LiveKit {
         name: &str,
         attributes: &ParticipantAttributes,
     ) -> anyhow::Result<LivekitToken> {
-        let attributes = serde_json::from_value(serde_json::to_value(attributes)?)?;
+        let attributes = to_map(attributes)?;
         self.token(&participant.0, name, attributes, participant_grants(room))
     }
 
@@ -149,7 +162,11 @@ impl MediaServer for LiveKit {
     async fn occupants(&self, room: &RoomId) -> anyhow::Result<Occupants> {
         match self.rooms.list_participants(&room.0).await {
             Ok(all) => Ok(Occupants {
-                people: all.iter().filter(|p| is_person(p)).count(),
+                people: all
+                    .iter()
+                    .filter(|p| is_person(p))
+                    .map(|p| (ParticipantId(p.identity.clone()), shown_role(p)))
+                    .collect(),
                 video_jobs: all
                     .into_iter()
                     .filter(is_video_job)
@@ -158,6 +175,42 @@ impl MediaServer for LiveKit {
             }),
             Err(error) if is_missing(&error) => Ok(Occupants::default()),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn set_attributes(
+        &self,
+        room: &RoomId,
+        participant: &ParticipantId,
+        attributes: &ParticipantAttributes,
+    ) -> anyhow::Result<()> {
+        // Name, metadata and permissions stay as they are if they are empty here.
+        let options = UpdateParticipantOptions {
+            attributes: to_map(attributes)?,
+            ..Default::default()
+        };
+        let updated = self
+            .rooms
+            .update_participant(&room.0, &participant.0, options);
+        match updated.await {
+            Err(error) if !is_missing(&error) => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    async fn remove(&self, room: &RoomId, participant: &ParticipantId) -> anyhow::Result<()> {
+        // In seconds, whatever the crate says about it. One ahead, so that it covers a token from this
+        // moment too. It only works if `token_revocation` is switched on in the media server.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let options = RemoveParticipantOptions {
+            revoke_token_ts: now.as_secs() as i64 + 1,
+        };
+        let removed = self
+            .rooms
+            .remove_participant_with_options(&room.0, &participant.0, options);
+        match removed.await {
+            Err(error) if !is_missing(&error) => Err(error.into()),
+            _ => Ok(()),
         }
     }
 
@@ -197,7 +250,6 @@ impl MediaServer for LiveKit {
 #[cfg(test)]
 mod tests {
     use base64::Engine;
-    use clowdermeet_protocol::Role;
     use sha2::{Digest, Sha256};
 
     use super::*;
@@ -229,12 +281,15 @@ mod tests {
             .join_token(
                 &RoomId("r1".into()),
                 &ParticipantId("p1".into()),
-                "Ann",
+                "参加者A",
                 &ParticipantAttributes { role: Role::CoHost },
             )
             .unwrap();
         let claims = claims(&token);
-        assert_eq!((claims.sub.as_str(), claims.name.as_str()), ("p1", "Ann"));
+        assert_eq!(
+            (claims.sub.as_str(), claims.name.as_str()),
+            ("p1", "参加者A")
+        );
         assert_eq!(
             claims.attributes,
             HashMap::from([("role".into(), "co_host".into())])
@@ -295,5 +350,22 @@ mod tests {
         };
         assert!(is_person(&person));
         assert!(!is_person(&egress) && !is_person(&hidden));
+    }
+
+    #[test]
+    fn the_role_is_read_from_the_attributes() {
+        let shown = |attributes: &[(&str, &str)]| {
+            let pairs = attributes.iter();
+            shown_role(&proto::ParticipantInfo {
+                attributes: pairs.map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+                ..Default::default()
+            })
+        };
+        for role in [Role::Host, Role::CoHost, Role::Invited, Role::Guest] {
+            let attributes = to_map(&ParticipantAttributes { role }).unwrap();
+            assert_eq!(shown(&[("role", &attributes["role"])]), Some(role));
+        }
+        assert_eq!(shown(&[]), None);
+        assert_eq!(shown(&[("role", "somebody")]), None);
     }
 }

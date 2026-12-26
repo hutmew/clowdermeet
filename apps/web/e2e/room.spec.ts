@@ -7,12 +7,12 @@ const layout = (page: Page, name: string) => page.getByRole("button", { name, ex
 const large = (page: Page) => page.locator(".big figure");
 
 test("it starts without the side panel, and shows nothing that the app cannot do yet", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   await expect(host.getByRole("heading", { name: "ほかの参加者を待っています" })).toBeVisible();
-  await join(guest, links.guest, "ゲスト太郎");
+  await join(guest, link, "ゲスト太郎");
   await expect(host.getByRole("heading", { name: "ほかの参加者を待っています" })).toHaveCount(0);
 
   for (const page of [host, guest]) {
@@ -38,11 +38,11 @@ test("it starts without the side panel, and shows nothing that the app cannot do
 });
 
 test("the keyboard goes into the side panel that it has opened, and never behind it", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await join(guest, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(guest, link, "ゲスト太郎");
   const opener = host.getByRole("button", { name: "参加者 2", exact: true });
   const tab = (name: RegExp) => panel(host).getByRole("button", { name });
 
@@ -83,9 +83,9 @@ test("the keyboard goes into the side panel that it has opened, and never behind
 });
 
 test("Tab leads out of a menu to what stands beside its button", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   const button = (name: string) => host.getByRole("button", { name, exact: true });
   const menus = [
     { opener: recordingMark(host), before: host.getByRole("link", { name: /^clowdermeet/ }), after: button("グリッド") },
@@ -104,9 +104,9 @@ test("Tab leads out of a menu to what stands beside its button", async ({ person
 });
 
 test("the running time goes on after a reload", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   const seconds = async () => {
     const [minutes, rest] = (await host.getByRole("timer", { name: "通話時間" }).innerText()).split(":").map(Number);
     return minutes! * 60 + rest!;
@@ -119,15 +119,15 @@ test("the running time goes on after a reload", async ({ person }) => {
 });
 
 test("the others stand in the order in which they came, also for somebody who comes back", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   let last = host;
   for (const name of ["一人目", "二人目", "三人目", "四人目"]) {
     // The media server only knows the second.
     await host.waitForTimeout(1100);
     last = await person();
-    await join(last, links.guest, name);
+    await join(last, link, name);
   }
   const names = (page: Page) => page.locator(".videos figcaption .ellipsis");
   await expect(names(host)).toHaveText(["一人目", "二人目", "三人目", "四人目", "司会"]);
@@ -138,13 +138,13 @@ test("the others stand in the order in which they came, also for somebody who co
 });
 
 test("everybody in the same size, or one of them large", async ({ person }) => {
-  const host = await person();
-  const coHost = await person();
+  const host = await person("A");
+  const coHost = await person("B");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await join(coHost, links.coHost, "相方");
-  await join(guest, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(coHost, link, "相方");
+  await join(guest, link, "ゲスト太郎");
   await expect(host.locator(".videos figure")).toHaveCount(3);
   await expect(layout(host, "グリッド")).toHaveAttribute("aria-pressed", "true");
 
@@ -177,11 +177,11 @@ test("everybody in the same size, or one of them large", async ({ person }) => {
 });
 
 test("sharing the screen shows it large to everybody, and says when it is over", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
-  await join(guest, links.guest, "ゲスト太郎", true);
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
+  await join(guest, link, "ゲスト太郎", true);
   await guest.getByRole("button", { name: "画面を共有" }).click();
   await expect(guest.getByText("画面を共有しています")).toBeVisible();
   await expectPlaying(host, "ゲスト太郎の画面");

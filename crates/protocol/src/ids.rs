@@ -41,26 +41,71 @@ id!(
     ParticipantId
 );
 id!(RecordingId);
+id!(
+    /// Stays the same when the address or the name of the account changes.
+    AccountId
+);
+id!(
+    /// Names a login to end it. It is not its secret and gives nothing.
+    LoginId
+);
+id!(
+    /// Names a request to come in, for the host and the co-hosts. It is not its secret and gives nothing.
+    EntryRequestId
+);
 
 secret!(
-    /// The unguessable part of an invite link. It alone decides the role of whoever joins with it.
+    /// The last part of a meeting's link. With it people come in as guests, or ask to, and it gives no
+    /// other right.
     InviteToken
 );
 secret!(
-    /// Sent as `Authorization: Bearer` on every call after joining.
+    /// What joining gives. It says which participant somebody is, and gives a guest's rights in this one room
+    /// at most. Sent as `Authorization: Bearer`.
     SessionToken
 );
 secret!(
     /// Lets one participant into the media room.
     LivekitToken
 );
+secret!(
+    /// Has all rights of an account. A browser has it in a cookie that scripts cannot read, the desktop app
+    /// sends it in the header `Clowdermeet-Login`.
+    LoginToken
+);
+secret!(
+    /// As it was typed. The server brings different spellings of the same characters into one form.
+    Password
+);
+secret!(
+    /// The part after `#` in the link that sets a password. Good for one use.
+    PasswordLinkToken
+);
+secret!(
+    /// Belongs to whoever asks to come in. With it they learn the answer, take the request back, and join once.
+    /// It works only together with the link of the meeting.
+    RequestToken
+);
+secret!(
+    /// What the page `/app-login` hands to the desktop app. Good for a minute, for one use, and only together
+    /// with the `AppLoginVerifier`.
+    AppLoginCode
+);
+secret!(
+    /// Made by the desktop app for one attempt to log in. Until the end only its hash leaves the app.
+    AppLoginVerifier
+);
 
 impl InviteToken {
-    /// Accepts what people paste: a whole invite link or only the token.
+    /// Accepts what people paste: a whole invite link or only the token. Everything that cannot be a token is
+    /// `None`. The server makes them of 64 hex digits in lower case, and meetings from before there were
+    /// accounts have 32.
     pub fn from_link(link: &str) -> Option<Self> {
         let path = link.trim().split(['?', '#']).next()?;
         let token = path.trim_end_matches('/').rsplit('/').next()?;
-        (!token.is_empty()).then(|| Self(token.to_owned()))
+        let is_digit = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+        let is_token = matches!(token.len(), 32 | 64) && token.bytes().all(is_digit);
+        is_token.then(|| Self(token.to_owned()))
     }
 }
 

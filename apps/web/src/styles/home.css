@@ -1,0 +1,372 @@
+/* What came with the accounts: the pages for somebody who is logged in, the parts that these share with the settings
+   and the questions in a call, and asking to come in. The design does not have them. They are put together from its
+   parts, and here is only what was missing. */
+
+/* The account, in the bar on top */
+.account {
+  position: relative;
+  max-width: min(50vw, 260px);
+  min-height: 40px;
+  gap: 9px;
+  /* Its words end where the page does. Only the surface under the mouse goes beyond. */
+  margin-right: -13px;
+  padding: 3px 13px 3px 4px;
+  border-radius: 28px;
+}
+
+/* Several lines of hints, also in a field */
+.helper p + p {
+  margin-top: 5px;
+}
+
+.field .helper {
+  font-weight: 400;
+}
+
+/* A box to tick. It looks like the one of a task in the notes of the AI. */
+.tick {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.tick input {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1.4px solid var(--quiet);
+  border-radius: 4px;
+  appearance: none;
+  cursor: inherit;
+}
+
+.tick input:checked {
+  border-color: var(--action);
+  background: var(--action);
+}
+
+.tick input:checked::after {
+  content: "";
+  width: 4px;
+  height: 8px;
+  margin-top: -2px;
+  border: solid var(--ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.tick:has(:disabled) {
+  opacity: 0.52;
+  cursor: default;
+}
+
+/* The eye in the field of a password */
+.secret {
+  display: flex;
+  position: relative;
+  align-items: center;
+}
+
+.field .secret input {
+  padding-right: 46px;
+}
+
+.secret .ico {
+  position: absolute;
+  right: 5px;
+}
+
+/* The people whom a meeting has on its list. The eighth one shows that there are more. */
+.invited {
+  max-height: 474px;
+  /* Room for the ring around the last button of a line */
+  margin: 0 -12px;
+  padding: 0 12px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+
+.invited:has(> :nth-child(8)) {
+  background: linear-gradient(var(--line), var(--line)) bottom / calc(100% - 24px) 1px no-repeat;
+}
+
+.invited:focus-visible {
+  outline-offset: -3px;
+}
+
+.invited .person {
+  gap: 11px;
+}
+
+.invited .person:last-child {
+  border-bottom: 0;
+}
+
+/* A dialog that can get long: only what is between its heading and its buttons scrolls. */
+.dialog.long[open] {
+  --pad: 23px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dialog.long .scroller {
+  flex: 0 1 auto;
+  margin: 0 calc(-1 * var(--pad));
+  padding: 3px var(--pad);
+}
+
+.dialog.long .foot {
+  flex: none;
+  padding-top: 20px;
+}
+
+/* A sentence, or a part of it up to a comma */
+.sentence {
+  display: inline-block;
+  text-wrap: balance;
+  word-break: auto-phrase;
+}
+
+/* A button that looks like a link, for what few people need */
+.plain {
+  min-height: 38px;
+  padding: 0 12px;
+  color: var(--quiet);
+}
+
+.plain:hover {
+  color: var(--text);
+}
+
+/* What a dialog says */
+.said {
+  display: grid;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 1.85;
+  color: color-mix(in srgb, var(--text), transparent 12%);
+  overflow-wrap: anywhere;
+}
+
+/* The parts of a form in a dialog, as far apart as in one on a page */
+.parts {
+  display: grid;
+  gap: 20px;
+}
+
+/* Two or three ways to go on, on a page that only says something */
+.choices {
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+/* The pages. As wide as the list of recordings, but the list of meetings has more to show. */
+.archive.home {
+  max-width: 760px;
+}
+
+.archive h1 {
+  overflow-wrap: anywhere;
+}
+
+.address {
+  overflow-wrap: anywhere;
+}
+
+/* A button in a form that is only as wide as its words */
+.btn.fit {
+  justify-self: start;
+  align-self: flex-start;
+}
+
+.join {
+  align-items: flex-end;
+}
+
+.join .field {
+  flex: 1;
+}
+
+.join .btn {
+  min-height: 46px;
+}
+
+/* The lists of meetings, accounts and logins. Without a head above their rows, unlike recordings. */
+.archive .files:has(> h2) {
+  padding-top: clamp(18px, 2vw, 32px);
+}
+
+/* Where it stands below a form, its words begin at the same line. */
+.archive .fields ~ .files {
+  padding: 30px 34px;
+}
+
+.files > h2 + ul > li:first-child > .meeting,
+.files > h2 + ul > li.file:first-child {
+  border-top: 0;
+}
+
+.files > h2 + .notice {
+  margin: 14px 0 4px;
+}
+
+.archive .files > .btn.wide {
+  margin-top: 14px;
+}
+
+.file .title {
+  font-weight: 600;
+}
+
+.file .title ~ small,
+.file .about ~ small {
+  text-wrap: balance;
+  word-break: auto-phrase;
+}
+
+.file .about {
+  gap: 8px;
+}
+
+.file .about .tag {
+  flex: none;
+}
+
+.file .actions {
+  flex: none;
+}
+
+/* Joining is in the same place in every row, however many of the others there are. */
+.meeting .actions {
+  width: 196px;
+}
+
+.file a.btn {
+  display: inline-flex;
+}
+
+.file + .invite {
+  padding: 4px 0 14px;
+}
+
+/* Who asks to come in, above the people in a call */
+.requests {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.requests h2 {
+  font-size: 14px;
+}
+
+.request {
+  align-items: flex-start;
+}
+
+.request .name {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.request .row {
+  margin-top: 8px;
+}
+
+.nobutton {
+  flex: none;
+  width: 36px;
+}
+
+/* The name stays as those have seen it who let somebody in. */
+.pre .field input:read-only {
+  color: var(--quiet);
+}
+
+/* Before joining: who is logged in here, and the way to another account */
+.login-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+@media (max-width: 940px) {
+  .archive .fields ~ .files {
+    padding: 24px;
+  }
+}
+
+@media (max-width: 655px) {
+  .archive .fields ~ .files {
+    padding: 20px;
+  }
+
+  .account {
+    margin-right: -4px;
+    padding: 4px;
+  }
+
+  .account .ellipsis {
+    display: none;
+  }
+
+  .dialog.long[open] {
+    --pad: 18px;
+  }
+
+  .join .btn {
+    min-height: 50px;
+  }
+
+  /* The name of a meeting has less room than the words of the other pages, and needs more. */
+  .archive .grow h1 {
+    font-size: 21px;
+  }
+
+  /* What there is to do about a line stands below its words. */
+  .file:has(> .actions) {
+    flex-wrap: wrap;
+  }
+
+  .file > .actions {
+    flex: 0 0 100%;
+    width: auto;
+    padding-left: 36px;
+  }
+
+  .file .actions .ico,
+  .file > .ico[aria-haspopup] {
+    width: 38px;
+    height: 38px;
+  }
+
+  .file .about:has(.tag) {
+    flex-wrap: wrap;
+    gap: 4px 6px;
+  }
+
+  .file .about:has(.tag) .title {
+    flex: 0 0 100%;
+  }
+}
+
+@media (max-width: 370px) {
+  .file > .actions {
+    padding-left: 0;
+  }
+}

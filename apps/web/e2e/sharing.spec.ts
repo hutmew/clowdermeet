@@ -1,4 +1,4 @@
-// Who may see the recordings, the guest link, and the files themselves.
+// Who may see the recordings, the link of the meeting, and the files themselves.
 import type { Page } from "@playwright/test";
 import {
   chooseRecording,
@@ -24,13 +24,13 @@ async function recordAudio(host: Page) {
 }
 
 test("only the host decides whether guests see the recordings, and it shows at once", async ({ person }) => {
-  const host = await person();
-  const coHost = await person();
+  const host = await person("A");
+  const coHost = await person("B");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await join(coHost, links.coHost, "相方");
-  await join(guest, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(coHost, link, "相方");
+  await join(guest, link, "ゲスト太郎");
 
   await openRecords(host);
   await expect(hostsOnly(host)).toBeChecked();
@@ -73,26 +73,26 @@ test("only the host decides whether guests see the recordings, and it shows at o
 });
 
 test("a meeting created for everybody has the list for guests from the start", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  await host.goto("/");
+  await host.goto("/new");
   await expect(hostsOnly(host)).toBeChecked();
   await host.getByLabel("ミーティング名").fill("公開放送");
-  await host.getByLabel("ホストの名前").fill("司会");
+  await host.getByRole("radio", { name: "許可", exact: true }).check();
   await everyone(host).check();
-  await host.getByRole("button", { name: "作成してリンクを発行" }).click();
-  const link = await host.getByRole("textbox", { name: "ゲストのリンク" }).inputValue();
+  await host.getByRole("button", { name: "作成する" }).click();
+  const link = await host.getByRole("textbox", { name: "招待リンク" }).inputValue();
   await join(guest, link, "ゲスト太郎");
   await openPeople(guest);
   await expect(listButton(guest)).toBeVisible();
 });
 
 test("a guest who has left sees the list only while the host allows it", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await join(guest, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(guest, link, "ゲスト太郎");
   await recordAudio(host);
   const refused = guest.waitForResponse((r) => r.url().endsWith("/recordings") && r.status() === 403);
   await guest.getByRole("button", { name: "退出" }).click();
@@ -109,9 +109,9 @@ test("a guest who has left sees the list only while the host allows it", async (
 });
 
 test("files are played and saved from their own address, with seeking", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   await recordAudio(host);
   await openRecords(host);
   expect(mock.fileRequests).toEqual([]);
@@ -141,9 +141,9 @@ test("files are played and saved from their own address, with seeking", async ({
 });
 
 test("a recording that broke off says so, and a file that cannot be played is explained", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   await recordAudio(host);
   mock.interruptNext = true;
   await recordAudio(host);
@@ -154,30 +154,25 @@ test("a recording that broke off says so, and a file that cannot be played is ex
   await expect(items.first()).toContainText("この録画は途中で中断されました");
   await expect(items.last()).not.toContainText("中断");
 
-  mock.forgetSessions();
+  await host.route(/\/files\//, (route) => route.fulfill({ status: 401 }));
   await items.first().getByRole("button", { name: "全員の音声（ミックス）を再生" }).click();
   await expect(items.first().getByRole("alert")).toContainText("ファイルを開けませんでした");
 });
 
-test("the host and co-hosts copy a guest link during the call", async ({ person }) => {
-  const host = await person();
-  const coHost = await person();
+test("the host and co-hosts copy the link of the meeting during the call", async ({ person }) => {
+  const host = await person("A");
+  const coHost = await person("B");
   const guest = await person();
   await host.context().grantPermissions(["clipboard-read", "clipboard-write"]);
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await join(coHost, links.coHost, "相方");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(coHost, link, "相方");
   for (const page of [host, coHost]) await openPeople(page);
-  const copy = (page: Page) => page.getByRole("button", { name: "ゲストの招待リンクをコピー" });
+  const copy = (page: Page) => page.getByRole("button", { name: "招待リンクをコピー" });
   const clipboard = () => host.evaluate(() => navigator.clipboard.readText());
 
   await copy(host).press("Enter");
   await expect(host.getByText("コピーしました")).toBeVisible();
-  const link = await clipboard();
-  expect(link).toMatch(/\/join\/[\w-]+$/);
-  expect(Object.values(links)).not.toContain(link);
-  // Pressing again does not make yet another link.
-  await copy(host).click();
   expect(await clipboard()).toBe(link);
 
   await join(guest, link, "ゲスト太郎");
@@ -191,6 +186,6 @@ test("the host and co-hosts copy a guest link during the call", async ({ person 
     navigator.clipboard.writeText = () => Promise.reject(new DOMException("no", "NotAllowedError"));
   });
   await copy(coHost).click();
-  await expect(coHost.getByRole("textbox", { name: "ゲストの招待リンク" })).toHaveValue(/\/join\/[\w-]+$/);
-  await expect(coHost.getByRole("textbox", { name: "ゲストの招待リンク" })).toBeFocused();
+  await expect(coHost.getByRole("textbox", { name: "招待リンク" })).toHaveValue(link);
+  await expect(coHost.getByRole("textbox", { name: "招待リンク" })).toBeFocused();
 });

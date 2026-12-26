@@ -62,9 +62,9 @@ async function count(page: Page): Promise<() => Promise<Counts>> {
 }
 
 test("a camera goes on soon after pictures were lost for good", async ({ person, mock }) => {
-  const [host, recorder] = [await person(), await person()];
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
+  const [host, recorder] = [await person("A"), await person()];
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
   await relay.takeOver(recorder, mediaPort);
   await open(recorder, mock.lastRoomId);
   // The page begins anew with the same track when the camera has been off.
@@ -87,9 +87,9 @@ test("a camera goes on soon after pictures were lost for good", async ({ person,
 });
 
 test("a camera whose pictures are held back is asked for again", async ({ person, mock }) => {
-  const [host, recorder] = [await person(), await person()];
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
+  const [host, recorder] = [await person("A"), await person()];
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
   await recorder.addInitScript(() => {
     const { requestVideoFrameCallback } = HTMLVideoElement.prototype;
     let first: HTMLVideoElement | null = null;
@@ -105,9 +105,9 @@ test("a camera whose pictures are held back is asked for again", async ({ person
 });
 
 test("a camera that was away begins anew and shows its last picture until then", async ({ person, mock }) => {
-  const [host, recorder] = [await person(), await person()];
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
+  const [host, recorder] = [await person("A"), await person()];
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
   const counts = await count(recorder);
   await brokenWay.takeOver(recorder, mediaPort);
   await open(recorder, mock.lastRoomId);
@@ -131,7 +131,7 @@ test("a camera that was away begins anew and shows its last picture until then",
 });
 
 test("a camera that gives a picture only now and then is left alone", async ({ person, mock }) => {
-  const [host, recorder] = [await person(), await person()];
+  const [host, recorder] = [await person("A"), await person()];
   await host.addInitScript(() => {
     const { mediaDevices } = navigator;
     const { getUserMedia } = mediaDevices;
@@ -147,8 +147,8 @@ test("a camera that gives a picture only now and then is left alone", async ({ p
       return canvas.captureStream();
     };
   });
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
   const counts = await count(recorder);
   await open(recorder, mock.lastRoomId);
   await expect(recorder.locator(".tile")).toHaveClass(/live/);
@@ -158,9 +158,9 @@ test("a camera that gives a picture only now and then is left alone", async ({ p
 });
 
 test("a shared screen that rarely changes is left alone", async ({ person, mock }) => {
-  const [host, recorder] = [await person(), await person()];
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const [host, recorder] = [await person("A"), await person()];
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   await host.evaluate(() => {
     navigator.mediaDevices.getDisplayMedia = async () => {
       const canvas = Object.assign(document.createElement("canvas"), { width: 1280, height: 720 });
@@ -184,12 +184,12 @@ test("a shared screen that rarely changes is left alone", async ({ person, mock 
 });
 
 test("a shared screen that is no longer shown is forgotten", async ({ person, mock }) => {
-  const [host, coHost, recorder] = [await person(), await person(), await person()];
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const [host, coHost, recorder] = [await person("A"), await person("B"), await person()];
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   // The media server knows only the second in which somebody came.
   await host.waitForTimeout(1000);
-  await join(coHost, links.coHost, "相方");
+  await join(coHost, link, "相方");
   const counts = await count(recorder);
   await open(recorder, mock.lastRoomId);
   const share = (page: Page) => page.getByRole("button", { name: "画面を共有" }).click();
@@ -204,10 +204,10 @@ test("a shared screen that is no longer shown is forgotten", async ({ person, mo
 });
 
 test("a camera that is far away is seldom asked for a whole picture", async ({ person, mock }) => {
-  const [host, recorder] = [await person(), await person()];
+  const [host, recorder] = [await person("A"), await person()];
   await longWay.takeOver(host, mediaPort);
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
   const counts = await count(recorder);
   await open(recorder, mock.lastRoomId);
   const before = await counts();

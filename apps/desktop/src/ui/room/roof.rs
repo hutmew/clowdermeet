@@ -162,7 +162,7 @@ impl RoomView {
     ) -> Option<impl IntoElement + use<>> {
         let room = cx.entity();
         let chip = chip(
-            self.role,
+            self.role(),
             self.state.recording.as_ref(),
             self.asked(),
             self.server_clock.now(),
@@ -214,18 +214,18 @@ impl RoomView {
             }
         };
         let room = cx.entity();
-        let choose = |layout: Layout| Choice {
-            id: match layout {
+        let choose = |layout: Layout| {
+            let id = match layout {
                 Layout::Grid => "choose-grid",
                 Layout::Stage => "choose-stage",
-            },
-            icon: layout.icon(),
-            name: layout.name().into(),
-            chosen: Some(layout == self.layout),
-            choose: {
-                let room = room.clone();
-                Rc::new(move |_, cx| room.update(cx, |room, cx| room.set_layout(layout, cx)))
-            },
+            };
+            let room = room.clone();
+            Choice {
+                chosen: Some(layout == self.layout),
+                ..Choice::new(id, layout.icon(), layout.name(), move |_, cx| {
+                    room.update(cx, |room, cx| room.set_layout(layout, cx));
+                })
+            }
         };
         div()
             .relative()

@@ -1,10 +1,13 @@
 import { describe, expect, test } from "vitest";
-import type { FailureReason, RecordingState, RoomMetadata } from "../generated/protocol";
+import type { FailureReason, GuestEntry, RecordingState, RoomMetadata } from "../generated/protocol";
 import {
   canSeeRecordings,
   clockOffset,
   describeDuration,
   formatDuration,
+  guestEntry,
+  isActive,
+  isHostOrCoHost,
   parseRecordingMetadata,
   recordingAccess,
   recordingChoices,
@@ -21,7 +24,7 @@ const failed = (reason: FailureReason, mayList = true) => recordingProblem({ sta
 describe("room metadata", () => {
   test("never set means idle", () => expect(parseRecordingMetadata("")).toEqual({ status: "idle" }));
   test("reads the server's JSON", () => {
-    const metadata: RoomMetadata = { recording: audio, recording_access: "hosts" };
+    const metadata: RoomMetadata = { recording: audio, recording_access: "hosts", guest_entry: "ask" };
     expect(parseRecordingMetadata(JSON.stringify(metadata))).toEqual(audio);
   });
   test.each([
@@ -36,9 +39,16 @@ describe("room metadata", () => {
   ])("%s is unknown, not idle", (metadata) => expect(parseRecordingMetadata(metadata)).toBeNull());
 });
 
+test("a recording that begins or ends counts as one, and one that failed does not", () => {
+  const begun: RecordingState[] = [{ status: "starting" }, audio, video, { status: "stopping" }];
+  expect(begun.filter(isActive)).toEqual(begun);
+  const none: RecordingState[] = [{ status: "idle" }, { status: "failed", reason: "interrupted" }];
+  expect(none.filter(isActive)).toEqual([]);
+});
+
 describe("who sees the recordings", () => {
   test("the room's word counts over what was said on joining", () => {
-    const metadata: RoomMetadata = { recording: audio, recording_access: "everyone" };
+    const metadata: RoomMetadata = { recording: audio, recording_access: "everyone", guest_entry: "ask" };
     expect(recordingAccess(JSON.stringify(metadata), "hosts")).toBe("everyone");
     expect(recordingAccess(JSON.stringify({ ...metadata, recording_access: "hosts" }), "everyone")).toBe("hosts");
   });
@@ -46,10 +56,32 @@ describe("who sees the recordings", () => {
     expect(recordingAccess(metadata, "hosts")).toBe("hosts");
     expect(recordingAccess(metadata, "everyone")).toBe("everyone");
   });
-  test("guests only if everybody may", () => {
-    expect(canSeeRecordings("guest", "hosts")).toBe(false);
-    expect(canSeeRecordings("guest", "everyone")).toBe(true);
+  test("guests and invited people only if everybody may", () => {
+    for (const role of ["guest", "invited"] as const) {
+      expect(canSeeRecordings(role, "hosts")).toBe(false);
+      expect(canSeeRecordings(role, "everyone")).toBe(true);
+    }
     for (const role of ["host", "co_host"] as const) expect(canSeeRecordings(role, "hosts")).toBe(true);
+  });
+});
+
+test("an invited person has none of the buttons of a co-host, and neither has somebody without a role", () => {
+  expect((["host", "co_host", "invited", "guest", null] as const).filter(isHostOrCoHost)).toEqual(["host", "co_host"]);
+});
+
+describe("guest entry", () => {
+  const all: GuestEntry[] = ["open", "ask", "closed"];
+  test("the room's word counts over what was said on joining", () => {
+    for (const said of all) {
+      const metadata: RoomMetadata = { recording: audio, recording_access: "hosts", guest_entry: said };
+      for (const atJoin of all) expect(guestEntry(JSON.stringify(metadata), atJoin)).toBe(said);
+    }
+  });
+  test("a room that has not said anything yet leaves what was said on joining", () => {
+    for (const atJoin of all) expect(guestEntry("", atJoin)).toBe(atJoin);
+  });
+  test.each(["{", "null", "{}", '{"guest_entry":"new"}'])("%s is not an open door", (metadata) => {
+    expect(guestEntry(metadata, "open")).toBe("ask");
   });
 });
 

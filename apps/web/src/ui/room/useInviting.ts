@@ -1,45 +1,36 @@
 // What the host and co-hosts can pass on during the call: the way in, and the recordings.
-import { useEffect, useRef, useState } from "react";
-import { createGuestInvite, setRecordingAccess, toApiFailure } from "../../api";
-import type { JoinResponse, RecordingAccess } from "../../generated/protocol";
+import { useEffect, useState } from "react";
+import { getMeeting, setRecordingAccess, toApiFailure } from "../../api";
+import type { JoinResponse, RecordingAccess, Role } from "../../generated/protocol";
 import { apiMessage } from "../../logic/messages";
-import { useSay } from "../parts/Toast";
+import { useCopyLink } from "../useCopyLink";
 import type { Access, GuestLink } from "./room";
 
 type Tell = (problem: string | null) => void;
 
-export function useGuestLink({ role, room_id, session_token }: JoinResponse, tell: Tell): GuestLink | undefined {
-  const say = useSay();
-  // Kept, so that pressing again does not make yet another link. Safari also lets a page write to the
-  // clipboard only right after a press, which the second one then is.
-  const link = useRef<string>(null);
+export function useGuestLink({ room_id }: JoinResponse, tell: Tell): GuestLink & { forget: () => void } {
+  const copyLink = useCopyLink();
   const [byHand, setByHand] = useState<string | null>(null);
 
   async function copy() {
     tell(null);
+    // Safari lets a page write to the clipboard only right after a press, and asking the server takes longer than
+    // that. So the second press takes the link that is shown.
+    if (byHand && (await copyLink(byHand))) return setByHand(null);
     try {
-      const url = (link.current ??= (await createGuestInvite(room_id, session_token)).url);
-      try {
-        await navigator.clipboard.writeText(url);
-        setByHand(null);
-        say("リンクをコピーしました");
-      } catch {
-        setByHand(url);
-        say("選択したリンクを手動でコピーしてください。");
-      }
+      // Asked for each time, because the host or a co-host may have replaced it.
+      const { url } = await getMeeting(room_id);
+      setByHand((await copyLink(url)) ? null : url);
     } catch (e) {
       tell(apiMessage(toApiFailure(e)));
     }
   }
 
-  return role === "guest" ? undefined : { onCopy: () => void copy(), byHand };
+  return { onCopy: () => void copy(), byHand, forget: () => setByHand(null) };
 }
 
-export function useAccess(
-  { role, room_id, session_token }: JoinResponse,
-  access: RecordingAccess,
-  tell: Tell,
-): Access | undefined {
+/** A co-host only reads it. */
+export function useAccess({ room_id }: JoinResponse, role: Role, access: RecordingAccess, tell: Tell): Access {
   // Shown as chosen until the room says so too.
   const [chosen, setChosen] = useState<RecordingAccess | null>(null);
   useEffect(() => setChosen(null), [access]);
@@ -48,13 +39,12 @@ export function useAccess(
     setChosen(next);
     tell(null);
     try {
-      await setRecordingAccess(room_id, session_token, next);
+      await setRecordingAccess(room_id, next);
     } catch (e) {
       setChosen(null);
       tell(apiMessage(toApiFailure(e)));
     }
   }
 
-  if (role === "guest") return undefined;
   return { value: chosen ?? access, onChange: role === "host" ? (next) => void choose(next) : undefined };
 }

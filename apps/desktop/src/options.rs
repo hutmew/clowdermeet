@@ -8,14 +8,20 @@ use crate::call::AudioMode;
 pub const USAGE: &str = "\
 usage: clowdermeet-desktop [INVITE_LINK] [options]
 
+Without INVITE_LINK somebody who is logged in starts on the dashboard.
+
   --server URL               our server (default http://127.0.0.1:8787)
   --name NAME                fills in the display name
-  --join                     joins at once, needs INVITE_LINK and --name
+  --join                     joins at once, needs INVITE_LINK and --name. If guests have to ask, it asks
+                             and waits until somebody lets them in
   --audio devices|synthetic  the real microphone and speakers with echo cancellation (default), or a
                              test tone that opens no device and plays nothing
   --background               for automated runs: the window is opened but never shown, and the app
                              never becomes active. Nothing is drawn, remote video included, except
-                             for the frames that the cargo feature `driver` asks for";
+                             for the frames that the cargo feature `driver` asks for. No browser is
+                             opened: the address goes to the error output, as `login page: ADDRESS`.
+                             What somebody copies goes there too, as `copied: LINK`.
+                             A login is not kept in the Keychain and ends with the app";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Options {
@@ -91,9 +97,10 @@ mod tests {
     #[test]
     fn everything_can_be_given_at_once() {
         let options =
-            parse("http://h/join/abc --name さくら --audio synthetic --join --background").unwrap();
+            parse("http://h/join/abc --name 参加者A --audio synthetic --join --background")
+                .unwrap();
         assert_eq!(options.invite.as_deref(), Some("http://h/join/abc"));
-        assert_eq!(options.name.as_deref(), Some("さくら"));
+        assert_eq!(options.name.as_deref(), Some("参加者A"));
         assert_eq!(options.audio, AudioMode::Synthetic);
         assert!(options.join);
         assert!(options.background);

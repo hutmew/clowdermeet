@@ -1,9 +1,17 @@
 import type { ReactNode } from "react";
-import type { RecordingAccess, RecordingMode, RecordingState } from "../../generated/protocol";
+import type {
+  EntryRequest,
+  EntryRequestId,
+  RecordingAccess,
+  RecordingMode,
+  RecordingState,
+} from "../../generated/protocol";
 import type { Person } from "../../media";
 import type { AiRoom } from "../ai/ai";
 import type { DeviceField } from "../parts/Devices";
 import type { Layout, Look, MenuName, PanelName } from "./look";
+import type { RemoveDialogProps } from "./RemoveDialog";
+import type { SettingsDialogProps } from "./SettingsDialog";
 
 /** Everything that the room shows, and what can be done there. Every area of it gets all of this. */
 export type RoomViewProps = {
@@ -29,10 +37,18 @@ export type RoomViewProps = {
   recordingBusy: boolean;
   /** The list of recordings. Absent for whoever may not see it. */
   records?: ReactNode;
-  /** Who may see and save the recordings. Absent for guests. */
+  /** Who may see and save the recordings. Only for the host and co-hosts, like the next four. */
   access?: Access;
-  /** Absent for guests. */
+  /** The link of the meeting. */
   guestLink?: GuestLink;
+  /** Who asks to come in. Absent for whoever cannot let them in. */
+  requests?: Requests;
+  /** The settings of the meeting. Absent for whoever may not see them. */
+  settings?: Settings;
+  /** Taking somebody out of the call. Absent for whoever can do it to nobody. */
+  remove?: Remove;
+  /** Opens the login, which whoever shows the room puts over it. Only for guests. */
+  onLogin?: () => void;
   notices: RoomNotice[];
   leaving: boolean;
   look: Look;
@@ -53,11 +69,36 @@ export type GuestLink = {
   byHand: string | null;
 };
 
+export type Requests = {
+  /** The one that came first is the first. */
+  list: EntryRequest[];
+  /** An answer that did not get through: `requestText.answerFailed`. */
+  problem: string | null;
+  /** More than one for the two buttons for all, which mean those that are on the screen. */
+  onAnswer: (requests: EntryRequestId[], letIn: boolean) => void;
+};
+
+export type Settings = {
+  onOpen: () => void;
+  /** Null while the dialog is closed. */
+  dialog: SettingsDialogProps | null;
+};
+
+export type Remove = {
+  /** Asks first, by `question`. */
+  onAsk: (person: Person) => void;
+  question: RemoveDialogProps | null;
+};
+
 export type RoomNotice = {
-  id: "connection" | "audio" | "microphone" | "camera" | "recording-problem" | "problem";
+  id: "connection" | "audio" | "microphone" | "camera" | "recording-problem" | "requests" | "problem";
   text: string;
   /** In red. */
   problem?: boolean;
+  /** Screen readers first finish what they are saying. */
+  calm?: boolean;
+  /** Its name, if the design does not have it. The gallery leaves such things out. */
+  addition?: string;
   actions?: NoticeAction[];
 };
 

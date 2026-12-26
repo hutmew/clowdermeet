@@ -6,7 +6,10 @@ import type { VideoHandle } from "../media";
  */
 const neutral = {
   title: "プロダクトデザイン定例",
-  /** A is the host, B the co-host, C and D are guests. E and F are you as a guest and as a co-host. */
+  /**
+   * A is the host, B the co-host, C and D are guests, G is an invited person. E and F are you as a guest and as a
+   * co-host.
+   */
   people: {
     A: "参加者A",
     B: "参加者B",
@@ -14,9 +17,8 @@ const neutral = {
     D: "参加者D",
     E: "参加者E",
     F: "参加者F",
+    G: "参加者G",
   },
-  hostExample: "例　参加者A",
-  copied: "リンクをコピーしました",
   devices: {
     microphones: ["内蔵マイク", "ヘッドセット", "USB マイク"],
     cameras: ["内蔵カメラ", "外付けカメラ"],

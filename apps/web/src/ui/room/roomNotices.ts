@@ -1,5 +1,5 @@
 import type { RecordingState } from "../../generated/protocol";
-import { cameraMessage, microphoneMessage } from "../../logic/messages";
+import { cameraMessage, microphoneMessage, requestText } from "../../logic/messages";
 import { recordingProblem } from "../../logic/recording";
 import { needsPerson, type CallSnapshot, type MediaFailure, type MicrophoneProblem } from "../../media";
 import type { NoticeAction, RoomNotice } from "./room";
@@ -12,6 +12,8 @@ type Known = {
   connectionClosed: boolean;
   recording: RecordingState | null;
   mayList: boolean;
+  /** Who waits to be let in. Absent for whoever cannot let them in, and after closing it until somebody new asks. */
+  requests?: { count: number; onOpen: () => void; onClose: () => void };
   /** What the person has just tried and did not work. */
   problem: string | null;
   onCloseConnection: () => void;
@@ -27,7 +29,7 @@ type Known = {
 
 /** Everything that somebody in the room has to know right now, in the order in which it is shown. */
 export function roomNotices(known: Known): RoomNotice[] {
-  const { call, cameraProblem, recording, mayList, problem } = known;
+  const { call, cameraProblem, recording, mayList, requests, problem } = known;
   const notices: RoomNotice[] = [];
   if (call.status.kind === "reconnecting" && !known.connectionClosed) {
     notices.push({
@@ -68,6 +70,18 @@ export function roomNotices(known: Known): RoomNotice[] {
       text: broken,
       problem: true,
       actions: mayList && hasFiles ? [{ label: "録画一覧", onPress: known.onOpenRecords }] : [],
+    });
+  }
+  if (requests && requests.count > 0) {
+    notices.push({
+      id: "requests",
+      text: requestText.line(requests.count),
+      calm: true,
+      addition: "requests",
+      actions: [
+        { label: "確認する", onPress: requests.onOpen },
+        { label: "閉じる", onPress: requests.onClose },
+      ],
     });
   }
   if (problem) {

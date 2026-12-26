@@ -1,52 +1,26 @@
 import { nothing, type GalleryViews } from "../../gallery/gallery";
 import { picture, samples } from "../../gallery/samples";
 import { apiMessage, connectMessage, deviceProblems } from "../../logic/messages";
+import { ClosedView } from "./ClosedView";
 import { CheckingView, UnusableView } from "./InviteViews";
-import { hasRoomForSettings, PrejoinView } from "./PrejoinView";
+import type { Asking } from "./PrejoinView";
 import { ReturningView } from "./ReturningView";
+import { guest, prejoin } from "./sample";
 
-const { devices, people, title } = samples;
-
-const field = (names: string[]) => ({
-  options: names.map((name) => ({ id: name, label: name })),
-  value: names[0],
-  onChange: nothing,
-});
-
-const prejoin = ({ microphoneOn = true, ...more }: Partial<Parameters<typeof PrejoinView>[0]> = {}) => (
-  <PrejoinView
-    title={title}
-    role="host"
-    recording={false}
-    ai="ナギ"
-    displayName={people.A}
-    onDisplayName={nothing}
-    microphoneOn={microphoneOn}
-    onMicrophone={nothing}
-    cameraOn={false}
-    onCamera={nothing}
-    preview={null}
-    devices={{
-      microphone: field(devices.microphones),
-      camera: field(devices.cameras),
-      speaker: field(devices.speakers),
-      level: microphoneOn ? 19 / 32 : 0,
-    }}
-    settingsOpen={hasRoomForSettings()}
-    onSettings={nothing}
-    problems={[]}
-    joining={false}
-    onJoin={nothing}
-    {...more}
-  />
-);
+const { people } = samples;
 
 const recorded = { recording: true, settingsOpen: false };
 
+const asked = (asking: Asking, more: Parameters<typeof guest>[0] = {}) => ({
+  node: guest({ asking, ...more }),
+  addition: true as const,
+});
+const waiting = { kind: "waiting", late: false, offline: false } as const;
+
 export const views: GalleryViews = {
   prejoin: { node: prejoin() },
-  "prejoin-guest": { node: prejoin({ role: "guest", displayName: people.E, ...recorded }) },
-  "prejoin-co": { node: prejoin({ role: "co_host", displayName: people.F, ...recorded }) },
+  "prejoin-guest": { node: prejoin({ role: "guest", loggedInAs: null, displayName: people.E, ...recorded }) },
+  "prejoin-co": { node: prejoin({ role: "co_host", loggedInAs: people.F, displayName: people.F, ...recorded }) },
   "prejoin-camera": { node: prejoin({ cameraOn: true, preview: picture(3) }) },
   "prejoin-devices": {
     node: prejoin(),
@@ -83,6 +57,28 @@ export const views: GalleryViews = {
     node: <UnusableView problem={apiMessage({ kind: "unreachable" })} onRetry={nothing} />,
     addition: true,
   },
+  "prejoin-logged-in": { node: prejoin({ ai: undefined }), addition: true },
+  "prejoin-invited": {
+    node: prejoin({ ai: undefined, role: "invited", loggedInAs: people.G, displayName: people.G }),
+    addition: true,
+  },
+  "prejoin-guest-open": { node: guest({ asking: null, recording: false }), addition: true },
+  "prejoin-logged-in-guest": asked({ kind: "ready" }, { loggedInAs: people.C, displayName: people.C }),
+  "prejoin-ask": asked({ kind: "ready" }),
+  "prejoin-ask-narrow": asked({ kind: "ready" }),
+  "prejoin-waiting": asked(waiting),
+  "prejoin-waiting-narrow": asked(waiting),
+  "prejoin-waiting-h600": asked(waiting),
+  "prejoin-waiting-late": asked({ ...waiting, late: true }),
+  "prejoin-waiting-offline": asked({ ...waiting, late: true, offline: true }),
+  "prejoin-let-in-recorded": asked({ kind: "let_in" }, { recording: true }),
+  "prejoin-refused": asked({ kind: "refused", mayAskAgain: false }),
+  "prejoin-refused-again": asked({ kind: "refused", mayAskAgain: true }),
+  "prejoin-ended": asked({ kind: "ended" }),
+  "prejoin-full": asked({ kind: "full" }),
+  "prejoin-closed": { node: <ClosedView stranger={null} onLogin={nothing} />, addition: true },
+  "prejoin-closed-narrow": { node: <ClosedView stranger={null} onLogin={nothing} />, addition: true },
+  "prejoin-closed-stranger": { node: <ClosedView stranger={people.C} onLogin={nothing} />, addition: true },
   returning: { node: <ReturningView problem={null} onGiveUp={nothing} />, addition: true },
   "returning-problem": {
     node: <ReturningView problem={apiMessage({ kind: "unreachable" })} onGiveUp={nothing} />,

@@ -13,11 +13,11 @@ test.use({
 });
 
 test("sound that the browser holds back is started with a button", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await join(guest, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(guest, link, "ゲスト太郎");
   await guest.getByRole("button", { name: "ミュートする" }).click();
   await expect(guest.getByTestId("audio-notice")).toHaveCount(0);
 

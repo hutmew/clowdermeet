@@ -6,21 +6,21 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use clowdermeet_protocol::{
-    ErrorCode, LivekitToken, RecordingClock, RecordingId, RecordingList, RecordingState, RoomId,
-    SessionToken, StartRecordingRequest,
+    ErrorCode, LivekitToken, RecordingClock, RecordingId, RecordingList, RecordingState, Role,
+    RoomId, SessionToken, StartRecordingRequest,
 };
 use futures_util::StreamExt;
 use tower_http::services::ServeFile;
 
 use super::control::ControlError;
-use crate::http::{Failure, bearer, body, require_control, require_room};
-use crate::store::{Member, to_text};
+use crate::http::{Credentials, Failure, Path, bearer, body, cookie, require};
+use crate::store::Member;
 use crate::{App, Config};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -45,36 +45,38 @@ impl From<ControlError> for Failure {
     }
 }
 
-fn require_recordings(member: &Member, room: &RoomId) -> Result<(), Failure> {
-    require_room(member, room)?;
-    if !member.role.can_see_recordings(member.room.recording_access) {
-        return Err(Failure::new(
-            ErrorCode::Forbidden,
-            "the host has not opened the recordings to guests",
-        ));
-    }
+/// The host or a co-host.
+async fn require_control(app: &App, who: &Credentials, room: &RoomId) -> Result<(), Failure> {
+    let may = |role: Role, _| role.can_control_recording();
+    require(app, who, room, may, "only for the host and co-hosts").await?;
+    Ok(())
+}
+
+async fn require_recordings(app: &App, who: &Credentials, room: &RoomId) -> Result<(), Failure> {
+    let otherwise = "the host has not opened the recordings to guests";
+    require(app, who, room, Role::can_see_recordings, otherwise).await?;
     Ok(())
 }
 
 async fn start_recording(
     State(app): State<Arc<App>>,
-    member: Member,
+    who: Credentials,
     Path(room_id): Path<String>,
     request: Result<Json<StartRecordingRequest>, JsonRejection>,
 ) -> Result<Json<RecordingState>, Failure> {
     let room_id = RoomId(room_id);
-    require_control(&member, &room_id)?;
+    require_control(&app, &who, &room_id).await?;
     let mode = body(request)?.mode;
     Ok(Json(app.control.record(&room_id, mode).await?))
 }
 
 async fn stop_recording(
     State(app): State<Arc<App>>,
-    member: Member,
+    who: Credentials,
     Path(room_id): Path<String>,
 ) -> Result<Json<RecordingState>, Failure> {
     let room_id = RoomId(room_id);
-    require_control(&member, &room_id)?;
+    require_control(&app, &who, &room_id).await?;
     Ok(Json(app.control.stop(&room_id).await?))
 }
 
@@ -100,53 +102,36 @@ async fn recording_clock(
 
 async fn list_recordings(
     State(app): State<Arc<App>>,
-    member: Member,
+    who: Credentials,
     Path(room_id): Path<String>,
 ) -> Result<Json<RecordingList>, Failure> {
     let room_id = RoomId(room_id);
-    require_recordings(&member, &room_id)?;
+    require_recordings(&app, &who, &room_id).await?;
     let recordings = app.store.recordings_of(&room_id).await?;
     Ok(Json(RecordingList { recordings }))
 }
 
-/// Leaves the session with the browser, for the requests that its players and downloads make on their own.
-/// One for each room and role, so that a host who tries the guest link in another tab stays the host.
+/// Leaves the session with the browser, for the requests that its players and downloads make on their own. A
+/// login is there with its own cookie anyway, so this is for guests.
 pub fn file_cookie(member: &Member, config: &Config) -> HeaderValue {
-    let https = config.web_origin.starts_with("https://");
     let cookie = format!(
-        "{}{}={}; Path=/api/recordings; Max-Age={}; HttpOnly; SameSite=Strict{}",
-        cookie_prefix(&member.room.id),
-        to_text(&member.role),
+        "{}={}; Path=/api/recordings; Max-Age={}; HttpOnly; SameSite=Strict{}",
+        file_cookie_name(&member.room.id),
         member.session.0,
         config.session_ttl.as_secs(),
-        if https { "; Secure" } else { "" },
+        if config.has_https() { "; Secure" } else { "" },
     );
-    HeaderValue::from_str(&cookie).expect("ids, roles and tokens are plain letters and digits")
+    HeaderValue::from_str(&cookie).expect("ids and tokens are plain letters and digits")
 }
 
-fn cookie_prefix(room: &RoomId) -> String {
-    format!("clowdermeet-{room}-")
-}
-
-/// Those that may be meant for this room.
-fn sessions(headers: &HeaderMap, room: &RoomId) -> Vec<SessionToken> {
-    if let Some(session) = bearer(headers) {
-        return vec![session];
-    }
-    let prefix = cookie_prefix(room);
-    let cookies = headers.get_all(header::COOKIE).iter();
-    cookies
-        .filter_map(|cookies| cookies.to_str().ok())
-        .flat_map(|cookies| cookies.split("; "))
-        .filter(|cookie| cookie.starts_with(&prefix))
-        .filter_map(|cookie| cookie.split_once('='))
-        .map(|(_, token)| SessionToken(token.to_owned()))
-        .collect()
+fn file_cookie_name(room: &RoomId) -> String {
+    format!("clowdermeet-files-{room}")
 }
 
 /// Serves only names that are in the recording's own list, so no path comes from the request.
 async fn recording_file(
     State(app): State<Arc<App>>,
+    mut who: Credentials,
     Path((id, name)): Path<(String, String)>,
     request: Request,
 ) -> Result<Response, Failure> {
@@ -154,14 +139,10 @@ async fn recording_file(
     let recording = app.store.recording(&RecordingId(id)).await?;
     let recording = recording.ok_or_else(missing)?;
     let room = recording.room_id;
-    let mut members = Vec::new();
-    for session in sessions(request.headers(), &room) {
-        members.extend(app.store.member(session).await?);
-    }
-    let first = members.first().ok_or_else(Failure::no_session)?;
-    let allowed = |member: &&Member| require_recordings(member, &room).is_ok();
-    let member = members.iter().find(allowed).unwrap_or(first);
-    require_recordings(member, &room)?;
+    who.session = who
+        .session
+        .or_else(|| cookie(request.headers(), &file_cookie_name(&room)).map(SessionToken));
+    require_recordings(&app, &who, &room).await?;
 
     let summary = recording.summary;
     let file = summary
@@ -183,25 +164,23 @@ async fn recording_file(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, no_copy);
-    let session = member.session.clone();
-    Ok(response.map(|file| while_allowed(app, session, room, Body::new(file))))
+    Ok(response.map(|file| while_allowed(app, who, room, Body::new(file))))
 }
 
 /// Breaks off soon after the permission is gone. A player can read a whole show through one request.
-fn while_allowed(app: Arc<App>, session: SessionToken, room: RoomId, file: Body) -> Body {
+fn while_allowed(app: Arc<App>, who: Credentials, room: RoomId, file: Body) -> Body {
     let mut checked = Instant::now();
     Body::from_stream(file.into_data_stream().then(move |chunk| {
         let due = checked.elapsed() >= app.config.timing.file_check;
         if due {
             checked = Instant::now();
         }
-        let check = due.then(|| (app.clone(), session.clone(), room.clone()));
+        let check = due.then(|| (app.clone(), who.clone(), room.clone()));
         async move {
-            if let Some((app, session, room)) = check {
-                let member = app.store.member(session).await.map_err(io::Error::other)?;
-                if !member.is_some_and(|member| require_recordings(&member, &room).is_ok()) {
-                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-                }
+            if let Some((app, who, room)) = check
+                && require_recordings(&app, &who, &room).await.is_err()
+            {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
             }
             chunk.map_err(io::Error::other)
         }

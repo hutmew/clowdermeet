@@ -11,33 +11,34 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use clowdermeet_desktop::api::{Failure, ServerClock};
-use clowdermeet_desktop::backend::{
-    Backend, Joined, LostCall, RecordingRequest, Reply, RoomAccess,
-};
+use clowdermeet_desktop::api::Failure;
 use clowdermeet_desktop::call::pixels::{Copier, Plane, Planes};
 use clowdermeet_desktop::call::{
-    Call, CallControl, CallError, CallState, Connection, EndReason, Member, Microphone, Picture,
-    VideoFeed, Voice,
+    CallError, CallState, Connection, EndReason, Member, Microphone, Picture, VideoFeed, Voice,
 };
+use clowdermeet_desktop::ui::account::KeptLogin;
 use clowdermeet_desktop::ui::assistant::{self, Assistant};
 use clowdermeet_desktop::ui::captions::Words;
-use clowdermeet_desktop::ui::lobby::Prefill;
+use clowdermeet_desktop::ui::lobby::{Pace, Prefill};
 use clowdermeet_desktop::ui::notes::{Notes, Todo, Turn};
-use clowdermeet_desktop::ui::{Meeting, frame, theme};
+use clowdermeet_desktop::ui::outside::Outside;
+use clowdermeet_desktop::ui::{AppView, frame, theme};
 use clowdermeet_protocol::{
-    ErrorCode, FailureReason, InviteInfo, InviteToken, ParticipantId, RecordingMode,
-    RecordingState, Role, RoomId, SessionToken, UnixMillis,
+    EntryAnswer, ErrorCode, FailureReason, GuestEntry, InvitedPerson, LinkReplaced, LoginToken,
+    ParticipantId, RecordingAccess, RecordingMode, RecordingState, Role, UnixMillis,
 };
-use futures_util::future::LocalBoxFuture;
 use gpui_kit::prelude::*;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, Bounds, MouseButton, Pixels, Size, Window, WindowBounds,
+    AnyWindowHandle, App, AsyncApp, Bounds, MouseButton, Pixels, Point, Size, Window, WindowBounds,
     WindowOptions, WindowingRequest, point, px, size,
 };
 use serde_json::json;
 use tokio::sync::watch;
+
+#[path = "../tests/support/mod.rs"]
+mod support;
+use support::fake::{FakeServer, LOGIN, Question, link, meeting, person};
 
 const TITLE: &str = "プロダクトデザイン定例";
 const OURSELVES: &str = "参加者A";
@@ -46,16 +47,16 @@ const OURSELVES: &str = "参加者A";
 struct View {
     name: &'static str,
     prefill: Prefill,
-    server: Server,
+    server: Rc<FakeServer>,
+    /// The one to which the link leads.
+    call: CallState,
     /// What somebody does in the window before the picture is taken.
     act: fn(&mut Window, &mut App),
-}
-
-/// None never answers.
-#[derive(Clone)]
-struct Server {
-    invite: Option<Result<InviteInfo, Failure>>,
-    join: Option<Result<CallState, Failure>>,
+    /// What they press after that. Between two of them the page has time to change. The window becomes larger for a
+    /// moment if one of them is out of sight.
+    then: &'static [&'static str],
+    /// How long nothing happens at the end.
+    wait: Duration,
 }
 
 /// Each is made when its turn comes, so that a recording has always lasted equally long.
@@ -63,22 +64,26 @@ fn views() -> impl Iterator<Item = View> {
     let lobby = || View {
         name: "lobby",
         prefill: Prefill {
-            link: Some("https://meet.example/join/host-na74".into()),
+            link: Some(link("room")),
             name: Some(OURSELVES.into()),
             assistant: Some(nagi()),
             ..Prefill::default()
         },
-        server: Server {
-            invite: Some(Ok(InviteInfo {
-                room_title: TITLE.into(),
-                role: Role::Host,
-                recording_active: false,
-            })),
-            join: None,
+        server: {
+            let server = FakeServer::new(Role::Host);
+            server.set_title(TITLE);
+            server.never_answers(Question::Join);
+            server
+        },
+        call: CallState {
+            recording: Some(RecordingState::Idle),
+            ..call()
         },
         act: |_, _| {},
+        then: &[],
+        wait: Duration::ZERO,
     };
-    let with = |name, change: Change| {
+    let with = move |name, change: Change| {
         let mut view = View { name, ..lobby() };
         change(&mut view);
         view
@@ -87,22 +92,24 @@ fn views() -> impl Iterator<Item = View> {
         lobby(),
         with("lobby-empty", |view| {
             view.prefill = Prefill::default();
+            // With a login the app begins on the dashboard.
+            view.server.is_logged_in.set(false);
         }),
-        with("lobby-loading", |view| view.server.invite = None),
+        with("lobby-loading", |view| {
+            view.server.never_answers(Question::Invite);
+        }),
         with("lobby-invalid", |view| {
-            view.prefill.link = Some("https://meet.example/join/old".into());
-            view.server.invite = Some(Err(Failure::Refused(ErrorCode::NotFound)));
+            view.prefill.link = Some(link("old"));
+            view.server.fails(Question::Invite, not_found());
         }),
         with("lobby-guest", |view| {
-            let invite = view.server.invite.as_mut().and_then(|it| it.as_mut().ok());
-            let invite = invite.expect("the lobby knows the invite");
-            invite.role = Role::Guest;
-            invite.recording_active = true;
+            view.server.is_logged_in.set(false);
+            view.call.recording = Some(recording(RecordingMode::Video, true));
             view.prefill.name = Some("参加者E".into());
         }),
         with("lobby-error", |view| {
             view.prefill.join_when_ready = true;
-            view.server.join = Some(Err(CallError::Other.into()));
+            view.server.fails(Question::Join, CallError::Other.into());
         }),
         with("lobby-left", |view| {
             view.prefill.ended = Some(EndReason::WeLeft);
@@ -130,11 +137,13 @@ fn views() -> impl Iterator<Item = View> {
             view.act = |window, cx| window.click("name", cx);
         }),
         with("lobby-missing", |view| {
+            // The name of an account would be filled in by itself.
+            view.server.is_logged_in.set(false);
             view.prefill.name = None;
             view.act = |window, cx| window.click("join", cx);
         }),
         with("lobby-toast", |view| {
-            view.server.invite = Some(Err(Failure::Refused(ErrorCode::NotFound)));
+            view.server.fails(Question::Invite, not_found());
             view.act = |window, cx| {
                 window.click("name", cx);
                 window.press("enter", cx);
@@ -145,17 +154,306 @@ fn views() -> impl Iterator<Item = View> {
         }),
     ]
     .into_iter()
+    .chain(entry().map(move |(name, change)| {
+        let mut view = with(name, |view| {
+            without_nagi(view);
+            view.server.is_logged_in.set(false);
+            view.server.answers_again(Question::Join);
+            view.prefill.name = Some("参加者E".into());
+            view.call.guest_entry = GuestEntry::Ask;
+        });
+        change(&mut view);
+        view
+    }))
+    .chain(pages().map(move |(name, change)| {
+        let mut view = with(name, |view| {
+            view.prefill = Prefill::default();
+            view.call.guest_entry = GuestEntry::Ask;
+            fill_dashboard(&view.server);
+        });
+        change(&mut view);
+        view
+    }))
     .chain(rooms().map(move |(name, change)| {
         let mut view = lobby();
         view.name = name;
         view.prefill.join_when_ready = true;
-        view.server.join = Some(Ok(call()));
+        view.server.answers_again(Question::Join);
+        view.call = call();
         change(&mut view);
         view
     }))
 }
 
 type Change = fn(&mut View);
+
+/// The lobby without the AI participant, for a guest who has to ask unless the view says something else.
+fn entry() -> impl Iterator<Item = (&'static str, Change)> {
+    let entry: Vec<(&str, Change)> = vec![
+        ("lobby-login", |view| {
+            view.call.guest_entry = GuestEntry::Open;
+        }),
+        ("lobby-login-waiting", |view| {
+            view.call.guest_entry = GuestEntry::Open;
+            view.then = &["login"];
+        }),
+        ("lobby-login-late", |view| {
+            view.call.guest_entry = GuestEntry::Open;
+            view.server
+                .fails(Question::StartLogin, Failure::LoginTooLate);
+            view.then = &["login"];
+        }),
+        ("lobby-logged-in", |view| {
+            view.server.is_logged_in.set(true);
+            view.prefill.name = None;
+        }),
+        ("lobby-logged-in-guest", |view| {
+            logged_in_guest(view);
+            view.call.guest_entry = GuestEntry::Open;
+        }),
+        ("lobby-ask", |_| {}),
+        ("lobby-ask-logged-in", logged_in_guest),
+        ("lobby-waiting", |view| view.then = &["ask"]),
+        ("lobby-waiting-late", |view| {
+            view.prefill.pace.late = Duration::from_millis(100);
+            view.then = &["ask"];
+        }),
+        ("lobby-waiting-offline", |view| {
+            is_answered(view, EntryAnswer::Waiting);
+            let away = CallError::Unreachable.into();
+            view.server.fails(Question::Check, away);
+        }),
+        ("lobby-waiting-long", |view| {
+            is_answered(view, EntryAnswer::Waiting);
+            view.prefill.pace.late = Duration::from_millis(100);
+            let away = CallError::Unreachable.into();
+            view.server.fails(Question::Check, away);
+        }),
+        ("lobby-let-in-recorded", |view| {
+            let recording_active = true;
+            is_answered(view, EntryAnswer::LetIn { recording_active });
+        }),
+        ("lobby-let-in-no-call", |view| {
+            let recording_active = false;
+            is_answered(view, EntryAnswer::LetIn { recording_active });
+            let away = CallError::Unreachable.into();
+            view.server.fails(Question::Call, away);
+        }),
+        ("lobby-refused", |view| {
+            is_answered(view, EntryAnswer::Refused);
+        }),
+        ("lobby-refused-again", |view| {
+            is_answered(view, EntryAnswer::Refused);
+            view.prefill.pace.ask_again = Duration::from_millis(100);
+        }),
+        ("lobby-ended", |view| is_answered(view, EntryAnswer::Ended)),
+        ("lobby-full", |view| {
+            let full = Failure::Refused(ErrorCode::WaitingFull);
+            view.server.fails(Question::Ask, full);
+            view.then = &["ask"];
+        }),
+        ("lobby-closed", |view| {
+            view.call.guest_entry = GuestEntry::Closed;
+        }),
+        ("lobby-closed-logged-in", |view| {
+            logged_in_guest(view);
+            view.call.guest_entry = GuestEntry::Closed;
+        }),
+    ];
+    entry.into_iter()
+}
+
+/// Somebody with an account who is not invited.
+fn logged_in_guest(view: &mut View) {
+    view.server.set_role(Role::Guest);
+    view.server.is_logged_in.set(true);
+    view.prefill.name = None;
+}
+
+/// Asks, and has the answer at once.
+fn is_answered(view: &mut View, answer: EntryAnswer) {
+    view.server.entry.set(answer);
+    view.prefill.pace = Pace {
+        check: Duration::from_millis(100),
+        ..Pace::default()
+    };
+    view.then = &["ask"];
+}
+
+/// The dashboard and what somebody does from there.
+fn pages() -> impl Iterator<Item = (&'static str, Change)> {
+    let pages: Vec<(&str, Change)> = vec![
+        ("home", |_| {}),
+        ("home-empty", |view| {
+            view.server.meetings.borrow_mut().clear();
+        }),
+        ("home-loading", |view| {
+            view.server.never_answers(Question::Meetings);
+        }),
+        ("home-unreachable", |view| {
+            view.server.fails(Question::Meetings, unreachable());
+        }),
+        ("home-stale", |view| {
+            view.server
+                .fails_after(1, Question::Meetings, unreachable());
+            // Until it asks again.
+            view.wait = Duration::from_secs(10);
+        }),
+        ("home-menu", |view| {
+            view.server.account.borrow_mut().is_admin = true;
+            view.act = |window, cx| tap(&["account"], window, cx);
+        }),
+        ("home-many", |view| {
+            let title = "来年度のホーム画面リニューアルに向けた先行公開の対象と日程を決める臨時の打ち合わせ";
+            let mut meetings = view.server.meetings.borrow_mut();
+            meetings[0].title = title.into();
+            for number in 1..=20 {
+                let title = format!("進捗の共有 {number}");
+                let id = format!("another-{number}");
+                meetings.push(meeting(&id, &title, Role::Host, GuestEntry::Ask));
+            }
+        }),
+        ("home-no-link", |view| {
+            view.act = |window, cx| {
+                window.click("link", cx);
+                window.input("これはリンクではありません", cx);
+            };
+            view.then = &["join-by-link"];
+        }),
+        ("create", |view| view.then = &["new-meeting"]),
+        ("create-people", |view| {
+            view.then = &[
+                "new-meeting",
+                "add-person",
+                "add-account-b",
+                "add-person",
+                "add-account-c",
+                "co-host-account-b",
+                "recording-access-everyone",
+            ];
+        }),
+        ("create-people-menu", |view| {
+            many_people(view);
+            view.then = &["new-meeting", "add-person"];
+        }),
+        ("create-error", |view| {
+            view.server.fails(Question::Create, unreachable());
+            view.then = &["new-meeting", "create"];
+        }),
+        ("create-people-failed", |view| {
+            view.server.fails(Question::People, unreachable());
+            view.then = &["new-meeting"];
+        }),
+        ("create-nobody", |view| {
+            view.server.people.borrow_mut().clear();
+            view.then = &["new-meeting"];
+        }),
+        ("meeting", |view| view.then = &["settings-room"]),
+        ("meeting-created", |view| {
+            view.then = &["new-meeting", "create"];
+        }),
+        ("meeting-co-host", |view| {
+            as_co_host(&view.server);
+            view.then = &["settings-room"];
+        }),
+        ("meeting-new-link", |view| {
+            view.then = &["settings-room", "new-link"];
+        }),
+        ("meeting-failed", |view| {
+            view.server.fails(Question::Change, unreachable());
+            view.then = &["settings-room", "guest-entry-open"];
+        }),
+        ("meeting-many", |view| {
+            many_people(view);
+            invite_everybody(&view.server);
+            view.then = &["settings-room"];
+        }),
+    ];
+    pages.into_iter()
+}
+
+fn unreachable() -> Failure {
+    CallError::Unreachable.into()
+}
+
+/// The meeting of the call is the first one, and there are some others.
+fn fill_dashboard(server: &FakeServer) {
+    server.set_guest_entry(GuestEntry::Ask);
+    server.asks_to_come_in("参加者E", None);
+    fill_settings(server);
+    // By the clock of a Mac in Japan: 14:00 on the 9th of March.
+    const FIRST: u64 = 1_773_032_400_000;
+    const HOUR: u64 = 60 * 60 * 1000;
+    let mut meetings = server.meetings.borrow_mut();
+    meetings[0].people_inside = 4;
+    let mut others = [
+        meeting(
+            "review",
+            "ホーム画面のレビュー",
+            Role::CoHost,
+            GuestEntry::Ask,
+        ),
+        meeting("weekly", "週次の進捗確認", Role::Host, GuestEntry::Closed),
+        meeting("release", "先行公開の準備", Role::Invited, GuestEntry::Ask),
+        meeting(
+            "retrospective",
+            "四半期の振り返り",
+            Role::Invited,
+            GuestEntry::Ask,
+        ),
+    ];
+    others[2].recording_access = RecordingAccess::Everyone;
+    meetings.extend(others);
+    let ago = [0, 27, 72, 170, 24 * 200];
+    for (meeting, hours) in meetings.iter_mut().zip(ago) {
+        meeting.last_used_at = UnixMillis(FIRST - hours * HOUR);
+    }
+}
+
+/// 参加者B is a co-host and 参加者C is invited.
+fn fill_settings(server: &FakeServer) {
+    let mut meetings = server.meetings.borrow_mut();
+    let control = meetings[0].control.as_mut().expect("we are the host");
+    control.invited = [("b", true), ("c", false)]
+        .map(|(letter, co_host)| InvitedPerson {
+            person: person(letter),
+            co_host,
+        })
+        .into();
+}
+
+fn as_co_host(server: &FakeServer) {
+    server.set_role(Role::CoHost);
+    fill_settings(server);
+    let mut meetings = server.meetings.borrow_mut();
+    let control = meetings[0].control.as_mut().expect("we are a co-host");
+    control.invited[0].person = person("a");
+    control.link_replaced = Some(LinkReplaced {
+        by: person("b"),
+        at: UnixMillis(1_773_032_400_000),
+    });
+}
+
+/// More than fit into a list.
+fn many_people(view: &mut View) {
+    let mut people = view.server.people.borrow_mut();
+    people.extend(["e", "f"].map(person));
+    people.extend((1..=20).map(|number| person(&format!("f-{number}"))));
+}
+
+fn invite_everybody(server: &FakeServer) {
+    let people = server.people.borrow().clone();
+    let mut meetings = server.meetings.borrow_mut();
+    let control = meetings[0].control.as_mut().expect("we are the host");
+    control.invited = people
+        .into_iter()
+        .enumerate()
+        .map(|(at, person)| InvitedPerson {
+            person,
+            co_host: at < 10,
+        })
+        .collect();
+}
 
 /// The views of the room. Those whose names begin with `real` are what people see today, while the
 /// product has no AI participant.
@@ -168,28 +466,28 @@ fn rooms() -> impl Iterator<Item = (&'static str, Change)> {
         }),
         ("desktop-stage", |view| view.act = to_stage),
         ("desktop-wait", |view| {
-            view.call().members.truncate(1);
-            view.call().recording = Some(RecordingState::Idle);
+            view.call.members.truncate(1);
+            view.call.recording = Some(RecordingState::Idle);
             view.nagi().voice = assistant::Voice::Listening;
         }),
         ("desktop-off", |view| {
-            for member in &mut view.call().members {
+            for member in &mut view.call.members {
                 member.video = None;
             }
             view.nagi().voice = assistant::Voice::Listening;
         }),
         ("desktop-idle", |view| {
-            view.call().recording = Some(RecordingState::Idle);
+            view.call.recording = Some(RecordingState::Idle);
         }),
         ("desktop-audio", |view| {
-            view.call().recording = Some(recording(RecordingMode::Audio, false));
+            view.call.recording = Some(recording(RecordingMode::Audio, false));
         }),
         ("desktop-reconnect", |view| {
-            view.call().connection = Connection::Reconnecting;
+            view.call.connection = Connection::Reconnecting;
         }),
         ("desktop-denied", |view| {
-            view.call().microphone = Microphone::Refused;
-            view.call().members[0].voice = Voice::Muted;
+            view.call.microphone = Microphone::Refused;
+            view.call.members[0].voice = Voice::Muted;
         }),
         ("desktop-record-menu", |view| {
             view.act = |window, cx| tap(&["recording"], window, cx);
@@ -227,33 +525,33 @@ fn rooms() -> impl Iterator<Item = (&'static str, Change)> {
             view.act = |window, cx| window.hover("name-参加者B", cx);
         }),
         ("desktop-muted", |view| {
-            view.call().microphone = Microphone::Muted;
-            view.call().members[0].voice = Voice::Muted;
+            view.call.microphone = Microphone::Muted;
+            view.call.members[0].voice = Voice::Muted;
         }),
         ("desktop-layout-menu", |view| {
             view.act = |window, cx| tap(&["more", "more-layout"], window, cx);
         }),
         ("desktop-audio-menu", |view| {
-            view.call().recording = Some(recording(RecordingMode::Audio, false));
+            view.call.recording = Some(recording(RecordingMode::Audio, false));
             view.act = |window, cx| tap(&["recording"], window, cx);
         }),
         ("desktop-idle-menu", |view| {
-            view.call().recording = Some(RecordingState::Idle);
+            view.call.recording = Some(RecordingState::Idle);
             view.act = |window, cx| tap(&["record"], window, cx);
         }),
         ("desktop-failed", |view| {
             let reason = FailureReason::Interrupted;
-            view.call().recording = Some(RecordingState::Failed { reason });
+            view.call.recording = Some(RecordingState::Failed { reason });
         }),
-        ("desktop-unknown", |view| view.call().recording = None),
+        ("desktop-unknown", |view| view.call.recording = None),
         ("desktop-preparing", |view| {
-            view.call().recording = Some(recording(RecordingMode::Video, false));
+            view.call.recording = Some(recording(RecordingMode::Video, false));
         }),
         ("desktop-starting", |view| {
-            view.call().recording = Some(RecordingState::Starting);
+            view.call.recording = Some(RecordingState::Starting);
         }),
         ("desktop-stopping", |view| {
-            view.call().recording = Some(RecordingState::Stopping);
+            view.call.recording = Some(RecordingState::Stopping);
         }),
         ("real", without_nagi),
         ("real-people", |view| {
@@ -270,8 +568,8 @@ fn rooms() -> impl Iterator<Item = (&'static str, Change)> {
         }),
         ("real-wait", |view| {
             without_nagi(view);
-            view.call().members.truncate(1);
-            view.call().recording = Some(RecordingState::Idle);
+            view.call.members.truncate(1);
+            view.call.recording = Some(RecordingState::Idle);
         }),
         ("real-guest", |view| {
             as_guest(view);
@@ -279,7 +577,7 @@ fn rooms() -> impl Iterator<Item = (&'static str, Change)> {
         }),
         ("real-reconnect", |view| {
             without_nagi(view);
-            view.call().connection = Connection::Reconnecting;
+            view.call.connection = Connection::Reconnecting;
         }),
         // From here on the design has no picture.
         ("real-many", many),
@@ -294,10 +592,9 @@ fn rooms() -> impl Iterator<Item = (&'static str, Change)> {
         ("real-screen-grid", shares_screen),
         ("real-long", |view| {
             without_nagi(view);
-            let invite = view.server.invite.as_mut().and_then(|it| it.as_mut().ok());
             let title = "来年度のホーム画面リニューアルに向けた先行公開の対象と日程を決める臨時の打ち合わせ";
-            invite.expect("the lobby knows the invite").room_title = title.into();
-            for member in &mut view.call().members {
+            view.server.set_title(title);
+            for member in &mut view.call.members {
                 member.name = format!(
                     "{}（プロダクトデザイン部 第一グループ 東京オフィス）",
                     member.name
@@ -307,26 +604,93 @@ fn rooms() -> impl Iterator<Item = (&'static str, Change)> {
         }),
         ("real-problems", |view| {
             without_nagi(view);
-            view.call().microphone = Microphone::Unsent { muted: false };
+            view.call.microphone = Microphone::Unsent { muted: false };
             let mut lost = recording(RecordingMode::Video, true);
             if let RecordingState::Recording { video_lost, .. } = &mut lost {
                 *video_lost = true;
             }
-            view.call().recording = Some(lost);
+            view.call.recording = Some(lost);
+        }),
+        ("real-more-menu", |view| {
+            without_nagi(view);
+            view.act = |window, cx| tap(&["more"], window, cx);
+        }),
+        ("real-request", |view| {
+            without_nagi(view);
+            view.call.guest_entry = GuestEntry::Ask;
+            view.server.asks_to_come_in("参加者E", None);
+        }),
+        ("real-requests", |view| {
+            without_nagi(view);
+            view.call.guest_entry = GuestEntry::Ask;
+            view.server.asks_to_come_in("参加者E", None);
+            view.server.asks_to_come_in("参加者F", Some("参加者F"));
+            view.then = &["show-requests"];
+        }),
+        ("real-requests-failed", |view| {
+            without_nagi(view);
+            view.call.guest_entry = GuestEntry::Ask;
+            let name =
+                "とても長い名前の参加者Eがプロダクトデザイン部の第一グループから参加したいそうです";
+            view.server.asks_to_come_in(name, None);
+            view.server.fails(Question::Answer, unreachable());
+            view.then = &[
+                "people",
+                "refuse-とても長い名前の参加者Eがプロダクトデザイン部の第一グループから参加したいそうです",
+            ];
+        }),
+        ("real-settings", |view| {
+            without_nagi(view);
+            view.call.guest_entry = GuestEntry::Ask;
+            fill_settings(&view.server);
+            view.then = &["people", "meeting-settings"];
+        }),
+        ("real-settings-co", |view| {
+            without_nagi(view);
+            view.call.guest_entry = GuestEntry::Ask;
+            as_co_host(&view.server);
+            view.call.members[0].role = Role::CoHost;
+            view.call.members[2].role = Role::Host;
+            view.then = &["people", "meeting-settings"];
+        }),
+        ("real-settings-new-link", |view| {
+            without_nagi(view);
+            view.then = &["people", "meeting-settings", "new-link"];
+        }),
+        ("real-remove-open", |view| {
+            without_nagi(view);
+            view.then = &["people", "remove-参加者D"];
+        }),
+        ("real-remove-invited", |view| {
+            without_nagi(view);
+            view.call.guest_entry = GuestEntry::Ask;
+            view.call.members[3].role = Role::Invited;
+            view.then = &["people", "remove-参加者D"];
+        }),
+        ("real-login", |view| {
+            as_guest(view);
+            without_nagi(view);
+            view.then = &["more", "more-login"];
+        }),
+        ("real-login-stranger", |view| {
+            as_guest(view);
+            without_nagi(view);
+            view.server.set_role(Role::Guest);
+            view.server.is_logged_in.set(true);
+            view.then = &["more", "more-login"];
         }),
     ];
     rooms.into_iter()
 }
 
 impl View {
-    fn call(&mut self) -> &mut CallState {
-        let answer = self.server.join.as_mut().and_then(|it| it.as_mut().ok());
-        answer.expect("this view is in the room")
-    }
-
     fn nagi(&mut self) -> &mut Assistant {
         self.prefill.assistant.as_mut().expect("it is in the room")
     }
+}
+
+fn not_found() -> Failure {
+    Failure::Refused(ErrorCode::NotFound)
 }
 
 fn without_nagi(view: &mut View) {
@@ -335,14 +699,15 @@ fn without_nagi(view: &mut View) {
 
 fn many(view: &mut View) {
     without_nagi(view);
-    let members = &mut view.call().members;
-    for letter in 'E'..='N' {
-        let name = format!("参加者{letter}");
+    let members = &mut view.call.members;
+    let more = (1..=8).map(|number| format!("参加者F-{number}"));
+    let names = ["参加者E", "参加者F"].map(str::to_owned);
+    for (at, name) in names.into_iter().chain(more).enumerate() {
         members.push(Member {
             id: ParticipantId(name.clone()),
-            video: (letter < 'J').then(|| camera(&name)),
+            video: (at < 5).then(|| camera(&name)),
             name,
-            role: Some(Role::Guest),
+            role: Role::Guest,
             is_self: false,
             voice: Voice::Quiet,
         });
@@ -351,22 +716,20 @@ fn many(view: &mut View) {
 
 fn shares_screen(view: &mut View) {
     without_nagi(view);
-    let shared = view.call().members[2].video.as_mut();
+    let shared = view.call.members[2].video.as_mut();
     shared.expect("they have a camera").is_screen = true;
 }
 
 fn as_guest(view: &mut View) {
-    let invite = view.server.invite.as_mut().and_then(|it| it.as_mut().ok());
-    invite.expect("the lobby knows the invite").role = Role::Guest;
-    let members = &mut view.call().members;
+    view.server.is_logged_in.set(false);
+    let members = &mut view.call.members;
     members[0].name = "参加者E".into();
-    members[0].role = Some(Role::Guest);
-    members[1].role = Some(Role::Host);
+    members[1].role = Role::Host;
 }
 
 /// The AI participant has the floor, so nobody else is speaking.
 fn speaking(view: &mut View) {
-    view.call().members[1].voice = Voice::Quiet;
+    view.call.members[1].voice = Voice::Quiet;
     view.nagi().voice = assistant::Voice::Speaking {
         text: "反応を見て、翌週に対象を広げましょう。".into(),
     };
@@ -497,7 +860,7 @@ fn call() -> CallState {
     let member = |name: &str, role, voice| Member {
         id: ParticipantId(name.into()),
         name: name.into(),
-        role: Some(role),
+        role,
         is_self: name == OURSELVES,
         voice,
         video: (name != OURSELVES).then(|| camera(name)),
@@ -512,55 +875,18 @@ fn call() -> CallState {
             member("参加者D", Role::Guest, Voice::Muted),
         ],
         recording: Some(recording(RecordingMode::Video, true)),
+        guest_entry: GuestEntry::Open,
     }
 }
 
-impl Backend for Server {
-    fn invite(&self, _: InviteToken) -> Reply<InviteInfo> {
-        match self.invite.clone() {
-            Some(answer) => Box::pin(std::future::ready(answer)),
-            None => Box::pin(std::future::pending()),
-        }
-    }
-
-    fn join(&self, _: InviteToken, _: String) -> Reply<Joined> {
-        let (Some(answer), Some(Ok(invite))) = (self.join.clone(), &self.invite) else {
-            return Box::pin(std::future::pending());
-        };
-        let joined = answer.map(|call| Joined {
-            room_title: invite.room_title.clone(),
-            role: invite.role,
-            access: RoomAccess {
-                room: RoomId("room".into()),
-                session: SessionToken("session".into()),
-            },
-            clock: ServerClock { ahead_ms: 0 },
-            call: Call {
-                control: CallControl::new().0,
-                state: watch::channel(call).1,
-            },
-        });
-        Box::pin(std::future::ready(joined))
-    }
-
-    fn rejoin(&self, _: LostCall) -> Reply<Joined> {
-        Box::pin(std::future::pending())
-    }
-
-    fn record(&self, _: RoomAccess, _: RecordingRequest) -> Reply<RecordingState> {
-        Box::pin(std::future::pending())
-    }
-
-    fn leave(&self) -> LocalBoxFuture<'static, ()> {
-        Box::pin(std::future::ready(()))
-    }
-}
+/// The window that the design is drawn for.
+const DESIGN: Size<Pixels> = size(px(1440.), px(900.));
 
 fn main() {
     let mut arguments = std::env::args().skip(1);
     let directory = arguments.next().expect("a directory for the pictures");
     let mut wanted: Vec<String> = arguments.collect();
-    let mut page = size(px(1440.), px(900.));
+    let mut page = DESIGN;
     if let Some(at) = wanted.iter().position(|argument| argument == "--size") {
         let given = wanted.drain(at..at + 2).nth(1).expect("a size");
         let (width, height) = given.split_once('x').expect("WIDTHxHEIGHT");
@@ -589,12 +915,29 @@ fn main() {
 }
 
 async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncApp) {
+    let roomy = page.max(&DESIGN);
     let View {
         name,
         prefill,
         server,
+        call,
         act,
+        then,
+        wait,
     } = view;
+    let guest_entry = call.guest_entry;
+    server.call.send_replace(call);
+    // The meeting and its link follow the call, so that a view has to set it in one place only.
+    server.set_guest_entry(guest_entry);
+    let outside = Outside::in_background();
+    if server.is_logged_in.get() {
+        let login = KeptLogin {
+            token: LoginToken(LOGIN.into()),
+            name: OURSELVES.into(),
+        };
+        let written = cx.update(|cx| outside.logins.write(&login, cx));
+        written.await.expect("it is only kept in memory");
+    }
     let opening = cx.update(|cx| {
         let bounds = Bounds::centered(None, page, cx);
         let hidden = WindowOptions {
@@ -606,10 +949,10 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
             ..WindowOptions::default()
         };
         gpui_kit::open_window(hidden, cx, |window, cx| {
-            cx.new(|cx| Meeting::new(Rc::new(server), prefill, window, cx))
+            cx.new(|cx| AppView::new(server, outside, prefill, window, cx))
         })
     });
-    let (window, _meeting) = opening.await.expect("the window opens");
+    let (window, _view) = opening.await.expect("the window opens");
     window
         // AppKit gives a new window a point more than it was asked for.
         .update(cx, |_, window, _| window.resize(page))
@@ -625,6 +968,26 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
         })
         .expect("the window is still open");
     settle(window, cx).await;
+    for id in then {
+        // Some things go away when the window becomes small, so it only becomes larger if it has to.
+        let is_in_sight = window
+            .update(cx, |_, window, _| {
+                let sight = Bounds::from_corners(Point::default(), page.into());
+                let one = window.try_find(*id);
+                one.is_some_and(|one| one.visible() && sight.contains(&one.bounds().center()))
+            })
+            .expect("the window is still open");
+        if !is_in_sight {
+            resize(window, roomy, cx).await;
+        }
+        window
+            .update(cx, |_, window, cx| tap(&[id], window, cx))
+            .expect("the window is still open");
+        settle(window, cx).await;
+        resize(window, page, cx).await;
+    }
+    cx.background_executor().timer(wait).await;
+    settle(window, cx).await;
     window
         .update(cx, |_, window, _| {
             assert_eq!(window.viewport_size(), page);
@@ -632,6 +995,19 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
             window.remove_window();
         })
         .expect("the window is still open");
+}
+
+async fn resize(window: AnyWindowHandle, to: Size<Pixels>, cx: &mut AsyncApp) {
+    let is_new = window
+        .update(cx, |_, window, _| {
+            let is_new = window.viewport_size() != to;
+            window.resize(to);
+            is_new
+        })
+        .expect("the window is still open");
+    if is_new {
+        settle(window, cx).await;
+    }
 }
 
 async fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) {

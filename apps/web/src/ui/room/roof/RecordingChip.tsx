@@ -1,6 +1,12 @@
 import { useRef } from "react";
 import { recordingMark } from "../../../logic/messages";
-import { formatDuration, recordingChoices, recordingPhase, type RecordingChoice } from "../../../logic/recording";
+import {
+  formatDuration,
+  isHostOrCoHost,
+  recordingChoices,
+  recordingPhase,
+  type RecordingChoice,
+} from "../../../logic/recording";
 import { useNow } from "../../hooks";
 import { Icon } from "../../parts/Icon";
 import { Menu, type MenuItem } from "../../parts/Menu";
@@ -15,7 +21,7 @@ export function RecordingChip({ room }: { room: RoomViewProps }) {
   const startedAt = recording?.status === "recording" ? recording.started_at : null;
   const now = useNow(startedAt !== null);
   const time = startedAt === null ? "" : formatDuration(now - startedAt);
-  const mayControl = me.role !== "guest" && phase !== "unknown";
+  const mayControl = isHostOrCoHost(me.role) && phase !== "unknown";
   const choices = mayControl ? recordingChoices[phase] : [];
   const open = look.menu === "record" && choices.length > 0;
   const idle = phase === "idle";

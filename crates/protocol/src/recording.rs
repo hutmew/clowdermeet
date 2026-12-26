@@ -119,10 +119,11 @@ pub enum RecordedVideo {
 
 /// Served at `GET /api/recordings/{id}/files/{name}`, also in byte ranges.
 ///
-/// A web page gives this address to a media element or a download link as it is. Neither can send the
-/// session token, so joining also leaves it with the browser as a cookie that scripts cannot read and
-/// that is sent for `/api/recordings` only. The server looks at the permission again for every request
-/// and every few seconds during one, so whoever loses it loses a running transfer too.
+/// A web page gives this address to a media element or a download link as it is. The browser sends the
+/// login cookie along by itself. A guest may have no login, so joining also leaves the session token
+/// with the browser as a cookie that scripts cannot read and that is sent for `/api/recordings` only.
+/// The server looks at the permission again for every request and every few seconds during one, so
+/// whoever loses it loses a running transfer too.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
 pub struct RecordingFile {

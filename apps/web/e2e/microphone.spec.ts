@@ -1,6 +1,6 @@
 // Somebody whose microphone is meant to be on is heard, or knows that they are not.
 import type { Page } from "@playwright/test";
-import { expect, createRoom, expectPlaying, join, openPeople, test, voiceOf } from "./fixtures";
+import { expect, createRoom, expectPlaying, join, openPeople, test, voiceOf, type Letter } from "./fixtures";
 import { SIGNAL_PROXY_PORT } from "./ports";
 
 type Kind = "audio" | "video";
@@ -74,14 +74,14 @@ const nobodyHears = "あなたの声は誰にも届いていません。自動�
 type Answers = Partial<Record<Kind, Answer>>;
 
 /** A host, and a guest who gets these answers from joining on. */
-async function meet(person: () => Promise<Page>, answers: Answers, microphone = true, beforeGuest = () => {}) {
-  const host = await person();
+async function meet(person: (letter?: Letter) => Promise<Page>, answers: Answers, microphone = true, beforeGuest = () => {}) {
+  const host = await person("A");
   const guest = await person();
   await guest.addInitScript(controlDevices);
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   beforeGuest();
-  await guest.goto(links.guest);
+  await guest.goto(link);
   await guest.getByLabel("表示名").fill("ゲスト太郎");
   // The page asks once by itself for the names of the devices. That has to be over first.
   await expect(guest.getByLabel("マイク", { exact: true }).locator("option:not([disabled])")).toHaveCount(3);

@@ -1,5 +1,6 @@
 import { nothing, type GalleryViews } from "../../gallery/gallery";
 import { samples } from "../../gallery/samples";
+import { account } from "../meeting/sample";
 import { RecordsView } from "./RecordsView";
 import { recording, sampleFiles } from "./sample";
 
@@ -24,6 +25,10 @@ export const views: GalleryViews = {
   "records-paused": { node: records({ open: { file: "video.mp4", playing: false, seconds: 203 } }) },
   "records-player-audio": { node: records({ open: { file: "mixed.wav", playing: true, seconds: 0 } }) },
   "records-fileerror": { node: records({ failed: "video.mp4" }) },
+  "records-home": {
+    node: <RecordsView title={samples.title} files={sampleFiles()} account={account()} />,
+    addition: true,
+  },
   "records-several": {
     node: records({
       listing: {

@@ -35,11 +35,21 @@ describe("notices in the room", () => {
       call: { status: { kind: "reconnecting" }, audioBlocked: true, micProblem: "denied" },
       cameraProblem: "denied",
       recording: null,
+      requests: { count: 2, onOpen: nothing, onClose: nothing },
       problem: "だめでした。",
     });
     expect(all.map(({ id }) => id)).toEqual([
-      "connection", "audio", "microphone", "camera", "recording-problem", "problem",
+      "connection", "audio", "microphone", "camera", "recording-problem", "requests", "problem",
     ]);
+  });
+
+  test("somebody who asks to come in is told about without a name, and does not interrupt", () => {
+    const requests = { count: 3, onOpen: nothing, onClose: nothing };
+    const [notice] = roomNotices({ ...quiet, requests });
+    expect(notice).toMatchObject({ text: "参加のリクエストが3件あります。", calm: true });
+    expect(notice!.problem).toBeUndefined();
+    expect(labels({ requests })).toEqual(["確認する", "閉じる"]);
+    expect(roomNotices({ ...quiet, requests: { ...requests, count: 0 } })).toEqual([]);
   });
 
   test("a refused camera is told like a refused microphone", () => {

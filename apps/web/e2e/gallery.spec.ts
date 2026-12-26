@@ -41,6 +41,52 @@ test("nor do the views that the design does not have", async ({ page }) => {
   }
 });
 
+// The pages for somebody with an account, asking to come in, and what came with them. Each list is one screen.
+const withAccounts = {
+  login: "login login-error login-wait login-busy login-narrow login-dialog login-dialog-stranger other-account",
+  home: `home home-empty home-loading home-unreachable home-stale home-many home-menu home-link-unusable
+    home-copy-failed home-narrow home-many-narrow`,
+  create: `create create-empty create-added create-full create-full-scrolled create-error create-busy create-closed
+    create-alone create-people-loading create-people-failed create-narrow`,
+  meeting: `meeting-created meeting meeting-co-host meeting-replaced meeting-new-link meeting-copy-failed meeting-error
+    meeting-many meeting-narrow meeting-new-link-narrow`,
+  "any page": `page-loading page-unreachable page-forbidden records-home ended-removed ended-home missing
+    missing-narrow`,
+  prejoin: `prejoin-loading prejoin-invalid prejoin-logged-in prejoin-invited prejoin-logged-in-guest prejoin-guest-open
+    prejoin-ask prejoin-waiting prejoin-waiting-late prejoin-waiting-offline prejoin-let-in-recorded prejoin-refused
+    prejoin-refused-again prejoin-ended prejoin-full prejoin-ask-narrow prejoin-waiting-narrow prejoin-waiting-h600
+    prejoin-closed prejoin-closed-stranger prejoin-closed-narrow`,
+  room: `room-request-add room-requests-add room-requests-full-add room-requests-add-narrow room-settings-add
+    room-settings-co-add room-settings-add-narrow room-settings-add-h600 room-remove-open-add room-remove-ask-add
+    room-remove-closed-add room-remove-invited-add room-login-add room-people-invited-add room-guest-menu-add`,
+  settings: "settings settings-errors settings-changed settings-many settings-end-others settings-narrow",
+  accounts: "accounts accounts-link accounts-edit accounts-stop accounts-menu accounts-error accounts-narrow",
+  password: "password password-weak password-short password-used password-narrow",
+  "app login": "app-login app-login-refused app-login-broken app-login-narrow",
+};
+
+for (const [screen, list] of Object.entries(withAccounts)) {
+  test(`with accounts, the views of ${screen} are there and fit into a window of 370 by 600`, async ({ page }) => {
+    for (const name of list.split(/\s+/)) {
+      await test.step(name, async () => {
+        expect.soft(await open(page, name, "?additions"), name).toEqual([]);
+        await page.setViewportSize({ width: 370, height: 600 });
+        expect.soft(await tooWide(page), name).toEqual([]);
+      });
+    }
+  });
+}
+
+/** Whatever scrolls sideways, or would if it could. */
+function tooWide(page: Page): Promise<string[]> {
+  return page.evaluate(() =>
+    ["html", "#root", "main", ".scroller", ".invited", "dialog[open]", "[role=menu]"]
+      .flatMap((selector) => [...document.querySelectorAll(selector)].map((element) => ({ selector, element })))
+      .filter(({ element }) => element.scrollWidth > element.clientWidth)
+      .map(({ selector, element }) => `${selector}: ${element.scrollWidth} in ${element.clientWidth}`),
+  );
+}
+
 test("a menu is worked with the keyboard and closes like one", async ({ page }) => {
   await open(page, "part-menu");
   const button = page.getByRole("button", { name: "マイクを選択" });

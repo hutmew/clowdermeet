@@ -1,5 +1,5 @@
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, Pixels, TitlebarOptions, Window, div, px};
+use gpui_kit::{Context, Entity, Pixels, Size, TitlebarOptions, Window, div, px, size};
 
 use super::theme::{BG, TitleStrip};
 
@@ -15,6 +15,18 @@ impl<Page: Render> Frame<Page> {
     pub fn new(page: Entity<Page>) -> Self {
         Self { page }
     }
+}
+
+/// What the window begins with. The lobby fits in without scrolling, whatever it has to say, and so does the
+/// dashboard with a handful of meetings. The highest is `lobby-waiting-long` in `examples/views.rs`. On a screen that
+/// is lower the window is as high as that has room for.
+pub fn first_size() -> Size<Pixels> {
+    size(px(1120.), px(1070.) + HEIGHT)
+}
+
+/// Smaller than this it cannot become.
+pub fn least_size() -> Size<Pixels> {
+    size(px(640.), px(480.))
 }
 
 /// How a window has to be opened that a `Frame` fills. macOS still moves the window by the strip.

@@ -65,7 +65,7 @@ impl Options {
 async fn main() -> anyhow::Result<()> {
     let options = Options::parse()?;
     let (joined, _) = Api::new(options.server.parse()?)?
-        .join(&options.invite, "テスト参加者".into())
+        .join(&options.invite, "参加者B".into(), None)
         .await?;
     let (room, mut events) = Room::connect(
         &joined.livekit_url,

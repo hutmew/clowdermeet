@@ -37,7 +37,7 @@ export const me = person(3, people.A, "host", { isLocal: true });
 
 /** For the views of a guest or a co-host. In these the design makes C the host. */
 export const seenBy = (role: Exclude<Role, "host">) => ({
-  me: { ...me, name: role === "guest" ? people.E : people.F, role },
+  me: { ...me, name: { guest: people.E, co_host: people.F, invited: people.G }[role], role },
   others: others.map((person, i) => (i === 0 ? { ...person, role: "host" as const } : person)),
 });
 

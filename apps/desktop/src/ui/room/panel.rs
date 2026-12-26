@@ -1,8 +1,9 @@
 //! The panel beside the pictures: who is here, and what the AI participant wrote down.
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, Role, SharedString, TestSupportExt as _, Window, div, px,
+    AnyElement, Context, Div, Pixels, Role, SharedString, TestSupportExt as _, Window, div, px,
 };
 
 use super::floor::{voice_icon, voice_name};
@@ -17,6 +18,7 @@ use crate::ui::role_name;
 use crate::ui::space::Space;
 use crate::ui::text::spaced;
 use crate::ui::theme::{self, Type, Typed as _};
+use crate::ui::words::{COPY_LINK, SETTINGS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Panel {
@@ -56,7 +58,7 @@ impl RoomView {
         let last_answer = written
             .and_then(|assistant| Some((&assistant.name, assistant.notes.answer.as_ref()?)))
             .map(|(name, (asked, said))| answer(asked, name, said));
-        let content = match (panel, assistant) {
+        let content: Vec<AnyElement> = match (panel, assistant) {
             (Panel::Notes, Some(assistant)) => {
                 let density = match space.height {
                     _ if !grid => Density::Normal,
@@ -64,13 +66,25 @@ impl RoomView {
                     ..=850. => Density::Tight,
                     _ => Density::Normal,
                 };
-                notes(&assistant.notes, density, self.on_ask()).into_any_element()
+                vec![notes(&assistant.notes, density, self.on_ask()).into_any_element()]
             }
             (Panel::Transcript, Some(assistant)) => {
-                transcript(&assistant.transcript, &assistant.voice, cx).into_any_element()
+                vec![transcript(&assistant.transcript, &assistant.voice, cx).into_any_element()]
             }
-            _ => self.render_list(cx).into_any_element(),
+            _ => vec![
+                div()
+                    .children(self.render_requests(space, cx))
+                    .into_any_element(),
+                // The place that `open_requests` scrolls to.
+                div().into_any_element(),
+                div()
+                    .when(self.shows_requests(), |list| list.mt(px(14.)))
+                    .child(self.render_list(cx))
+                    .into_any_element(),
+            ],
         };
+        let foot = (panel == Panel::People && self.role().can_manage_entry())
+            .then(|| self.render_foot(padding, space, cx));
         let field = written
             .zip(self.question.as_ref())
             .map(|(assistant, input)| {
@@ -91,8 +105,8 @@ impl RoomView {
         let panel = div()
             .id("panel")
             .role(Role::Complementary)
-            .track_focus(&self.focus.panel)
             .test_support()
+            .track_focus(&self.focus.panel)
             .flex()
             .flex_col()
             .min_w_0()
@@ -105,20 +119,32 @@ impl RoomView {
             .children(card)
             .child(
                 div()
-                    .id("scroller")
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.panel_scroll)
-                    .map(|content| match space.is_narrow() {
-                        true => content.px(px(16.)).py(px(14.)),
-                        false => content.p(padding),
-                    })
-                    .children(last_answer)
-                    .child(content),
+                    .child(
+                        div()
+                            .id("scroller")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.panel_scroll)
+                            .map(|content| match space.is_narrow() {
+                                true => content.px(px(16.)).py(px(14.)),
+                                false => content.p(padding),
+                            })
+                            .children(last_answer)
+                            .children(content),
+                    )
+                    // Says that there is more, and moves what Tab leads to into view.
+                    .vertical_scrollbar(&self.panel_scroll),
             )
-            .children(field);
+            .children(field)
+            .children(foot);
         Some(
             match (space.is_narrow(), grid) {
                 (true, _) => panel
@@ -223,15 +249,58 @@ impl RoomView {
             .child(self.render_close(cx).ml_auto())
     }
 
+    /// For whoever may let people in.
+    fn render_foot(&self, padding: Pixels, space: Space, cx: &mut Context<Self>) -> Div {
+        // Over the pictures the panel is wide and may be low. What is above needs the height.
+        let beside = space.is_narrow();
+        let button = |id: &'static str, icon, name: &'static str| {
+            Button::new(id, name, Skin::NORMAL)
+                .map(|button| match beside {
+                    true => button.flex_1(),
+                    false => button.w_full(),
+                })
+                .min_h(px(if space.is_low() { 38. } else { 44. }))
+                .px(px(15.))
+                .icon(icon, icon::SMALL)
+                .child(name)
+        };
+        let (above, below) = match space.is_low() {
+            true => (px(9.), px(9.)),
+            false => (px(14.), padding),
+        };
+        div()
+            .flex()
+            .when(!beside, |foot| foot.flex_col())
+            .flex_none()
+            .gap(px(10.))
+            .px(padding)
+            .pt(above)
+            .pb(below)
+            .border_t_1()
+            .border_color(theme::LINE)
+            .child(
+                button("copy-invite", Icon::Copy, COPY_LINK)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_link(cx))),
+            )
+            .child(
+                button("meeting-settings", Icon::Settings, SETTINGS)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            )
+    }
+
     /// Ourselves first, then the others in the order in which they came.
-    fn render_list(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let members = self.state.members.iter();
+        let people: Vec<_> = members
+            .map(|member| person(member, self.render_remove(member, cx), cx))
+            .collect();
         let assistant = self.assistant.as_ref().filter(|_| !self.is_alone());
         div()
             .id("people-list")
             .role(Role::List)
             .aria_label("参加者")
             .test_support()
-            .children(self.state.members.iter().map(|member| person(member, cx)))
+            .children(people)
             .children(assistant.map(|assistant| assistant_line(assistant, cx)))
     }
 }
@@ -252,7 +321,12 @@ fn line(id: impl Into<SharedString>, name: String) -> impl ParentElement + IntoE
         .typed(Type::new(13., 400., 1.6))
 }
 
-fn person(member: &Member, cx: &Context<RoomView>) -> impl IntoElement + use<> {
+/// `end` stands behind everything else.
+fn person(
+    member: &Member,
+    end: Option<AnyElement>,
+    cx: &Context<RoomView>,
+) -> impl IntoElement + use<> {
     let name = match member.is_self {
         true => format!("{}（あなた）", member.name),
         false => member.name.clone(),
@@ -273,10 +347,9 @@ fn person(member: &Member, cx: &Context<RoomView>) -> impl IntoElement + use<> {
         let id = SharedString::from(format!("speaks-in-list-{}", member.id.0));
         wave(id, theme::ACCENT, cx)
     });
-    let role = member.role.map(role_name);
-    let shown = [Some(name.as_str()), role, Some(voice_name(member.voice))];
-    let shown: Vec<_> = shown.into_iter().flatten().collect();
-    line(format!("person-{}", member.id.0), shown.join("　"))
+    let role = role_name(member.role);
+    let shown = [name.as_str(), role, voice_name(member.voice)].join("　");
+    line(format!("person-{}", member.id.0), shown)
         .child(avatar(&member.name, px(38.)))
         .child(
             div()
@@ -288,15 +361,16 @@ fn person(member: &Member, cx: &Context<RoomView>) -> impl IntoElement + use<> {
                         .typed(Type::new(13., 600., 1.6))
                         .child(name),
                 )
-                .children(role.map(|role| {
+                .child(
                     div()
                         .typed(theme::SMALL)
                         .text_color(theme::QUIET)
-                        .child(role)
-                })),
+                        .child(role),
+                ),
         )
         .children(speaks)
         .child(sound)
+        .children(end)
 }
 
 fn assistant_line(assistant: &Assistant, cx: &Context<RoomView>) -> impl IntoElement + use<> {

@@ -7,17 +7,13 @@
 //!
 //!     cargo run -p clowdermeet-desktop --example ime_native -- PICTURE.png
 
-use std::cell::Cell;
-use std::rc::Rc;
 use std::time::Duration;
 
-use clowdermeet_desktop::backend::{
-    Backend, Joined, LostCall, RecordingRequest, Reply, RoomAccess,
-};
+use clowdermeet_desktop::ui::account::Login;
 use clowdermeet_desktop::ui::lobby::{Lobby, Prefill};
+use clowdermeet_desktop::ui::outside::Outside;
 use clowdermeet_desktop::ui::theme;
-use clowdermeet_protocol::{InviteInfo, InviteToken, RecordingState, Role};
-use futures_util::future::LocalBoxFuture;
+use clowdermeet_protocol::Role;
 use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -30,35 +26,9 @@ use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
 use objc2_foundation::{NSNotFound, NSPoint, NSRange, NSRect, NSString};
 
-#[derive(Default)]
-struct CountJoins(Cell<u32>);
-
-impl Backend for CountJoins {
-    fn invite(&self, _: InviteToken) -> Reply<InviteInfo> {
-        Box::pin(std::future::ready(Ok(InviteInfo {
-            room_title: "入力テスト".into(),
-            role: Role::Host,
-            recording_active: false,
-        })))
-    }
-
-    fn join(&self, _: InviteToken, _: String) -> Reply<Joined> {
-        self.0.set(self.0.get() + 1);
-        Box::pin(std::future::pending())
-    }
-
-    fn rejoin(&self, _: LostCall) -> Reply<Joined> {
-        unreachable!("no call was lost")
-    }
-
-    fn record(&self, _: RoomAccess, _: RecordingRequest) -> Reply<RecordingState> {
-        unreachable!("the lobby does not record")
-    }
-
-    fn leave(&self) -> LocalBoxFuture<'static, ()> {
-        unreachable!("the lobby has no call")
-    }
-}
+#[path = "../tests/support/mod.rs"]
+mod support;
+use support::fake::{FakeServer, Question, link};
 
 fn main() {
     let picture = std::env::args().nth(1).expect("where to save the picture");
@@ -66,7 +36,8 @@ fn main() {
     application.run(move |cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
-        let backend = Rc::new(CountJoins::default());
+        let backend = FakeServer::new(Role::Host);
+        backend.never_answers(Question::Join);
         let lobby_backend = backend.clone();
         let hidden = WindowOptions {
             show: false,
@@ -75,10 +46,12 @@ fn main() {
         };
         let opening = gpui_kit::open_window(hidden, cx, |window, cx| {
             let prefill = Prefill {
-                link: Some("abc".into()),
+                link: Some(link("room")),
                 ..Default::default()
             };
-            cx.new(|cx| Lobby::new(lobby_backend, prefill, window, cx))
+            let calls = lobby_backend.clone();
+            let login = cx.new(|cx| Login::new(calls, Outside::in_background(), cx));
+            cx.new(|cx| Lobby::new(lobby_backend, prefill, login, window, cx))
         });
         cx.spawn(async move |cx| {
             let (window, lobby) = opening.await.expect("the window opens");
@@ -94,7 +67,7 @@ fn main() {
 async fn check(
     window: AnyWindowHandle,
     lobby: Entity<Lobby>,
-    backend: &CountJoins,
+    backend: &FakeServer,
     picture: &str,
     cx: &mut AsyncApp,
 ) {
@@ -110,19 +83,19 @@ async fn check(
     let value = |cx: &mut AsyncApp| name.read_with(cx, |name, _| name.value().to_string());
 
     // Typing, then the space key, which makes two clauses.
-    for kana in ["か", "かの", "かのは", "かのはな"] {
+    for kana in ["さ", "さん", "さんか", "さんかしゃ"] {
         let end = kana.chars().count();
         client.mark(kana, end..end);
         next_frame(window, cx).await;
     }
-    assert_eq!(client.marked(), Some(0..4));
-    client.mark("彼の花", 0..2);
+    assert_eq!(client.marked(), Some(0..5));
+    client.mark("参加社", 0..2);
     next_frame(window, cx).await;
     assert_eq!((client.marked(), client.selected()), (Some(0..3), 0..2));
 
     // Where the input method would put its candidates, on the screen.
     let first = client.place_on_screen(0..2);
-    client.mark("彼の花", 2..3);
+    client.mark("参加社", 2..3);
     next_frame(window, cx).await;
     let second = client.place_on_screen(2..3);
     let field = name.read_with(cx, |name, _| name.input_bounds());
@@ -169,28 +142,31 @@ async fn check(
     next_frame(window, cx).await;
     println!(
         "after Return while composing: joins {}, text {:?}",
-        backend.0.get(),
+        backend.joined_as.borrow().len(),
         value(cx)
     );
-    assert_eq!(backend.0.get(), 0);
+    assert_eq!(backend.joined_as.borrow().len(), 0);
 
-    client.mark("彼の華", 2..3);
-    client.commit("彼の華");
+    client.mark("参加者", 2..3);
+    client.commit("参加者");
     next_frame(window, cx).await;
     assert_eq!(client.marked(), None);
-    assert_eq!(value(cx), "彼の華");
+    assert_eq!(value(cx), "参加者");
 
     // Escape until everything is gone: the input method marks an empty text.
     client.mark("さん", 2..2);
     client.mark("", 0..0);
     next_frame(window, cx).await;
-    assert_eq!((client.marked(), value(cx).as_str()), (None, "彼の華"));
-    assert_eq!(backend.0.get(), 0);
+    assert_eq!((client.marked(), value(cx).as_str()), (None, "参加者"));
+    assert_eq!(backend.joined_as.borrow().len(), 0);
 
     client.press_return();
     next_frame(window, cx).await;
-    println!("after Return with finished text: joins {}", backend.0.get());
-    assert_eq!(backend.0.get(), 1);
+    println!(
+        "after Return with finished text: joins {}",
+        backend.joined_as.borrow().len()
+    );
+    assert_eq!(backend.joined_as.borrow().len(), 1);
 }
 
 /// A hidden window draws nothing by itself.

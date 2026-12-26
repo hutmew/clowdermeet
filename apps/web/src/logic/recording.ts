@@ -1,4 +1,4 @@
-import type { RecordingAccess, RecordingState, Role, RoomMetadata } from "../generated/protocol";
+import type { GuestEntry, RecordingAccess, RecordingState, Role, RoomMetadata } from "../generated/protocol";
 import { failureMessage } from "./messages";
 
 /** `null` means the state could not be read, which must not look like "not recording". */
@@ -27,6 +27,9 @@ export function parseRecordingMetadata(metadata: string): RecordingState | null 
   }
 }
 
+/** Whether a recording is going on, or about to begin or to end. The server means the same by `recording_active`. */
+export const isActive = ({ status }: RecordingState) => status !== "idle" && status !== "failed";
+
 /** The room's metadata says it from the moment the host changes it; `atJoin` covers the time before. */
 export function recordingAccess(metadata: string, atJoin: RecordingAccess): RecordingAccess {
   try {
@@ -37,8 +40,24 @@ export function recordingAccess(metadata: string, atJoin: RecordingAccess): Reco
   }
 }
 
-/** Only decides what is shown. The server is what refuses the others. */
-export const canSeeRecordings = (role: Role, access: RecordingAccess) => role !== "guest" || access === "everyone";
+/** The same for guest entry. Room metadata that does not say it is not understood as an open door. */
+export function guestEntry(metadata: string, atJoin: GuestEntry): GuestEntry {
+  if (metadata === "") return atJoin;
+  try {
+    const entry = (JSON.parse(metadata) as RoomMetadata | null)?.guest_entry;
+    return entry === "open" || entry === "closed" ? entry : "ask";
+  } catch {
+    return "ask";
+  }
+}
+
+/**
+ * Who has the buttons for recording, for requests to come in and for the settings of the meeting. Like everything about
+ * roles here it only decides what is shown. The server is what refuses the others.
+ */
+export const isHostOrCoHost = (role: Role | null) => role === "host" || role === "co_host";
+
+export const canSeeRecordings = (role: Role, access: RecordingAccess) => isHostOrCoHost(role) || access === "everyone";
 
 /** How far a recording is. "preparing" already records the sound, and the video not yet. */
 export type RecordingPhase = "idle" | "starting" | "audio" | "preparing" | "video" | "stopping" | "failed" | "unknown";

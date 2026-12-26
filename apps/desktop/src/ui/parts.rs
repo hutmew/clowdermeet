@@ -51,6 +51,28 @@ pub fn tag(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// The same for something that goes on right now.
+pub fn live_tag(text: impl Into<SharedString>) -> Div {
+    let light = div()
+        .flex_none()
+        .size(px(6.))
+        .rounded_full()
+        .bg(theme::ACCENT);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .px(px(7.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .bg(theme::SOFT)
+        .typed(theme::TAG)
+        .text_color(theme::ACCENT)
+        .child(light)
+        .child(text.into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     /// Good to know.

@@ -19,16 +19,29 @@ pub type Place = Rc<Cell<Bounds<Pixels>>>;
 struct Pictures {
     sharp: Arc<RenderImage>,
     blurred: Arc<RenderImage>,
+    glow: Arc<RenderImage>,
+}
+
+/// Which of the two backdrops a page has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Behind {
+    /// Behind a title and one form.
+    Lines,
+    /// Behind a page with more on it, which the lines would disturb.
+    Glow,
 }
 
 /// Lay it under a page, over the whole of it.
-pub fn backdrop(place: &Place) -> Canvas<()> {
+pub fn backdrop(place: &Place, behind: Behind) -> Canvas<()> {
     let place = place.clone();
     canvas(
         move |bounds, _, _| place.set(bounds),
-        |bounds, _, window, cx| {
+        move |bounds, _, window, cx| {
             if let Some(pictures) = pictures(&cx.svg_renderer()) {
-                let picture = pictures.sharp.clone();
+                let picture = match behind {
+                    Behind::Lines => pictures.sharp.clone(),
+                    Behind::Glow => pictures.glow.clone(),
+                };
                 let _ = window.paint_image(bounds, bounds, Corners::default(), picture, 0, false);
             }
         },
@@ -65,16 +78,21 @@ fn pictures(renderer: &SvgRenderer) -> Option<&'static Pictures> {
     static PICTURES: OnceLock<Option<Pictures>> = OnceLock::new();
     PICTURES
         .get_or_init(|| {
-            let draw = |width: i32, blur: f32| {
-                let picture = renderer.parse_svg(source(blur).as_bytes())?;
+            let draw = |width: i32, blur: f32, behind: Behind| {
+                let picture = renderer.parse_svg(source(blur, behind).as_bytes())?;
                 let height = width * 5 / 8;
                 let size = size(DevicePixels(width), DevicePixels(height));
                 renderer.render_parsed(&picture, SvgSize::ExactSize(size))
             };
             // Sharp enough for a page of 1440 points, and what is blurred has no detail to lose.
-            let pictures = draw(2880, 0.).and_then(|sharp| {
-                let blurred = draw(288, 20.)?;
-                Ok(Pictures { sharp, blurred })
+            let pictures = draw(2880, 0., Behind::Lines).and_then(|sharp| {
+                let blurred = draw(288, 20., Behind::Lines)?;
+                let glow = draw(1440, 0., Behind::Glow)?;
+                Ok(Pictures {
+                    sharp,
+                    blurred,
+                    glow,
+                })
             });
             match pictures {
                 Ok(pictures) => Some(pictures),
@@ -88,9 +106,13 @@ fn pictures(renderer: &SvgRenderer) -> Option<&'static Pictures> {
 }
 
 /// A page of 1440 by 900 points. `blur` is in points too.
-fn source(blur: f32) -> String {
+fn source(blur: f32, behind: Behind) -> String {
     let mut lines = String::new();
-    for i in 0..42 {
+    let count = match behind {
+        Behind::Lines => 42,
+        Behind::Glow => 0,
+    };
+    for i in 0..count {
         let i = i as f32;
         let (start, crest, valley, end) = (120. + i * 1.5, 6. + i * 4., 170. + i, 29. + i * 4.);
         let _ = write!(

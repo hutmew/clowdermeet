@@ -1,18 +1,30 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { JoinResponse } from "../../generated/protocol";
-import { mediaMessage, type MediaDevice } from "../../logic/messages";
-import { canSeeRecordings, parseRecordingMetadata, recordingAccess } from "../../logic/recording";
-import type { CallSession, EndReason, MediaFailure } from "../../media";
+import { mediaMessage, roleChanged, type MediaDevice } from "../../logic/messages";
+import {
+  canSeeRecordings,
+  guestEntry,
+  isHostOrCoHost,
+  parseRecordingMetadata,
+  recordingAccess,
+} from "../../logic/recording";
+import type { CallSession, MediaFailure } from "../../media";
 import { forgetStay, remember, type Choices } from "../../stay";
+import type { Ending } from "../ended/Ended";
 import { useChange } from "../hooks";
+import { LoginDialog } from "../login/LoginDialog";
 import { useSay } from "../parts/Toast";
 import { Recordings } from "../records/Recordings";
+import { CallSettings } from "./CallSettings";
 import { roomNotices } from "./roomNotices";
 import { RoomView } from "./RoomView";
+import { useCallLogin } from "./useCallLogin";
 import { useAccess, useGuestLink } from "./useInviting";
 import { useDevices } from "./useDevices";
 import { useLook } from "./useLook";
 import { useRecording } from "./useRecording";
+import { useRemoval } from "./useRemoval";
+import { useRequests } from "./useRequests";
 import { useSpeaker } from "./useSpeaker";
 
 type Props = {
@@ -22,7 +34,7 @@ type Props = {
   cameraAtJoin: Promise<MediaFailure | null>;
   /** On the server's clock. */
   joinedAt: number;
-  onEnded: (reason: EndReason) => void;
+  onEnded: (ending: Ending) => void;
 };
 
 /** Brings together what the call, the server and the person say, and gives it to the view. */
@@ -36,23 +48,33 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
   /** Somebody has pressed something to be heard, and does not know yet what comes of it. */
   const triedMicrophone = useRef(false);
   const { look, isNarrow, ...lookActions } = useLook();
-  const state = parseRecordingMetadata(call.recordingMetadata);
-  const access = recordingAccess(call.recordingMetadata, join.recording_access);
-  const mayList = canSeeRecordings(join.role, access);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [own, ...others] = call.people;
+  // The media room says it, a moment after joining. From then on nothing else counts.
+  const role = own?.role ?? join.role;
+  const mayControl = isHostOrCoHost(role);
+  const state = parseRecordingMetadata(call.roomMetadata);
+  const access = recordingAccess(call.roomMetadata, join.recording_access);
+  const entry = guestEntry(call.roomMetadata, join.guest_entry);
+  const mayList = canSeeRecordings(role, access);
   const { startsAnew, ...recording } = useRecording(join, state, setProblem);
   const devices = useDevices(call, look, (kind, device, id) =>
     run(device, session.switchDevice(kind, id), { devices: { [kind]: id } }),
   );
-  const accessSetting = useAccess(join, access, setProblem);
+  const accessSetting = useAccess(join, role, access, setProblem);
   const guestLink = useGuestLink(join, setProblem);
-  const [own, ...others] = call.people;
+  const { requests, announced, closeAnnouncement } = useRequests(join.room_id, mayControl && entry === "ask");
+  const removal = useRemoval(join.room_id, others, entry);
+  const login = useCallLogin(join, setProblem);
   const speaker = useSpeaker(others);
   const sayRefused = () => say("機器へのアクセスが許可されていません");
   // Nobody can be muted who may not speak. The button then tries again, as before joining.
   const micOn = call.micOn && call.micProblem !== "denied";
 
   useEffect(() => {
-    if (call.status.kind === "ended") onEnded(call.status.reason);
+    if (call.status.kind === "ended") {
+      onEnded({ reason: call.status.reason, role, access, loggedInAs: login.loggedInAs });
+    }
   }, [call.status, onEnded]);
 
   useEffect(() => {
@@ -76,6 +98,17 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
   useChange(call.screenOn, (on) => {
     say(on ? "画面を共有しています" : "画面共有を停止しました");
     if (on && isNarrow()) lookActions.setPanel(null);
+  });
+  useChange(role, (now) => {
+    say(roleChanged(now));
+    if (now !== "guest") login.close();
+  });
+  // What is open goes with the right to it, and does not come back by itself.
+  useChange(mayControl, (may) => {
+    if (may) return;
+    setSettingsOpen(false);
+    removal.close();
+    if (look.menu === "record") lookActions.setMenu(null);
   });
   // Otherwise it would open by itself once the host allows it again.
   useChange(mayList, (may) => !may && look.panel === "records" && lookActions.setPanel(null));
@@ -114,11 +147,10 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
     void session.leave();
   }
 
-  return (
+  const room = (
     <RoomView
       title={join.room_title}
-      // The media room says it too, but only a moment later.
-      me={{ ...own!, role: join.role }}
+      me={{ ...own!, role }}
       others={others}
       speaker={speaker}
       joinedAt={joinedAt}
@@ -135,19 +167,37 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
           <Recordings
             roomId={join.room_id}
             session={join.session_token}
-            role={join.role}
+            role={role}
+            access={access}
             recordingStatus={state?.status}
           />
         )
       }
-      access={accessSetting}
-      guestLink={guestLink}
+      access={mayControl ? accessSetting : undefined}
+      guestLink={mayControl ? guestLink : undefined}
+      requests={mayControl ? requests : undefined}
+      settings={
+        mayControl
+          ? {
+              onOpen: () => {
+                // The link may be another one afterwards.
+                guestLink.forget();
+                setSettingsOpen(true);
+              },
+              // It stands beside the view, because it loads the settings by itself.
+              dialog: null,
+            }
+          : undefined
+      }
+      remove={mayControl ? removal : undefined}
+      onLogin={role === "guest" ? login.open : undefined}
       notices={roomNotices({
         call,
         cameraProblem,
         connectionClosed,
         recording: state,
         mayList,
+        requests: { count: announced, onOpen: () => lookActions.setPanel("people"), onClose: closeAnnouncement },
         problem,
         onCloseConnection: () => setConnectionClosed(true),
         onStartAudio: () => void session.startAudio(),
@@ -177,5 +227,21 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
         leave,
       }}
     />
+  );
+  return (
+    <>
+      {room}
+      {settingsOpen && mayControl && (
+        <CallSettings
+          roomId={join.room_id}
+          guestEntry={entry}
+          access={access}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+      {login.dialog && role === "guest" && (
+        <LoginDialog duringCall {...login.dialog} onLoggedIn={login.onLoggedIn} onClose={login.close} />
+      )}
+    </>
   );
 }

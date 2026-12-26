@@ -41,9 +41,9 @@ async function look(page: Page, name: string) {
 }
 
 test("the recordings have a page of their own, and the way back", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host, "定例会議");
-  await record(host, await enter(host, links.host, "司会"));
+  const host = await person("A");
+  const link = await createRoom(host, { title: "定例会議" });
+  await record(host, await enter(host, link, "司会"));
   await leave(host);
 
   await expect(heading(host, "会議から退出しました")).toBeFocused();
@@ -73,7 +73,7 @@ test("the recordings have a page of their own, and the way back", async ({ perso
 
   // After a reload it is the invite again, and the next call ends where every call ends.
   await host.reload();
-  await enter(host, links.host, "司会");
+  await enter(host, link, "司会");
   await leave(host);
   await expect(heading(host, "会議から退出しました")).toBeVisible();
   await button(host, "録画一覧を開く").click();
@@ -84,9 +84,9 @@ test("the recordings have a page of their own, and the way back", async ({ perso
 });
 
 test("a sound file is played, stopped, moved and saved with the keyboard", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await record(host, await enter(host, links.host, "司会"));
+  const host = await person("A");
+  const link = await createRoom(host);
+  await record(host, await enter(host, link, "司会"));
   await leave(host);
   const list = files(host);
   const sound = list.locator("audio");
@@ -136,10 +136,10 @@ test("a sound file is played, stopped, moved and saved with the keyboard", async
 });
 
 test("the picture of a recording plays in its frame and on the whole screen", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
+  const host = await person("A");
+  const link = await createRoom(host);
   mock.videoFile = await recordCanvas(host);
-  await record(host, await enter(host, links.host, "司会"), "video", 1000);
+  await record(host, await enter(host, link, "司会"), "video", 1000);
   await leave(host);
   await button(host, "録画一覧を開く").click();
   const list = files(host);
@@ -157,10 +157,10 @@ test("the picture of a recording plays in its frame and on the whole screen", as
 });
 
 test("a file that cannot be opened says so, and can be tried again", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
+  const host = await person("A");
+  const link = await createRoom(host);
   mock.videoFile = Buffer.from("not a video");
-  await record(host, await enter(host, links.host, "司会"), "video");
+  await record(host, await enter(host, link, "司会"), "video");
   await leave(host);
   const list = files(host);
   const problem = list.getByRole("alert");
@@ -178,9 +178,9 @@ test("a file that cannot be opened says so, and can be tried again", async ({ pe
 });
 
 test("a list that cannot be loaded says so, and is asked for again", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await enter(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await enter(host, link, "司会");
   let answer!: () => void;
   const answered = new Promise<void>((done) => (answer = done));
   let works = false;
@@ -201,9 +201,9 @@ test("a list that cannot be loaded says so, and is asked for again", async ({ pe
 });
 
 test("a list that is there survives a request that fails, with what is being played", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await record(host, await enter(host, links.host, "司会"));
+  const host = await person("A");
+  const link = await createRoom(host);
+  await record(host, await enter(host, link, "司会"));
   await leave(host);
   await button(host, `${mixed}を再生`).click();
   const at = () => files(host).locator("audio").evaluate((audio: HTMLAudioElement) => audio.currentTime);
@@ -217,24 +217,35 @@ test("a list that is there survives a request that fails, with what is being pla
   expect(await at()).toBeGreaterThan(before + 0.5);
 });
 
-test("a session that has expired is sent back to the invite, not to asking again", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await enter(host, links.host, "司会");
+test("a session that has ended is told as that, and there is nothing to ask for again", async ({ person, mock }) => {
+  const guest = await person();
+  const link = await createRoom(await person("A"), { access: "everyone" });
+  await enter(guest, link, "ゲスト太郎");
+  await leave(guest);
+  await expect(files(guest).getByRole("status")).toHaveText("完了した録画はまだありません。");
   mock.forgetSessions();
+  await expect(files(guest).getByRole("alert")).toContainText("このミーティングへの参加は終わっています。");
+  await expect(button(guest, "再読み込み")).toHaveCount(0);
+});
+
+test("whoever is logged in goes on seeing the recordings after their session has ended", async ({ person, mock }) => {
+  const host = await person("A");
+  const link = await createRoom(host);
+  await record(host, await enter(host, link, "司会"));
   await leave(host);
-  await expect(files(host).getByRole("alert")).toHaveText(
-    "参加の有効期限が切れています。招待リンクから参加し直してください。",
-  );
-  await expect(button(host, "再読み込み")).toHaveCount(0);
+  mock.forgetSessions();
+  await host.waitForResponse((response) => response.url().endsWith("/recordings") && response.ok());
+  await button(host, `${mixed}を再生`).click();
+  await expect(files(host).locator(".player")).toBeVisible();
+  await expect(files(host).getByRole("alert")).toHaveCount(0);
 });
 
 test("a guest finds the recordings only for as long as the host allows it", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  const hosting = await enter(host, links.host, "司会");
-  await enter(guest, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  const hosting = await enter(host, link, "司会");
+  await enter(guest, link, "ゲスト太郎");
   await record(host, hosting);
   const refused = guest.waitForResponse((r) => r.url().endsWith("/recordings") && r.status() === 403);
   await leave(guest);

@@ -159,6 +159,10 @@ pub const BODY: Type = Type::new(14., 400., 1.6);
 pub const BODY_STRONG: Type = Type::new(14., 700., 1.6);
 pub const SMALL: Type = Type::new(12., 400., 1.6);
 pub const LABEL: Type = Type::new(13., 550., 1.6);
+/// Above a part of a form that is not an input.
+pub const PART: Type = Type::new(13., 600., 1.6);
+/// Below one: what it means.
+pub const HELPER: Type = Type::new(12., 400., 1.75);
 pub const BUTTON: Type = Type::new(13., 550., 1.4);
 /// A button as wide as its form.
 pub const BUTTON_WIDE: Type = Type::new(14., 650., 1.4);

@@ -1,6 +1,6 @@
-// What a tab keeps to come back as the same participant after a reload or a lost connection.
-// sessionStorage is found again after a reload, and a new tab does not have it.
-import type { ParticipantId, RoomId, SessionToken } from "./generated/protocol";
+// What a tab keeps to come back as the same participant after a reload or a lost connection, or to go on waiting to be
+// let in. sessionStorage is found again after a reload, and a new tab does not have it.
+import type { ParticipantId, RequestToken, RoomId, SessionToken } from "./generated/protocol";
 import type { DeviceChoice } from "./media";
 
 /** What the person had on and had chosen. */
@@ -11,8 +11,12 @@ export type Stay = Choices & {
   roomId: RoomId;
   participantId: ParticipantId;
   session: SessionToken;
+  /** The one they have joined with. */
+  name: string;
   /** On the server's clock. Coming back is not joining anew. */
   joinedAt: number;
+  /** False until the media server has let them in for the first time. */
+  hasBeenIn: boolean;
 };
 
 const key = "clowdermeet:stay";
@@ -55,6 +59,31 @@ export function remember({ devices, ...change }: Partial<Choices>) {
   const stay = read();
   if (stay) saveStay({ ...stay, ...change, devices: { ...stay.devices, ...devices } });
 }
+
+/** Somebody who has asked to come in, and waits. */
+export type Asked = Choices & {
+  invite: string;
+  request: RequestToken;
+  /** The one that the host sees. */
+  name: string;
+  /** On this computer's clock. */
+  askedAt: number;
+};
+
+const requestKey = "clowdermeet:request";
+
+/** The server forgets a request after this time. */
+const LONGEST_WAIT_MS = 60 * 60_000;
+
+/** Null also if this tab has since been given another link. */
+export function readRequest(invite: string): Asked | null {
+  const asked = JSON.parse(sessionStorage.getItem(requestKey) ?? "null") as Asked | null;
+  return asked?.invite === invite && Date.now() - asked.askedAt < LONGEST_WAIT_MS ? asked : null;
+}
+
+export const keepRequest = (asked: Asked) => sessionStorage.setItem(requestKey, JSON.stringify(asked));
+
+export const forgetRequest = () => sessionStorage.removeItem(requestKey);
 
 const claims = new Map<ParticipantId, Promise<boolean>>();
 

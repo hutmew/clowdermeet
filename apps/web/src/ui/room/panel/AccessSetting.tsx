@@ -1,4 +1,4 @@
-import { accessName } from "../../../logic/messages";
+import { accessName, meetingText } from "../../../logic/messages";
 import { AccessChoice } from "../../parts/AccessChoice";
 import type { Access } from "../room";
 
@@ -12,7 +12,7 @@ export function AccessSetting({ value, onChange }: Access) {
         <p className="helper">
           {`録画を見たり保存したりできる人: ${accessName[value]}`}
           <br />
-          変更できるのはホストだけです。
+          {meetingText.hostOnly}
         </p>
       )}
     </div>

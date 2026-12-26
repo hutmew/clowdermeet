@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use clowdermeet_protocol::{
-    JoinResponse, ParticipantAttributes, ParticipantId, RecordingState, Role, RoomMetadata,
+    GuestEntry, JoinResponse, ParticipantAttributes, ParticipantId, RecordingState, Role,
+    RoomMetadata,
 };
 use futures_util::StreamExt as _;
 use livekit::options::TrackPublishOptions;
@@ -179,7 +180,7 @@ async fn listen(name: String, track: RemoteAudioTrack) {
 
 struct Session {
     room: Room,
-    role: Role,
+    role: OwnRole,
     audio: AudioMode,
     starts_muted: bool,
     permission: watch::Receiver<Permission>,
@@ -193,6 +194,23 @@ struct Session {
     listeners: HashMap<TrackSid, Background>,
     connection: Connection,
     recording: Option<RecordingState>,
+    guest_entry: GuestEntry,
+}
+
+/// Our role as everybody sees it.
+struct OwnRole {
+    now: Role,
+    /// Until our own attribute is there, what the server said when it let us in counts.
+    has_attribute: bool,
+}
+
+impl OwnRole {
+    fn read(&mut self, attributes: HashMap<String, String>) {
+        self.has_attribute |= attributes.contains_key("role");
+        if self.has_attribute {
+            self.now = role(attributes);
+        }
+    }
 }
 
 impl Session {
@@ -214,7 +232,10 @@ impl Session {
         })?;
         let mut session = Self {
             room,
-            role: joined.role,
+            role: OwnRole {
+                now: joined.role,
+                has_attribute: false,
+            },
             audio,
             starts_muted: muted,
             permission,
@@ -224,8 +245,10 @@ impl Session {
             listeners: HashMap::new(),
             connection: Connection::Online,
             recording: Some(joined.recording.clone()),
+            guest_entry: joined.guest_entry,
         };
-        session.read_recording();
+        session.read_metadata();
+        session.read_role();
         session.open_voice().await;
         Ok((session, events))
     }
@@ -257,6 +280,7 @@ impl Session {
             }
             // Many events change nothing that is shown. Asking the room for everything after each
             // of them is cheap and cannot miss one.
+            self.read_role();
             self.send_voice(Duration::ZERO);
             let now = self.state();
             state.send_if_modified(|shown| {
@@ -382,11 +406,11 @@ impl Session {
                 self.feeds.remove(&track.sid());
                 self.listeners.remove(&track.sid());
             }
-            RoomEvent::RoomMetadataChanged { .. } => self.read_recording(),
+            RoomEvent::RoomMetadataChanged { .. } => self.read_metadata(),
             RoomEvent::Reconnecting => self.connection = Connection::Reconnecting,
             RoomEvent::Reconnected => {
                 self.connection = Connection::Online;
-                self.read_recording();
+                self.read_metadata();
             }
             RoomEvent::Disconnected { reason } => {
                 tracing::info!(?reason, "the call ended");
@@ -404,16 +428,26 @@ impl Session {
         }
     }
 
-    fn read_recording(&mut self) {
+    fn read_role(&mut self) {
+        self.role.read(self.room.local_participant().attributes());
+    }
+
+    fn read_metadata(&mut self) {
         let metadata = self.room.metadata();
         if metadata.is_empty() {
             return;
         }
-        self.recording = RoomMetadata::from_json(&metadata)
-            .inspect_err(|error| tracing::warn!(%error, "unreadable recording state"))
-            .ok()
-            // Who may see the recordings changes nothing here: this client has no list of them.
-            .map(|metadata| metadata.recording);
+        // Who may see the recordings changes nothing here: this client has no list of them.
+        match RoomMetadata::from_json(&metadata) {
+            Ok(metadata) => {
+                self.recording = Some(metadata.recording);
+                self.guest_entry = metadata.guest_entry;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "unreadable state of the room");
+                self.recording = None;
+            }
+        }
     }
 
     fn state(&self) -> CallState {
@@ -422,6 +456,7 @@ impl Session {
             microphone: self.microphone(),
             members: self.members(),
             recording: self.recording.clone(),
+            guest_entry: self.guest_entry,
         }
     }
 
@@ -431,7 +466,7 @@ impl Session {
         let ourselves = Member {
             id: ParticipantId(us.identity().0),
             name: us.name(),
-            role: Some(self.role),
+            role: self.role.now,
             is_self: true,
             voice: voice(&Participant::Local(us), online),
             video: None,
@@ -443,7 +478,7 @@ impl Session {
         let others = others.into_iter().map(|other| Member {
             id: ParticipantId(other.identity().0),
             name: other.name(),
-            role: role(&other),
+            role: role(other.attributes()),
             is_self: false,
             // Whoever shows both wants the screen to be seen.
             video: other
@@ -497,10 +532,10 @@ fn voice(participant: &Participant, online: bool) -> Voice {
 }
 
 /// Only the server can write this, so nobody can make themselves look like the host.
-fn role(participant: &RemoteParticipant) -> Option<Role> {
-    let attributes = serde_json::to_value(participant.attributes()).ok()?;
-    let ParticipantAttributes { role } = serde_json::from_value(attributes).ok()?;
-    Some(role)
+/// Without an attribute that we know somebody has no rights, so they count as a guest.
+fn role(attributes: HashMap<String, String>) -> Role {
+    let attributes = serde_json::to_value(attributes).and_then(serde_json::from_value);
+    attributes.map_or(Role::Guest, |ParticipantAttributes { role }| role)
 }
 
 fn end_reason(reason: DisconnectReason) -> EndReason {
@@ -623,33 +658,58 @@ fn copy(frame: &BoxVideoFrame, copier: &mut Copier) -> anyhow::Result<PixelBuffe
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/stack.rs"]
+#[allow(dead_code)] // tests/live.rs needs more of it.
+mod stack;
+
+#[cfg(test)]
 mod tests {
-    use clowdermeet_protocol::{CreateRoomRequest, CreateRoomResponse, RecordingAccess};
+    use clowdermeet_protocol::InviteToken;
     use tokio::time::timeout;
 
     use super::*;
     use crate::api::Api;
+
+    #[test]
+    fn our_role_is_the_attribute_as_soon_as_there_is_one() {
+        let attributes = |role: &str| HashMap::from([("role".into(), role.into())]);
+        let mut own = OwnRole {
+            now: Role::Guest,
+            has_attribute: false,
+        };
+        let mut read = |attributes| {
+            own.read(attributes);
+            own.now
+        };
+        assert_eq!(read(HashMap::new()), Role::Guest);
+        assert_eq!(read(attributes("co_host")), Role::CoHost);
+        assert_eq!(read(attributes("host")), Role::Host);
+        // Whatever we cannot read gives no rights. Neither does an attribute that has gone.
+        assert_eq!(read(attributes("owner")), Role::Guest);
+        assert_eq!(read(attributes("invited")), Role::Invited);
+        assert_eq!(read(HashMap::new()), Role::Guest);
+    }
+
+    #[test]
+    fn until_there_is_an_attribute_we_are_what_the_server_said_at_the_door() {
+        let mut own = OwnRole {
+            now: Role::Host,
+            has_attribute: false,
+        };
+        own.read(HashMap::from([("something".into(), "else".into())]));
+        assert_eq!(own.now, Role::Host);
+    }
 
     /// After livekit had to connect anew, the media server may not take the track again. Here and not in
     /// tests/live.rs, because only we can take it away as livekit does.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs scripts/with-stack.sh --server"]
     async fn a_track_that_livekit_has_lost_is_sent_again() {
-        let server = std::env::var("CLOWDERMEET_SERVER").expect("scripts/with-stack.sh --server");
-        let request = CreateRoomRequest {
-            title: "テスト".into(),
-            host_name: "花子".into(),
-            co_host_names: Vec::new(),
-            recording_access: RecordingAccess::Hosts,
-        };
-        let rooms = format!("{server}/api/rooms");
-        let created = reqwest::Client::new().post(rooms).json(&request).send();
-        let created: CreateRoomResponse = created.await.unwrap().json().await.unwrap();
-        let api = Api::new(server.parse().unwrap()).unwrap();
-        let (joined, _) = api
-            .join(&created.invites.host.token, "花子".into())
-            .await
-            .unwrap();
+        let host = stack::log_in().await.login_token;
+        let meeting = stack::create_meeting(&host, Vec::new()).await;
+        let invite = InviteToken::from_link(&meeting.url).unwrap();
+        let api = Api::new(stack::server().parse().unwrap()).unwrap();
+        let (joined, _) = api.join(&invite, "参加者A".into(), None).await.unwrap();
 
         let granted = watch::Sender::new(Permission::Granted).subscribe();
         let entered = Session::enter(&joined, AudioMode::Synthetic, true, granted).await;

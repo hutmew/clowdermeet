@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { getInvite, toApiFailure, type ApiFailure } from "../../api";
-import type { InviteInfo } from "../../generated/protocol";
+import { onLoginElsewhere } from "../../account";
+import type { InviteInfo, JoinResponse } from "../../generated/protocol";
 import { apiMessage, deviceProblems } from "../../logic/messages";
 import {
   canChooseSpeaker,
@@ -11,80 +11,78 @@ import {
   onMicrophonePermission,
   openCameraPreview,
   openMicrophonePreview,
+  type CallSession,
   type DeviceKind,
   type DeviceOption,
   type MediaFailure,
 } from "../../media";
-import type { Choices } from "../../stay";
-import { useLevel, usePolling } from "../hooks";
+import type { Stay } from "../../stay";
+import { useLevel } from "../hooks";
+import { LoginDialog } from "../login/LoginDialog";
 import type { DeviceField } from "../parts/Devices";
 import { useSay } from "../parts/Toast";
+import { ClosedView } from "./ClosedView";
 import { CheckingView, UnusableView } from "./InviteViews";
 import { hasRoomForSettings, PrejoinView } from "./PrejoinView";
-
-type Invite =
-  | { kind: "checking" }
-  | { kind: "ready"; info: InviteInfo }
-  | { kind: "failed"; failure: ApiFailure };
+import { useEntry } from "./useEntry";
 
 type Props = {
   invite: string;
-  joining: boolean;
-  error: string | null;
-  /** The choices can be asked for again: somebody may still mute themselves while it is connecting. */
-  onJoin: (displayName: string, choices: () => Choices) => void;
+  /** What has brought somebody back here. */
+  problem: string | null;
+  /** Of somebody who has joined already and first has to read that the call is recorded. */
+  joined: Stay | null;
+  onJoined: (join: JoinResponse, session: CallSession, stay: Stay) => void;
 };
 
-/** From the link to the form. */
-export function PrejoinPage({ invite, ...form }: Props) {
-  const [state, setState] = useState<Invite>({ kind: "checking" });
-  const [attempt, setAttempt] = useState(0);
+/** From the link into the call, with asking for it where that is needed. */
+export function PrejoinPage({ invite, problem, joined, onJoined }: Props) {
+  const entry = useEntry(invite, problem, joined, onJoined);
+  const [logsIn, setLogsIn] = useState(false);
+  const { invitation, askNow } = entry;
+  const latest = useRef(askNow);
+  latest.current = askNow;
+  useEffect(() => onLoginElsewhere(() => latest.current()), []);
 
-  // Asked again and again so that the recording warning is still true when the person joins.
-  usePolling(
-    async () => {
-      try {
-        const info = await getInvite(invite);
-        setState({ kind: "ready", info });
-      } catch (e) {
-        const failure = toApiFailure(e);
-        // A passing outage must not take away a form the person is filling in.
-        setState((old) =>
-          old.kind === "ready" && failure.kind === "unreachable" ? old : { kind: "failed", failure },
-        );
-      }
-    },
-    4000,
-    attempt,
-  );
-
-  switch (state.kind) {
+  switch (invitation.kind) {
     case "checking":
       return <CheckingView />;
-    case "ready":
-      return <JoinForm info={state.info} {...form} />;
     case "failed": {
-      const { failure } = state;
+      const { failure } = invitation;
       const isUnknown = failure.kind === "api" && failure.code === "not_found";
-      return (
-        <UnusableView
-          problem={isUnknown ? null : apiMessage(failure)}
-          onRetry={() => {
-            setState({ kind: "checking" });
-            setAttempt(attempt + 1);
-          }}
-        />
-      );
+      return <UnusableView problem={isUnknown ? null : apiMessage(failure)} onRetry={entry.askAgain} />;
     }
   }
+  const { info } = invitation;
+  return (
+    <>
+      {entry.isClosed ? (
+        <ClosedView stranger={info.logged_in_as} onLogin={() => setLogsIn(true)} />
+      ) : (
+        <JoinForm info={info} entry={entry} onLogin={() => setLogsIn(true)} />
+      )}
+      {logsIn && (
+        <LoginDialog
+          // The page below says who is logged in, and that they have no place in this meeting.
+          stranger={null}
+          onLoggedIn={() => {
+            setLogsIn(false);
+            askNow();
+          }}
+          onClose={() => setLogsIn(false)}
+        />
+      )}
+    </>
+  );
 }
 
 type Failures = Parameters<typeof deviceProblems>[0];
 
-function JoinForm({ info, joining, error, onJoin }: Omit<Props, "invite"> & { info: InviteInfo }) {
+type FormProps = { info: InviteInfo; entry: ReturnType<typeof useEntry>; onLogin: () => void };
+
+function JoinForm({ info, entry, onLogin }: FormProps) {
   const say = useSay();
-  const [displayName, setDisplayName] = useState("");
-  const [choices, setChoices] = useState<Choices>({ microphone: true, camera: false, devices: {} });
+  const { choices, choose, joining, problem } = entry;
   const [options, setOptions] = useState<Record<DeviceKind, DeviceOption[]>>({
     audioinput: [],
     audiooutput: [],
@@ -92,16 +90,14 @@ function JoinForm({ info, joining, error, onJoin }: Omit<Props, "invite"> & { in
   });
   const [failures, setFailures] = useState<Failures>({});
   const [listVersion, setListVersion] = useState(0);
-  const [hasRoom] = useState(() => hasRoomForSettings() && !info.recording_active);
+  // Not before it is known that no notice about a recording comes below them.
+  const [hasRoom] = useState(() => hasRoomForSettings() && info.recording_active === false);
   /** Null until somebody opens or closes them. */
   const [settings, setSettings] = useState<boolean | null>(null);
   const microphoneAllowed = useRef(false);
-  const latest = useRef(choices);
-  latest.current = choices;
 
   const { devices } = choices;
   const sayRefused = () => say("機器へのアクセスが許可されていません");
-  const choose = (part: Partial<Choices>) => setChoices((old) => ({ ...old, ...part }));
   const note = (part: Failures) => setFailures((old) => ({ ...old, ...part }));
   const list = async (kind: DeviceKind, ask: boolean) => {
     const found = await listDevices(kind, ask);
@@ -187,9 +183,14 @@ function JoinForm({ info, joining, error, onJoin }: Omit<Props, "invite"> & { in
     <PrejoinView
       title={info.room_title}
       role={info.role}
-      recording={info.recording_active}
-      displayName={displayName}
-      onDisplayName={setDisplayName}
+      recording={entry.recording}
+      loggedInAs={info.logged_in_as}
+      onLogin={onLogin}
+      asking={entry.asking}
+      onAsk={entry.ask}
+      onGiveUp={entry.giveUp}
+      displayName={entry.name}
+      onDisplayName={entry.setName}
       microphoneOn={microphoneOn}
       onMicrophone={() => void pressMicrophone()}
       cameraOn={choices.camera}
@@ -203,9 +204,9 @@ function JoinForm({ info, joining, error, onJoin }: Omit<Props, "invite"> & { in
       }}
       settingsOpen={settingsOpen}
       onSettings={setSettings}
-      problems={[...deviceProblems(failures), ...(error ? [error] : [])]}
+      problems={[...deviceProblems(failures), ...(problem ? [problem] : [])]}
       joining={joining}
-      onJoin={() => onJoin(displayName.trim(), () => latest.current)}
+      onJoin={entry.join}
     />
   );
 }

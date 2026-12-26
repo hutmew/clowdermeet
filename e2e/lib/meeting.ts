@@ -10,14 +10,15 @@ import type {
   RecordingSummary,
 } from "../../apps/web/src/generated/protocol.ts";
 import { Cable } from "./cable.ts";
-import { desktopHertz, DesktopPerson, WebPerson } from "./people.ts";
+import { desktopHertz, DesktopPerson, newLogin, WebPerson } from "./people.ts";
 import { Sound } from "./sound.ts";
 import { until, type Stack } from "./stack.ts";
 
 /** The tone of everybody, in Hz. */
 export const tones = { 司会: 660, 相方: 1000, 机上: desktopHertz, 遅刻: 820 };
 
-export type Links = { host: string; coHost: string; guest: string };
+/** For those who have an account before the meeting. The first one is the administrator's. */
+export const logins = { 司会: newLogin("host"), 相方: newLogin("co-host"), 招待: newLogin("invited") };
 
 export const notices = {
   audio: "音声のみを録音中",
@@ -33,24 +34,38 @@ export const notices = {
   interruptedInList: "そこまでの音声は録画一覧から確認できます。",
 };
 
-export async function createMeeting({ page }: WebPerson, hostName: string, coHostName: string): Promise<Links> {
+type Plan = {
+  title: string;
+  /** Names of accounts. */
+  coHosts?: string[];
+  invited?: string[];
+  /** Without these the page has the choices that every new meeting begins with. */
+  guestEntry?: "許可" | "拒否";
+  access?: "参加者全員";
+};
+
+/** On the pages for it, from the dashboard to that of the new meeting. Returns its link, which is the same for all. */
+export async function createMeeting({ page }: WebPerson, plan: Plan): Promise<string> {
+  const { title, coHosts = [], invited = [], guestEntry, access } = plan;
   await page.goto("/");
-  await page.getByLabel("ミーティング名").fill("通し確認");
-  await page.getByLabel("ホストの名前").fill(hostName);
-  await page.getByRole("button", { name: "共同ホストを追加" }).click();
-  await page.getByLabel("共同ホスト1の名前").fill(coHostName);
-  await page.getByRole("button", { name: "作成してリンクを発行" }).click();
-  const link = (label: string) => page.getByRole("textbox", { name: label, exact: true }).inputValue();
-  return {
-    host: await link(`ホスト ${hostName}のリンク`),
-    coHost: await link(`共同ホスト ${coHostName}のリンク`),
-    guest: await link("ゲストのリンク"),
-  };
+  await page.getByRole("link", { name: "新しいミーティング" }).click();
+  // The page selects the title that is there. What somebody types before that would be mixed with it.
+  await page.waitForFunction(() => document.activeElement?.matches("form input"));
+  await page.getByLabel("ミーティング名").fill(title);
+  for (const name of [...coHosts, ...invited]) {
+    await page.getByRole("combobox", { name: "追加する人を選ぶ" }).selectOption(name);
+  }
+  for (const name of coHosts) await page.getByRole("checkbox", { name: `${name}さん：共同ホスト` }).check();
+  if (guestEntry) await page.getByRole("radio", { name: guestEntry, exact: true }).check();
+  if (access) await page.getByRole("radio", { name: access }).check();
+  await page.getByRole("button", { name: "作成する" }).click();
+  return page.getByRole("textbox", { name: "招待リンク", exact: true }).inputValue();
 }
 
 /**
- * The show: a host and a co-host in browsers with cameras, and a guest in the desktop client. The cable is
- * that of the co-host.
+ * The show: a host and a co-host in browsers with cameras, who have accounts, and a guest in the desktop client, whom
+ * the co-host lets in. The cable is that of the co-host. Somebody else is invited and can come later: `invitation`
+ * is the link with which they set their password.
  */
 export async function gather(stack: Stack) {
   await stack.start();
@@ -58,12 +73,18 @@ export async function gather(stack: Stack) {
     WebPerson.open(stack, "司会", { hertz: tones.司会, colour: "red" }),
     WebPerson.open(stack, "相方", { hertz: tones.相方, colour: "blue" }),
   ]);
-  const links = await createMeeting(host, "司会", "相方");
+  await host.setPassword(await stack.account(logins.司会.email), logins.司会);
+  await host.nameAccount();
+  await coHost.setPassword(await host.makeAccount("相方", logins.相方), logins.相方);
+  const invitation = await host.makeAccount("招待", logins.招待);
+  const link = await createMeeting(host, { title: "通し確認", coHosts: ["相方"], invited: ["招待"] });
   const cable = await Cable.lay(coHost.page.context(), stack);
-  await Promise.all([host.join(links.host), coHost.join(links.coHost)]);
-  const desktop = new DesktopPerson(stack, "机上", links.guest, true);
+  await Promise.all([host.join(link), coHost.join(link)]);
+  const desktop = new DesktopPerson(stack, "机上", link, true);
+  await until("the desktop client to wait", async () => (await desktop.label("entry-state"))?.startsWith("参加をリクエストしました"));
+  await coHost.letIn("机上");
   await until("the desktop client to be in the room", () => desktop.shows("leave"));
-  return { host, coHost, desktop, links, cable };
+  return { host, coHost, desktop, link, cable, invitation };
 }
 
 /** Waits until all of them are told exactly this about the recording. */
@@ -77,31 +98,39 @@ export async function allAreTold(people: (WebPerson | DesktopPerson)[], notice: 
   );
 }
 
-export async function isRecording(stack: Stack, link: string): Promise<boolean> {
-  const answer = await fetch(`${stack.api}/api/invites/${link.split("/").at(-1)}`);
-  return ((await answer.json()) as InviteInfo).recording_active;
+/** Asks as the host: somebody who might have to ask for permission is not told. */
+export async function isRecording(host: WebPerson, link: string): Promise<boolean> {
+  const answer = await host.page.request.get(`/api/invites/${inviteOf(link)}`);
+  const { recording_active } = (await answer.json()) as InviteInfo;
+  assert.notEqual(recording_active, null);
+  return recording_active!;
 }
 
-/** Asks the server as this person, whatever their client would let them do, and also about the room of others. */
+/** What names the meeting in its link. */
+export const inviteOf = (link: string) => link.split("/").at(-1)!;
+
+/**
+ * Asks the server as this person, with their login and as a participant, whatever their client would let them do,
+ * and also about the room of others.
+ */
 export function askServer(
-  stack: Stack,
-  { joined }: WebPerson,
+  { page, joined }: WebPerson,
   method: string,
   path = "recording",
   body?: unknown,
   room = joined!.room_id,
 ) {
-  return fetch(`${stack.api}/api/rooms/${room}/${path}`, {
+  return page.request.fetch(`/api/rooms/${room}/${path}`, {
     method,
-    headers: { authorization: `Bearer ${joined!.session_token}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: joined ? { authorization: `Bearer ${joined.session_token}` } : {},
+    data: body,
   });
 }
 
 /** All that have ended, once their videos have got their sound. */
-export function recordings(stack: Stack, person: WebPerson): Promise<RecordingSummary[]> {
+export function recordings(person: WebPerson, room?: string): Promise<RecordingSummary[]> {
   return until("the videos to be finished", async () => {
-    const list = (await (await askServer(stack, person, "GET", "recordings")).json()) as RecordingList;
+    const list = (await (await askServer(person, "GET", "recordings", undefined, room)).json()) as RecordingList;
     const finished = list.recordings.every(({ video }) => video !== "finishing");
     return finished && list.recordings.toSorted((a, b) => a.started_at - b.started_at);
   }, 120);

@@ -1,8 +1,7 @@
-import { useRef, type RefObject } from "react";
-import { useLostFocus } from "../hooks";
-import { Button } from "../parts/Button";
+import type { RefObject } from "react";
+import { PassingButton } from "../parts/Button";
 import { Icon } from "../parts/Icon";
-import type { NoticeAction, RoomNotice } from "./room";
+import type { RoomNotice } from "./room";
 
 type Props = {
   notices: RoomNotice[];
@@ -16,23 +15,21 @@ export function Notices({ notices, buttons }: Props) {
     const next = document.querySelector<HTMLElement>(".room > .notice button") ?? buttons[id]?.current;
     (next ?? document.querySelector("h1"))?.focus();
   };
-  return notices.map(({ id, text, problem, actions = [] }) => (
-    <div key={id} role="alert" className={problem ? "notice problem" : "notice"} data-testid={`${id}-notice`}>
+  return notices.map(({ id, text, problem, calm, addition, actions = [] }) => (
+    <div
+      key={id}
+      role={calm ? "status" : "alert"}
+      className={problem ? "notice problem" : "notice"}
+      data-testid={`${id}-notice`}
+      data-addition={addition}
+    >
       <Icon name="info" />
       {text}
-      {actions.map((action) => (
-        <Action key={action.label} {...action} onLostFocus={() => goOnFrom(id)} />
+      {actions.map(({ label, onPress, addition }) => (
+        <PassingButton key={label} data-addition={addition} onClick={onPress} onLostFocus={() => goOnFrom(id)}>
+          {label}
+        </PassingButton>
       ))}
     </div>
   ));
-}
-
-function Action({ label, onPress, addition, onLostFocus }: NoticeAction & { onLostFocus: () => void }) {
-  const button = useRef<HTMLButtonElement>(null);
-  useLostFocus(button, onLostFocus);
-  return (
-    <Button ref={button} data-addition={addition} onClick={onPress}>
-      {label}
-    </Button>
-  );
 }

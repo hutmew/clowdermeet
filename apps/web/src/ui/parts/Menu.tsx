@@ -10,6 +10,8 @@ export type MenuItem = {
   onSelect?: () => void;
   /** Makes it a link, which opens in a new tab. */
   href?: string;
+  /** For a link that leads on from this page. */
+  sameTab?: boolean;
   /** Its name, if the design does not have it. The gallery leaves such things out. */
   addition?: string;
 };
@@ -35,7 +37,10 @@ export function Menu({ anchor, returnTo = anchor, label, titled, items, onClose 
   latest.current = onClose;
 
   // Outside the bar that holds the button, whose rules would reach the items, but inside the page's landmark.
-  useLayoutEffect(() => setPlace(anchor.current?.closest("main") ?? document.body), [anchor]);
+  useLayoutEffect(
+    () => setPlace(anchor.current?.closest("main") ?? document.querySelector("main") ?? document.body),
+    [anchor],
+  );
 
   useLayoutEffect(() => {
     if (!place) return;
@@ -52,7 +57,12 @@ export function Menu({ anchor, returnTo = anchor, label, titled, items, onClose 
     put();
     menu.current?.querySelector<HTMLElement>("button, a")?.focus();
     addEventListener("resize", put);
-    return () => removeEventListener("resize", put);
+    // Where the button is part of a page that scrolls.
+    addEventListener("scroll", put, true);
+    return () => {
+      removeEventListener("resize", put);
+      removeEventListener("scroll", put, true);
+    };
   }, [place, anchor]);
 
   useEffect(() => {
@@ -99,13 +109,13 @@ export function Menu({ anchor, returnTo = anchor, label, titled, items, onClose 
           {label}
         </div>
       )}
-      {items.map(({ label, icon, checked, onSelect, href, addition }, i) => {
+      {items.map(({ label, icon, checked, onSelect, href, sameTab, addition }, i) => {
         const Item = href ? "a" : "button";
         return (
           <Item
             // Two devices may have the same name.
             key={i}
-            {...(href ? { href, target: "_blank", rel: "noopener noreferrer" } : { type: "button" })}
+            {...(href ? { href, ...(!sameTab && { target: "_blank", rel: "noopener noreferrer" }) } : { type: "button" })}
             role={checked === undefined ? "menuitem" : "menuitemradio"}
             aria-checked={checked}
             tabIndex={-1}

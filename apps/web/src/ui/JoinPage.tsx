@@ -1,25 +1,20 @@
 import { useEffect, useState } from "react";
-import { joinRoom, serverNow, toApiFailure } from "../api";
 import type { JoinResponse } from "../generated/protocol";
-import { apiMessage, awayTooLong, connectMessage } from "../logic/messages";
-import { CallSession, connectFailure, type EndReason, type MediaFailure } from "../media";
-import {
-  claim,
-  forgetStay,
-  readStay,
-  remember,
-  saveStay,
-  wasAwayTooLong,
-  type Choices,
-  type Stay,
-} from "../stay";
-import { Ended } from "./ended/Ended";
+import { awayTooLong } from "../logic/messages";
+import type { CallSession, MediaFailure } from "../media";
+import { forgetStay, readStay, remember, saveStay, wasAwayTooLong, type Choices, type Stay } from "../stay";
+import { Ended, type Ending } from "./ended/Ended";
 import { PrejoinPage } from "./prejoin/PrejoinPage";
 import { Returning } from "./prejoin/Returning";
 import { RoomPage } from "./room/RoomPage";
 
 type Phase =
-  | { kind: "prejoin"; joining: boolean; error: string | null }
+  | {
+      kind: "prejoin";
+      problem: string | null;
+      /** They have joined already, and first have to read that the call is recorded. */
+      joined?: Stay;
+    }
   /** Coming back as the participant this tab was. */
   | { kind: "returning"; stay: Stay }
   | {
@@ -29,9 +24,9 @@ type Phase =
       cameraAtJoin: Promise<MediaFailure | null>;
       joinedAt: number;
     }
-  | { kind: "ended"; join: JoinResponse; reason: EndReason };
+  | { kind: "ended"; join: JoinResponse; ending: Ending };
 
-const prejoin = (error: string | null = null): Phase => ({ kind: "prejoin", joining: false, error });
+const prejoin = (problem: string | null = null): Phase => ({ kind: "prejoin", problem });
 
 /** What happens to somebody with an invite, from one screen to the next. Each screen has its own folder. */
 export function JoinPage({ invite }: { invite: string }) {
@@ -60,64 +55,37 @@ export function JoinPage({ invite }: { invite: string }) {
     };
   }, [session]);
 
-  function showCall(join: JoinResponse, session: CallSession, { joinedAt, ...choices }: Choices & { joinedAt: number }) {
+  function showCall(join: JoinResponse, session: CallSession, stay: Stay) {
     // Not awaited: the person is in the room from here on and needs its controls and its recording
     // notice, however long the browser's permission prompt stays unanswered.
-    setPhase({ kind: "call", join, session, cameraAtJoin: turnOn(session, choices), joinedAt });
+    setPhase({ kind: "call", join, session, cameraAtJoin: turnOn(session, stay), joinedAt: stay.joinedAt });
   }
 
-  async function enter(displayName: string, chosen: () => Choices) {
-    setPhase({ kind: "prejoin", joining: true, error: null });
-
-    let join: JoinResponse;
-    try {
-      join = await joinRoom(invite, { display_name: displayName });
-    } catch (e) {
-      return setPhase(prejoin(apiMessage(toApiFailure(e))));
-    }
-
-    const { devices } = chosen();
-    const session = new CallSession(devices);
-    try {
-      await session.connect(join.livekit_url, join.livekit_token);
-    } catch (e) {
-      return setPhase(prejoin(connectMessage(connectFailure(e))));
-    }
-
-    // Somebody may have muted themselves while it was connecting.
-    const choices = { ...chosen(), devices, joinedAt: serverNow() };
-    void claim(join.participant_id);
-    saveStay({
-      ...choices,
-      invite,
-      roomId: join.room_id,
-      participantId: join.participant_id,
-      session: join.session_token,
-    });
-    showCall(join, session, choices);
-  }
-
-  function ended(join: JoinResponse, reason: EndReason) {
+  function ended(join: JoinResponse, ending: Ending) {
+    const { reason } = ending;
     // Leaving by the button has forgotten the stay already. A page that is being left ends with
     // "left" too, and has to keep it for the reload.
     if (reason === "duplicate" || reason === "removed" || reason === "room_closed") forgetStay();
-    setPhase((reason === "lost" && comeBack()) || { kind: "ended", join, reason });
+    setPhase((reason === "lost" && comeBack()) || { kind: "ended", join, ending });
   }
 
   switch (phase.kind) {
     case "prejoin":
-      return <PrejoinPage invite={invite} joining={phase.joining} error={phase.error} onJoin={enter} />;
+      return (
+        <PrejoinPage invite={invite} problem={phase.problem} joined={phase.joined ?? null} onJoined={showCall} />
+      );
     case "returning":
       return (
         <Returning
           stay={phase.stay}
           onBack={(join, session) => {
-            saveStay(phase.stay);
+            saveStay({ ...phase.stay, hasBeenIn: true });
             showCall(join, session, phase.stay);
           }}
-          onGiveUp={(error) => {
+          onRecorded={() => setPhase({ kind: "prejoin", problem: null, joined: phase.stay })}
+          onGiveUp={(problem) => {
             forgetStay();
-            setPhase(prejoin(error));
+            setPhase(prejoin(problem));
           }}
         />
       );
@@ -128,12 +96,12 @@ export function JoinPage({ invite }: { invite: string }) {
           session={phase.session}
           cameraAtJoin={phase.cameraAtJoin}
           joinedAt={phase.joinedAt}
-          onEnded={(reason) => ended(phase.join, reason)}
+          onEnded={(ending) => ended(phase.join, ending)}
         />
       );
     case "ended":
       return (
-        <Ended join={phase.join} reason={phase.reason} onRejoin={() => setPhase(comeBack() ?? prejoin())} />
+        <Ended join={phase.join} ending={phase.ending} onRejoin={() => setPhase(comeBack() ?? prejoin())} />
       );
   }
 }

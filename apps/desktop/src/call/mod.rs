@@ -8,7 +8,7 @@ pub mod synthetic;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use clowdermeet_protocol::{ParticipantId, RecordingState, Role};
+use clowdermeet_protocol::{GuestEntry, ParticipantId, RecordingState, Role};
 use tokio::sync::{mpsc, watch};
 
 pub use livekit::connect;
@@ -46,6 +46,8 @@ pub struct CallState {
     pub members: Vec<Member>,
     /// None if we cannot read what the server says. That must not look like "not recording".
     pub recording: Option<RecordingState>,
+    /// How guests come in. Changes during the call, for everybody at the same time.
+    pub guest_entry: GuestEntry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,8 +94,8 @@ impl Microphone {
 pub struct Member {
     pub id: ParticipantId,
     pub name: String,
-    /// None if the server did not say.
-    pub role: Option<Role>,
+    /// As the server says, and it can change during the call. Whoever has none counts as a guest.
+    pub role: Role,
     pub is_self: bool,
     pub voice: Voice,
     pub video: Option<VideoFeed>,

@@ -13,14 +13,32 @@ use crate::App;
 
 pub fn pages(web_dir: &Path) -> Router<Arc<App>> {
     let index = ServeFile::new(web_dir.join("index.html"));
-    // Otherwise a browser may show an old page that asks for scripts that are gone.
-    let ask_again = HeaderValue::from_static("no-cache");
-    Router::new()
-        .route_service("/join", index.clone())
-        .route_service("/join/{invite}", index.clone())
-        .fallback_service(ServeDir::new(web_dir).not_found_service(index))
-        .layer(SetResponseHeaderLayer::overriding(
-            header::CACHE_CONTROL,
-            ask_again,
-        ))
+    // The page finds out from the address what to show.
+    let mut pages = Router::new();
+    for address in [
+        "/new",
+        "/meetings/{room_id}",
+        "/meetings/{room_id}/recordings",
+        "/settings",
+        "/accounts",
+        "/password",
+        "/app-login",
+        "/join",
+        "/join/{invite}",
+    ] {
+        pages = pages.route_service(address, index.clone());
+    }
+    pages = pages.fallback_service(ServeDir::new(web_dir).not_found_service(index));
+    for (name, value) in [
+        // Otherwise a browser may show an old page that asks for scripts that are gone.
+        (header::CACHE_CONTROL, "no-cache"),
+        // Another page could show one of ours in a frame and lead somebody to press 許可する in it. Both say the
+        // same, the second one to older browsers. Egress opens its page in a window of its own.
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+    ] {
+        let value = HeaderValue::from_static(value);
+        pages = pages.layer(SetResponseHeaderLayer::overriding(name, value));
+    }
+    pages
 }

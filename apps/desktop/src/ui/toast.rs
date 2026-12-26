@@ -1,11 +1,12 @@
 //! A few words that go away by themselves.
 
+use gpui_kit::base::TOP_PRIORITY;
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Role, SharedString, Task, TestSupportExt as _, Window, div, px};
+use gpui_kit::{Context, Role, SharedString, Task, TestSupportExt as _, Window, deferred, div, px};
 
 use super::theme::{self, Typed as _};
 
-/// Every screen has one. Put it last into the page, so that it is drawn over everything else.
+/// Every screen has one, and it is drawn over everything else there, an open dialog too.
 pub struct Toast {
     text: Option<SharedString>,
     going: Task<()>,
@@ -40,7 +41,7 @@ impl Default for Toast {
 
 impl Render for Toast {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let toast = div()
             .absolute()
             .top(px(68.))
             .left(px(18.))
@@ -61,6 +62,7 @@ impl Render for Toast {
                     .typed(theme::TOAST)
                     .shadow(theme::shadow())
                     .child(text)
-            }))
+            }));
+        deferred(toast).with_priority(TOP_PRIORITY)
     }
 }

@@ -71,6 +71,7 @@ export function Dock({ room, moreButton, peopleButton, microphoneButton, cameraB
           onClick={() => actions.setPanel(look.panel === "people" ? null : "people")}
         >
           <span className="count">{count}</span>
+          {Boolean(room.requests?.list.length) && <span className="ping" data-addition="requests" />}
         </IconButton>
         {hasNotes && (
           <IconButton

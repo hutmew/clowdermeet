@@ -1,5 +1,17 @@
 import type { Page } from "@playwright/test";
-import { createRoom, expect, expectPlaying, join, openPeople, recordingMark, test } from "./fixtures";
+import {
+  answerRequest,
+  ask,
+  createRoom,
+  expect,
+  expectPlaying,
+  join,
+  nameOf,
+  openPeople,
+  recordingMark,
+  setGuestEntry,
+  test,
+} from "./fixtures";
 
 /** Where every tile is, measured with the tile area scrolled to its top. */
 const measureTiles = (page: Page) =>
@@ -22,11 +34,11 @@ const measureTiles = (page: Page) =>
   });
 
 test("a shared screen and the camera tiles never cover each other", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
-  await join(guest, links.guest, "ゲスト太郎", true);
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
+  await join(guest, link, "ゲスト太郎", true);
   await guest.getByRole("button", { name: "画面を共有" }).click();
   await expectPlaying(host, "ゲスト太郎の画面");
 
@@ -53,13 +65,13 @@ const boxes = (page: Page, selector: string) =>
   );
 
 test("any number of people has room in both layouts", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
   const sizes = [[1440, 900], [1000, 600], [768, 1024], [390, 844]] as const;
 
   for (let count = 2; count <= 6; count++) {
-    await join(await person(), links.guest, `ゲスト${count}`, count % 2 === 0);
+    await join(await person(), link, `ゲスト${count}`, count % 2 === 0);
     await expect(host.locator(".videos figure")).toHaveCount(count);
     for (const [width, height] of sizes) {
       const where = `${count} people in ${width}x${height}`;
@@ -111,13 +123,13 @@ const speakAllTheTime = (page: Page) =>
   });
 
 test("the stage follows whoever speaks, and no picture goes blank on the way", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会", true);
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
   const guests = [await person(), await person()] as const;
   for (const [i, guest] of guests.entries()) {
     await speakAllTheTime(guest);
-    await join(guest, links.guest, `ゲスト${i + 1}`, true);
+    await join(guest, link, `ゲスト${i + 1}`, true);
     await guest.getByRole("button", { name: "ミュートする" }).click();
     await expectPlaying(host, `ゲスト${i + 1}の映像`);
   }
@@ -149,11 +161,11 @@ test("the stage follows whoever speaks, and no picture goes blank on the way", a
 });
 
 test("the side panel stands beside the pictures, or lies over them in a narrow window", async ({ person }) => {
-  const host = await person();
+  const host = await person("A");
   const guest = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
-  await join(guest, links.guest, "ゲスト太郎");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(guest, link, "ゲスト太郎");
   const panel = host.getByRole("complementary", { name: "サイドパネル" });
   await expect(host.locator(".videos figure")).toHaveCount(2);
 
@@ -177,9 +189,9 @@ test("the side panel stands beside the pictures, or lies over them in a narrow w
 });
 
 test("the whole screen, and back", async ({ person }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   const isFull = () => host.evaluate(() => document.fullscreenElement !== null);
   const button = host.getByRole("button", { name: "全画面を切り替える" });
   await button.click();
@@ -192,9 +204,9 @@ test("the whole screen, and back", async ({ person }) => {
 });
 
 test("on a phone width, the recording menu and its error stay on screen", async ({ person, mock }) => {
-  const host = await person();
-  const links = await createRoom(host);
-  await join(host, links.host, "司会");
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
   await host.setViewportSize({ width: 390, height: 800 });
   mock.refuseRecording = true;
 
@@ -209,4 +221,114 @@ test("on a phone width, the recording menu and its error stay on screen", async 
   await inside("menu");
   await host.getByRole("menuitem", { name: "音声のみ" }).click();
   await inside("alert", "この操作は許可されていません");
+});
+
+/** Nothing can be scrolled to the side. */
+async function nothingSticksOut(page: Page, where: string) {
+  const wide = await page.evaluate(() =>
+    ["html", "#root", "main", "dialog[open]", ".panel", ".panel .scroller"]
+      .flatMap((selector) => [...document.querySelectorAll(selector)])
+      .filter((element) => element.scrollWidth > element.clientWidth)
+      .map((element) => `${element.tagName}: ${element.scrollWidth} in ${element.clientWidth}`),
+  );
+  expect(wide, where).toEqual([]);
+}
+
+/** Presses a button of the open dialog, which has to be in sight in a window of this height. */
+async function answerDialog(page: Page, name: string, windowHeight = 600) {
+  await nothingSticksOut(page, name);
+  const dialog = page.getByRole("dialog");
+  const button = dialog.getByRole("button", { name, exact: true }).last();
+  await button.scrollIntoViewIfNeeded();
+  const { y, height } = (await button.boundingBox())!;
+  expect(y, name).toBeGreaterThanOrEqual(0);
+  expect(y + height, name).toBeLessThanOrEqual(windowHeight);
+  await button.click();
+  await expect(dialog).toHaveCount(0);
+}
+
+test("in a small and low window the pages outside a call fit, and their dialogs can be answered", async ({ person, mock }) => {
+  const host = await person("A");
+  const long = "とても長い名前のミーティングwithoutanyspacesinitatall".repeat(2);
+  mock.accounts.add("very.long.address.of.somebody@department.example.com", "長い名前の人".repeat(10));
+  await createRoom(host, { title: long, access: "everyone" });
+  const meeting = `/meetings/${mock.lastRoomId}`;
+  await person("A");
+  await host.setViewportSize({ width: 370, height: 600 });
+
+  const fits = (where: string) => nothingSticksOut(host, where);
+  for (const [address, title] of [
+    ["/", "ホーム"],
+    ["/new", "ミーティングを作成"],
+    [meeting, long],
+    [`${meeting}/recordings`, "録画一覧"],
+    ["/settings", "設定"],
+    ["/accounts", "アカウント管理"],
+  ] as const) {
+    await host.goto(address);
+    await expect(host.getByRole("heading", { level: 1, name: title, exact: true })).toBeVisible();
+    // The list of meetings and the like come a moment later.
+    await host.waitForLoadState("networkidle");
+    await fits(address);
+  }
+
+  const press = (name: string) => host.getByRole("button", { name, exact: true }).click();
+  const answer = (name: string) => answerDialog(host, name);
+  const more = async (action: string) => {
+    await press(`${nameOf("B")}さんの操作`);
+    await host.getByRole("menuitem", { name: action, exact: true }).click();
+  };
+  await more("変更");
+  await answer("変更");
+  await more("停止する");
+  await answer("停止する");
+  await host.goto(meeting);
+  await press("招待リンクを作り直す");
+  await answer("作り直す");
+  await host.goto("/settings");
+  await press("ほかの端末をすべてログアウト");
+  await answer("ログアウトさせる");
+});
+
+test("in a small and low window asking, answering, the settings and taking out fit too", async ({ person, mock }) => {
+  const host = await person("A");
+  const guest = await person();
+  const stranger = await person("D");
+  const long = "とても長い名前の人withoutanyspacesinitatall".repeat(2).slice(0, 60);
+  const link = await createRoom(host, { guestEntry: "ask", invited: ["C"], title: "長い題名".repeat(20) });
+  for (const page of [host, guest, stranger]) await page.setViewportSize({ width: 370, height: 600 });
+  await guest.goto(link);
+  await expect(guest.getByRole("button", { name: "参加をリクエスト" })).toBeVisible();
+  await nothingSticksOut(guest, "before asking");
+  await ask(guest, link, long);
+  await nothingSticksOut(guest, "waiting");
+  await join(host, link, "司会");
+  await expect(host.getByTestId("requests-notice")).toBeVisible();
+  await nothingSticksOut(host, "the line");
+  await host.getByTestId("requests-notice").getByRole("button", { name: "確認する" }).click();
+  await nothingSticksOut(host, "the request");
+  await answerRequest(host, long, "許可");
+  await expect(guest.getByRole("button", { name: "退出" })).toBeVisible();
+
+  await host.getByRole("button", { name: "ミーティングの設定" }).click();
+  await expect(host.getByRole("radio", { name: "リクエスト" })).toBeVisible();
+  await answerDialog(host, "完了");
+  await setGuestEntry(host, mock.lastRoomId, "open");
+  await join(stranger, link, "聞く人");
+  await stranger.getByRole("button", { name: "その他の操作" }).click();
+  await stranger.getByRole("menuitem", { name: "ログイン" }).click();
+  await expect(stranger.getByRole("dialog", { name: "ログイン" })).toBeVisible();
+  await answerDialog(stranger, "閉じる");
+
+  await openPeople(host);
+  await nothingSticksOut(host, "the list");
+  await host.getByRole("button", { name: `${long}さんを退出させる` }).click();
+  await expect(host.getByRole("checkbox")).toBeVisible();
+  await answerDialog(host, "退出させる");
+  await expect(guest.getByRole("heading", { name: "会議から退出させられました" })).toBeVisible();
+  await nothingSticksOut(guest, "taken out");
+  await setGuestEntry(host, mock.lastRoomId, "closed");
+  await guest.goto(link);
+  await expect(guest.getByRole("heading", { name: "招待された人だけが参加できます" })).toBeVisible();
+  await nothingSticksOut(guest, "closed");
 });

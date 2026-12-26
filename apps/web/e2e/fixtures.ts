@@ -1,5 +1,6 @@
 import { test as base, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
-import { LIVEKIT_URL, MockServer } from "./mock-server";
+import type { CreateRoomRequest, GuestEntry, Meeting, PeopleList, RecordingAccess } from "../src/generated/protocol";
+import { MockServer } from "./mock-server";
 import { WEB_ORIGIN } from "./ports";
 
 /** Screen sharing is replaced by a drawn canvas, so the real screen is never captured. */
@@ -19,13 +20,45 @@ export async function fakeScreen(context: BrowserContext) {
   });
 }
 
+/** A browser of its own, in which nobody is logged in. */
 export async function newPage(browser: Browser): Promise<Page> {
   const context = await browser.newContext({ baseURL: process.env.CLOWDERMEET_SERVER ?? WEB_ORIGIN, locale: "ja-JP" });
   await fakeScreen(context);
   return context.newPage();
 }
 
-export const test = base.extend<{ person: () => Promise<Page> }, { mock: MockServer }>({
+/** Those who have an account at the beginning of every test. A is the administrator. */
+export type Letter = "A" | "B" | "C" | "D" | "E" | "F" | "G";
+const letters: Letter[] = ["A", "B", "C", "D", "E", "F", "G"];
+
+export const nameOf = (letter: Letter) => `参加者${letter}`;
+export const emailOf = (letter: Letter) => `${letter.toLowerCase()}@example.com`;
+export const passwordOf = (letter: Letter) => `seven quiet lanterns ${letter}`;
+/** What the mock has of it, for what only a test can do there. */
+export const accountOf = (mock: MockServer, letter: Letter) =>
+  mock.accounts.all.find(({ email }) => email === emailOf(letter))!;
+
+/** Without the form, which login.spec.ts looks at. The page has the login from the next request on. */
+export async function logIn(page: Page, letter: Letter) {
+  const answer = await page.request.post("/api/login", { data: { email: emailOf(letter), password: passwordOf(letter) } });
+  expect(answer.status()).toBe(200);
+}
+
+/** With the form that stands on this page, or in the dialog over it. */
+export async function fillLogin(page: Page, letter: Letter) {
+  const password = page.getByLabel("パスワード", { exact: true });
+  await page.getByLabel("メールアドレス").fill(emailOf(letter));
+  await password.fill(passwordOf(letter));
+  // The page below the dialog has a button of this name too.
+  await page.locator("form").filter({ has: password }).getByRole("button", { name: "ログイン", exact: true }).click();
+}
+
+type Fixtures = {
+  /** Another browser. With a letter that account is logged in in it, without one nobody is. */
+  person: (letter?: Letter) => Promise<Page>;
+};
+
+export const test = base.extend<Fixtures, { mock: MockServer }>({
   mock: [
     async ({}, use) => {
       const mock = new MockServer();
@@ -36,15 +69,15 @@ export const test = base.extend<{ person: () => Promise<Page> }, { mock: MockSer
     { scope: "worker" },
   ],
   person: async ({ browser, mock }, use) => {
-    mock.livekitUrl = LIVEKIT_URL;
-    mock.refuseRecording = false;
-    mock.holdVideo = false;
-    mock.interruptNext = false;
-    mock.fileRequests = [];
+    await mock.reset();
+    for (const letter of letters) {
+      mock.accounts.add(emailOf(letter), nameOf(letter), { password: passwordOf(letter), is_admin: letter === "A" });
+    }
     const pages: Page[] = [];
-    await use(async () => {
+    await use(async (letter) => {
       const page = await newPage(browser);
       pages.push(page);
+      if (letter) await logIn(page, letter);
       return page;
     });
     for (const page of pages) await page.context().close();
@@ -53,21 +86,38 @@ export const test = base.extend<{ person: () => Promise<Page> }, { mock: MockSer
 
 export { expect };
 
-export type Links = { host: string; coHost: string; guest: string };
+type RoomOptions<Who> = {
+  title?: string;
+  coHosts?: Who[];
+  /** Without the mark of a co-host. */
+  invited?: Who[];
+  /** Without it guests come in without asking, unlike in a meeting that somebody makes on the page. */
+  guestEntry?: GuestEntry;
+  access?: RecordingAccess;
+};
 
-export async function createRoom(page: Page, title = "テスト放送"): Promise<Links> {
-  await page.goto("/");
-  await page.getByLabel("ミーティング名").fill(title);
-  await page.getByLabel("ホストの名前").fill("司会");
-  await page.getByRole("button", { name: "共同ホストを追加" }).click();
-  await page.getByLabel("共同ホスト1の名前").fill("相方");
-  await page.getByRole("button", { name: "作成してリンクを発行" }).click();
-  const link = (whose: string) => page.getByRole("textbox", { name: `${whose}のリンク`, exact: true }).inputValue();
-  return {
-    host: await link("ホスト 司会"),
-    coHost: await link("共同ホスト 相方"),
-    guest: await link("ゲスト"),
+/** Like `createMeeting`, for the accounts of the mock. B is a co-host if nothing else is said. */
+export const createRoom = (host: Page, { coHosts = ["B"], invited = [], ...more }: RoomOptions<Letter> = {}) =>
+  createMeeting(host, { coHosts: coHosts.map(nameOf), invited: invited.map(nameOf), ...more });
+
+/**
+ * A meeting of whoever is logged in on this page, without the form for it, which home.spec.ts looks at. Its people go
+ * by the names of their accounts. Returns its one link.
+ */
+export async function createMeeting(host: Page, options: RoomOptions<string>): Promise<string> {
+  const { title = "テスト放送", coHosts = [], invited = [], guestEntry = "open", access = "hosts" } = options;
+  const { people } = (await (await host.request.get("/api/people")).json()) as PeopleList;
+  const listed = (names: string[], co_host: boolean) =>
+    names.map((name) => ({ account_id: people.find((one) => one.display_name === name)!.id, co_host }));
+  const data: CreateRoomRequest = {
+    title,
+    invited: [...listed(coHosts, true), ...listed(invited, false)],
+    guest_entry: guestEntry,
+    recording_access: access,
   };
+  const answer = await host.request.post("/api/rooms", { data });
+  expect(answer.status()).toBe(200);
+  return ((await answer.json()) as Meeting).url;
 }
 
 export async function join(page: Page, url: string, name: string, camera = false) {
@@ -76,6 +126,36 @@ export async function join(page: Page, url: string, name: string, camera = false
   if (camera) await page.getByRole("button", { name: "カメラをオン" }).click();
   await page.getByRole("button", { name: /参加(する)?$/ }).click();
   await expect(page.getByRole("button", { name: "退出" })).toBeVisible();
+}
+
+/** Asks to come in, in a meeting where a guest has to. Afterwards this page waits. */
+export async function ask(page: Page, url: string, name: string) {
+  await page.goto(url);
+  await page.getByLabel("表示名").fill(name);
+  await page.getByRole("button", { name: "参加をリクエスト" }).click();
+  await expect(page.getByText(/^参加をリクエストしました。/)).toBeVisible();
+}
+
+/** What the host or a co-host in the call says to somebody who has asked under this name. */
+export async function answerRequest(page: Page, name: string, answer: "許可" | "拒否") {
+  await openPeople(page);
+  await page.getByRole("button", { name: `${name}さんの参加を${answer}`, exact: true }).click();
+}
+
+/** Without the dialog for it, as another device or the page of the meeting does. */
+export async function setGuestEntry(page: Page, roomId: string, guest_entry: GuestEntry) {
+  const answer = await page.request.put(`/api/rooms/${roomId}/guest-entry`, { data: { guest_entry } });
+  expect(answer.status()).toBe(200);
+}
+
+/** What the page takes for the time from now on, and after every reload. */
+export async function letTimePass(page: Page, minutes: number) {
+  const shift = (ms: number) => {
+    const now = Date.now;
+    Date.now = () => now() + ms;
+  };
+  await page.addInitScript(shift, minutes * 60_000);
+  await page.evaluate(shift, minutes * 60_000);
 }
 
 /** A short real video for the mock to serve: nothing on this machine can encode one outside a browser. */

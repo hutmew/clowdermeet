@@ -1,14 +1,14 @@
-import { expect, createRoom, newPage, test } from "./fixtures";
+import { expect, createRoom, test } from "./fixtures";
 
 // The browser's own refusal, not an injected one. Devices are still the fake ones.
 test.use({
   launchOptions: { args: ["--use-fake-device-for-media-stream", "--deny-permission-prompts", "--mute-audio"] },
 });
 
-test("a microphone and camera refused by the browser are explained", async ({ browser, person }) => {
-  const host = await newPage(browser);
-  const links = await createRoom(host);
-  await host.goto(links.host);
+test("a microphone and camera refused by the browser are explained", async ({ person }) => {
+  const host = await person("A");
+  const link = await createRoom(host);
+  await host.goto(link);
   const problem = host.getByRole("alert");
   const toast = host.getByText("機器へのアクセスが許可されていません");
   await expect(problem).toHaveText("マイクが許可されていません。聞くだけで参加できます。");
@@ -59,5 +59,4 @@ test("a microphone and camera refused by the browser are explained", async ({ br
   await host.keyboard.press("Enter");
   await expect(refusal).toHaveCount(0);
   await expect(camera).toBeFocused();
-  await host.context().close();
 });

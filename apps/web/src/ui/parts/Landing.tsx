@@ -6,14 +6,13 @@ type Props = {
   icon: IconName;
   eyebrow: string;
   title: string;
-  text: string;
-  note?: string;
+  text?: ReactNode;
   /** The form, or whatever else has the class `fields`. */
   children: ReactNode;
 };
 
 /** A title above a form, in front of the lines. */
-export function Landing({ icon, eyebrow, title, text, note, children }: Props) {
+export function Landing({ icon, eyebrow, title, text, children }: Props) {
   const heading = useFocusOnMount<HTMLHeadingElement>();
   return (
     <main className="landing">
@@ -27,14 +26,8 @@ export function Landing({ icon, eyebrow, title, text, note, children }: Props) {
           <h1 ref={heading} tabIndex={-1}>
             {title}
           </h1>
-          <p>{text}</p>
+          {text && <p>{text}</p>}
         </div>
-        {note && (
-          <div className="note">
-            <Icon name="info" />
-            <span>{note}</span>
-          </div>
-        )}
       </section>
       {children}
     </main>

@@ -1,4 +1,5 @@
-import type { ComponentProps } from "react";
+import { useRef, type ComponentProps } from "react";
+import { useLostFocus } from "../hooks";
 import { Icon, type IconName } from "./Icon";
 
 type ButtonProps = ComponentProps<"button"> & { icon?: IconName };
@@ -11,6 +12,13 @@ export function Button({ icon, className = "btn", children, ...rest }: ButtonPro
       {children}
     </button>
   );
+}
+
+/** One that goes while it has the focus, mostly after its own press. `onLostFocus` then puts the focus elsewhere. */
+export function PassingButton({ onLostFocus, ...button }: ButtonProps & { onLostFocus: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useLostFocus(ref, onLostFocus);
+  return <Button ref={ref} {...button} />;
 }
 
 type IconButtonProps = ComponentProps<"button"> & { icon: IconName; label: string };
