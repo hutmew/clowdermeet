@@ -29,6 +29,15 @@ export type ApiError = { code: ErrorCode,
 message: string, };
 
 /**
+ * `PUT /api/app-logins/password`: the same as `PUT /api/account/password`, in the desktop app.
+ */
+export type AppChangePasswordRequest = { current: Password, new: Password,
+/**
+ * The one that the app has, if it has one.
+ */
+mark: DeviceMark | null, };
+
+/**
  * The answer to `POST /api/app-logins`.
  */
 export type AppLoginApproval = { code: AppLoginCode, };
@@ -49,19 +58,41 @@ export type AppLoginRequest = {
 challenge: string, };
 
 /**
- * The answer to `POST /api/app-logins/token`: a login of the app's own.
+ * A login of the app's own. The answer to `POST /api/app-logins/token` and to both routes at
+ * `/api/app-logins/password`.
  */
-export type AppLoginResponse = { login_token: LoginToken, account: Account, };
+export type AppLoginResponse = {
+/**
+ * Takes the place of the login that the app has had so far.
+ */
+login_token: LoginToken, account: Account,
+/**
+ * The one to send from now on, also after logging out.
+ */
+mark: DeviceMark, };
 
 /**
  * `POST /api/app-logins/token`
  */
-export type AppLoginTokenRequest = { code: AppLoginCode, verifier: AppLoginVerifier, };
+export type AppLoginTokenRequest = { code: AppLoginCode, verifier: AppLoginVerifier,
+/**
+ * The one that the app has, if it has one.
+ */
+mark: DeviceMark | null, };
 
 /**
  * Made by the desktop app for one attempt to log in. Until the end only its hash leaves the app.
  */
 export type AppLoginVerifier = string;
+
+/**
+ * `POST /api/app-logins/password`: somebody types their password into the desktop app.
+ */
+export type AppPasswordLoginRequest = { email: string, password: Password,
+/**
+ * The one that the app has, if it has one.
+ */
+mark: DeviceMark | null, };
 
 export type AudioTrack = { participant_id: ParticipantId, display_name: string, file: string,
 /**
@@ -100,6 +131,13 @@ export type CreateAccountResponse = { account: ManagedAccount, password_link: Pa
  * `POST /api/rooms`. The answer is the `Meeting`.
  */
 export type CreateRoomRequest = { title: string, invited: Array<InvitedAccount>, guest_entry: GuestEntry, recording_access: RecordingAccess, };
+
+/**
+ * By this the server knows that an account has logged in on this computer before, so that wrong passwords
+ * from elsewhere do not hold it up. It gives no right. The desktop app has it from its first login on and
+ * keeps it when it logs out, as a browser keeps its cookie for this.
+ */
+export type DeviceMark = string;
 
 /**
  * The answer to `POST /api/invites/{invite}/requests/check`.

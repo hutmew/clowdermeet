@@ -43,7 +43,7 @@ test("nor do the views that the design does not have", async ({ page }) => {
 
 // The pages for somebody with an account, asking to come in, and what came with them. Each list is one screen.
 const withAccounts = {
-  login: "login login-error login-wait login-busy login-narrow login-dialog login-dialog-stranger other-account",
+  login: "login login-error login-wait login-busy login-narrow login-dialog login-dialog-stranger",
   home: `home home-empty home-loading home-unreachable home-stale home-many home-menu home-link-unusable
     home-copy-failed home-narrow home-many-narrow`,
   create: `create create-empty create-added create-full create-full-scrolled create-error create-busy create-closed
@@ -60,7 +60,8 @@ const withAccounts = {
     room-settings-co-add room-settings-add-narrow room-settings-add-h600 room-remove-open-add room-remove-ask-add
     room-remove-closed-add room-remove-invited-add room-login-add room-people-invited-add room-guest-menu-add`,
   settings: "settings settings-errors settings-changed settings-many settings-end-others settings-narrow",
-  accounts: "accounts accounts-link accounts-edit accounts-stop accounts-menu accounts-error accounts-narrow",
+  accounts: `accounts accounts-link accounts-edit accounts-stop accounts-new-link accounts-menu accounts-error
+    accounts-narrow`,
   password: "password password-weak password-short password-used password-narrow",
   "app login": "app-login app-login-refused app-login-broken app-login-narrow",
 };
@@ -85,6 +86,50 @@ function tooWide(page: Page): Promise<string[]> {
       .filter(({ element }) => element.scrollWidth > element.clientWidth)
       .map(({ selector, element }) => `${selector}: ${element.scrollWidth} in ${element.clientWidth}`),
   );
+}
+
+test("the notice about old data keeps its distance from the line above it, however wide the window is", async ({ page }) => {
+  await open(page, "home-stale");
+  for (const width of [1440, 800, 655, 390, 370]) {
+    await page.setViewportSize({ width, height: 900 });
+    const distance = await page.evaluate(() => {
+      const edges = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+      const notice = edges(".files > .notice");
+      return { above: notice.top - edges(".files > h2").bottom, below: edges(".files > ul").top - notice.bottom };
+    });
+    expect.soft(distance.above, `above, ${width} wide`).toBeCloseTo(14, 1);
+    expect.soft(distance.below, `below, ${width} wide`).toBeCloseTo(4, 1);
+  }
+});
+
+test("why a link could not be checked breaks after a sentence or a comma, not inside a word", async ({ page }) => {
+  await open(page, "prejoin-unreachable");
+  for (const width of [1440, 655, 390, 370]) {
+    await page.setViewportSize({ width, height: 844 });
+    const lines = await linesOf(page, "main [role=alert]");
+    expect.soft(lines.length, `${width} wide`).toBeGreaterThan(1);
+    expect.soft(lines.filter((line) => !/[。、]$/.test(line)), `${width} wide`).toEqual([]);
+  }
+});
+
+/** The text of an element, line by line as it stands on the page. */
+function linesOf(page: Page, selector: string): Promise<string[]> {
+  return page.evaluate((selector) => {
+    const lines: { top: number; text: string }[] = [];
+    const texts = document.createTreeWalker(document.querySelector(selector)!, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+      for (const [i, letter] of [...node.textContent!].entries()) {
+        range.setStart(node, i);
+        range.setEnd(node, i + 1);
+        const { top } = range.getBoundingClientRect();
+        const line = lines.at(-1);
+        if (line && Math.abs(line.top - top) < 3) line.text += letter;
+        else lines.push({ top, text: letter });
+      }
+    }
+    return lines.map(({ text }) => text);
+  }, selector);
 }
 
 test("a menu is worked with the keyboard and closes like one", async ({ page }) => {

@@ -41,10 +41,6 @@ export const pageText = {
   forbidden: { title: "このページは表示できません", text: "このアカウントでは開けないページです。" },
 };
 
-/** The app has opened a page in a browser with another login. */
-export const otherAccount = (name: string) =>
-  `このブラウザでは、${name}さんとしてログインしています。アプリのアカウントとは違います。`;
-
 export const loginText = {
   notNeeded: "ミーティングに参加するだけなら、ログインは要りません。受け取った招待リンクを開いてください。",
   help: "パスワードを忘れた人と、アカウントがない人は、管理者に連絡してください。",
@@ -168,16 +164,19 @@ export const accountsText = {
     "このリンクを本人だけに送ってください。使えるのは一度だけで、期限は3日です。この画面を離れると、もう一度表示することはできません。",
   stop: (name: string) =>
     `${name}さんはログインできなくなり、参加中のミーティングではゲストになります。ミーティングと録画は残ります。停止しますか？`,
+  /** For an account that has a password. */
+  newLink: (name: string) =>
+    `${name}さんの今のパスワードはすぐに使えなくなり、すべての端末がログアウトします。参加中のミーティングではゲストになります。リンクを発行しますか？`,
   taken: "同じメールアドレスか名前のアカウントがあります。",
 };
 
 /** Letting the desktop app in to an account. */
 export const appLoginText = {
   question: (name: string) => `この Mac の clowdermeet アプリに、${name}さんとしてログインすることを許可しますか？`,
-  warning: "自分でアプリの「ログイン」を押していないときは、許可しないでください。",
-  noReturn: "アプリに戻らないときは、アプリの「ログイン」からやり直してください。",
+  warning: "自分でアプリの「ブラウザでログイン」を押していないときは、許可しないでください。",
+  noReturn: "アプリに戻らないときは、アプリの「ブラウザでログイン」からやり直してください。",
   refused: "許可しませんでした。このページは閉じてかまいません。",
-  broken: "アプリの「ログイン」から開き直してください。",
+  broken: "アプリの「ブラウザでログイン」から開き直してください。",
 };
 
 /** On the mark in the bar of a call, as its tooltip and for screen readers, and above its menu. */
@@ -219,7 +218,7 @@ export function apiMessage(failure: ApiFailure): string {
     case "weak_password":
       return "このパスワードは推測されやすいため使えません。ほかでは使っていない、長いものにしてください。";
     case "unauthorized":
-      return "このミーティングへの参加は終わっています。参加してから24時間が過ぎたか、招待リンクが新しくなったか、ホストか共同ホストが退出させたためです。もう一度参加したいときは、招待してくれた人に確認してください。";
+      return "この会議への参加は終わっています。参加してから24時間が過ぎたか、招待リンクが新しくなったか、ホストか共同ホストが退出させたためです。もう一度参加したいときは、招待してくれた人に確認してください。";
     case "login_required":
       return "ログインしてください。";
     case "login_failed":

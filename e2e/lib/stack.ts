@@ -36,7 +36,7 @@ export async function until<T>(
 }
 
 /** Another build can be tested, for example one that is broken on purpose. */
-const serverProgram = process.env.E2E_SERVER ?? join(root, "target/server/debug/clowdermeet-server");
+export const serverProgram = process.env.E2E_SERVER ?? join(root, "target/server/debug/clowdermeet-server");
 export const desktopProgram = process.env.E2E_DESKTOP ?? join(root, "target/desktop/debug/clowdermeet-desktop");
 const webFolder = process.env.E2E_WEB ?? join(root, "apps/web");
 
@@ -44,10 +44,10 @@ const composeArguments = ["compose", "--project-directory", join(root, "infra"),
 
 export type Service = "postgres" | "redis" | "livekit" | "egress";
 
-/** Null if somebody else has the port. */
+/** Null if somebody else has the port. Whoever knocks is sent away: an open connection would keep this process alive. */
 function listen(port: number): Promise<Server | null> {
   return new Promise((resolve) => {
-    const server = createServer().once("error", () => resolve(null));
+    const server = createServer((socket) => socket.destroy()).once("error", () => resolve(null));
     server.listen(port, "127.0.0.1", () => resolve(server.unref()));
   });
 }

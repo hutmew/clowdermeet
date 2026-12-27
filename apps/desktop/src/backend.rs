@@ -1,22 +1,27 @@
 //! What the UI can ask for. The UI only sees the trait, so that it can be tested without a server.
 
 use std::future::{Future, ready};
+use std::ops::Range;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime};
 
 use clowdermeet_protocol::{
-    Account, AccountId, AppLoginResponse, CreateRoomRequest, EntryAnswer, EntryDecision,
-    EntryRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken, JoinResponse, LoginToken,
-    Meeting, MeetingList, Person, RecordingAccess, RecordingMode, RecordingState, RemovalRequest,
-    RequestToken, Role, RoomId, SessionToken,
+    Account, AccountId, CreateAccountRequest, CreateAccountResponse, CreateRoomRequest, DeviceMark,
+    EntryAnswer, EntryDecision, EntryRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken,
+    JoinResponse, LoginEntry, LoginId, LoginToken, ManagedAccount, Meeting, MeetingList, Password,
+    PasswordLink, Person, RecordingAccess, RecordingList, RecordingMode, RecordingState,
+    RemovalRequest, RequestToken, Role, RoomId, SessionToken, UpdateAccountRequest,
 };
 use futures_util::future::LocalBoxFuture;
 use reqwest::Url;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 
-use crate::api::{Api, EndedLogin, Failure, ServerClock};
-use crate::call::{self, AudioMode, Call, CallError};
+use crate::api::{Api, Failure, ServerClock};
+pub use crate::api::{By, FileOf, FileStream, NewLogin, RecordingsOf};
+use crate::call::{self, Call, CallError, Choices, Equipment, Permissions};
 use crate::login::{self, Listener};
-use crate::permission::{Permission, ask_for_microphone};
 
 /// The question goes out at once, and it goes on if this is dropped.
 pub type Reply<T> = LocalBoxFuture<'static, Result<T, Failure>>;
@@ -25,20 +30,52 @@ pub type Reply<T> = LocalBoxFuture<'static, Result<T, Failure>>;
 pub const MOST_MEETINGS: usize = 500;
 
 pub trait Backend {
-    /// False if anybody on the way to the server could read a login. Then `start_login` and `resume_login` fail
-    /// with `Failure::NotEncrypted`, whose text says so.
+    /// False if anybody on the way to the server could read a login. Then everything that leads to a login fails with
+    /// `Failure::NotEncrypted`, whose text says so, and before anything is sent.
     fn offers_login(&self) -> bool;
+    /// Tells about every login from now on that somebody has got here, by whichever way. Requests carry it by then, and
+    /// the one from before has ended. Nobody else tells about it: a way that somebody has given up can still lead to one.
+    fn new_logins(&self) -> mpsc::UnboundedReceiver<NewLogin>;
+    /// Logs in with a password. Of several who do that at once, the browser included, the first one counts, and the
+    /// others end with `Failure::OtherLogin`.
+    fn log_in(&self, email: String, password: Password) -> Reply<Account>;
     /// Gets ready for the browser to come back with a login. Opens nothing by itself.
     fn start_login(&self) -> Reply<LoginAttempt>;
     /// Goes on with the login of the last time. Every request carries it from this call on, and goes on doing so
     /// unless the server does not know it: `login_required`.
     fn resume_login(&self, login: LoginToken) -> Reply<Account>;
+    /// By this the server knows that the account has logged in on this computer before. It goes along when somebody
+    /// logs in, unless there is a newer one.
+    fn resume_mark(&self, mark: DeviceMark);
+    /// Whether requests carry a login. After `login_required` they do not, unless somebody has logged in meanwhile.
+    fn has_login(&self) -> bool;
     /// Ends the login. No request carries it from this call on, whatever the answer is.
     fn log_out(&self) -> Reply<()>;
     /// Whose login the requests carry. Refused with `login_required` without one that works.
     fn account(&self) -> Reply<Account>;
+    /// Gives the own account another name.
+    fn rename(&self, display_name: String) -> Reply<Account>;
+    /// All other logins of the account end. Refused with `login_failed` if `current` is wrong.
+    fn change_password(&self, current: Password, new: Password) -> Reply<Account>;
+    /// Where the account is logged in, the last used first.
+    fn logins(&self) -> Reply<Vec<LoginEntry>>;
+    /// Refused with `not_found` if it has ended already.
+    fn end_login(&self, login: LoginId) -> Reply<()>;
+    fn end_other_logins(&self) -> Reply<()>;
     /// Where the pages for the browser are. It is always http or https.
     fn web_address(&self) -> Reply<Url>;
+
+    /// All accounts. This and the next three are for administrators, and `forbidden` for everybody else.
+    fn accounts(&self) -> Reply<Vec<ManagedAccount>>;
+    fn create_account(&self, account: CreateAccountRequest) -> Reply<CreateAccountResponse>;
+    /// The change has all three values, also those that stay.
+    fn change_account(
+        &self,
+        account: AccountId,
+        change: UpdateAccountRequest,
+    ) -> Reply<ManagedAccount>;
+    /// A link that sets a password. The password of the account and all its logins end.
+    fn password_link(&self, account: AccountId) -> Reply<PasswordLink>;
 
     /// Those of the account, the last used first, `MOST_MEETINGS` at most.
     fn meetings(&self, count: usize) -> Reply<MeetingList>;
@@ -65,6 +102,7 @@ pub trait Backend {
         invite: InviteToken,
         display_name: String,
         request: Option<RequestToken>,
+        choices: Choices,
         knows_of_recording: bool,
     ) -> Entry;
     /// Comes back as the same participant, and a recording goes on in the same audio file.
@@ -80,6 +118,10 @@ pub trait Backend {
     /// Takes somebody out of the call.
     fn remove(&self, room: RoomId, removal: RemovalRequest) -> Reply<Meeting>;
     fn record(&self, access: RoomAccess, request: RecordingRequest) -> Reply<RecordingState>;
+    /// Those that have been stopped, in no order.
+    fn recordings(&self, of: RecordingsOf) -> Reply<RecordingList>;
+    /// The bytes of this part of a file. The stream can be read from any thread.
+    fn file(&self, of: FileOf, part: Range<u64>) -> Reply<FileStream>;
     /// Ends every call and resolves once the others can see that we are gone.
     fn leave(&self) -> LocalBoxFuture<'static, ()>;
 }
@@ -88,9 +130,9 @@ pub trait Backend {
 pub struct LoginAttempt {
     /// The page to open.
     pub page: Url,
-    /// Ends when the browser comes back, or after five minutes with `Failure::LoginTooLate`. From then on every
-    /// request carries the new login, and one from before has ended. Dropping it gives up and closes the port.
-    pub login: Reply<AppLoginResponse>,
+    /// Ends when the browser comes back, or after five minutes with `Failure::LoginTooLate`. Dropping it gives up and
+    /// closes the port. If the browser has just come back, it can still lead to a login: see `Backend::new_logins`.
+    pub login: Reply<Account>,
 }
 
 /// One change of a meeting. Each is saved by itself.
@@ -108,10 +150,25 @@ pub enum MeetingChange {
     NewLink,
 }
 
-/// How coming into a call ends. If this is dropped before the server has let us in, it ends there: nobody is asked
-/// for the microphone, and nobody in the call sees us. A connection that is under way goes on, and the call ends as
-/// soon as there is one.
-pub type Entry = LocalBoxFuture<'static, Result<Joined, NotJoined>>;
+/// Somebody on the way into a call. Resolves to how that ends.
+///
+/// Whoever drops it does not wait any more. If the server has not let us in by then, it ends there, and nobody in the
+/// call sees us. A connection that is under way goes on until the media server can be told that we are gone. In both
+/// cases nobody is asked for a device from then on, and none is opened.
+pub struct Entry {
+    pub answer: LocalBoxFuture<'static, Result<Joined, NotJoined>>,
+    /// What somebody has on and has chosen. They can change it until the call stands, and whoever mutes themselves
+    /// meanwhile is not on air for a moment.
+    pub choices: watch::Sender<Choices>,
+}
+
+impl Future for Entry {
+    type Output = Result<Joined, NotJoined>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.answer.as_mut().poll(cx)
+    }
+}
 
 pub struct Joined {
     pub room_title: String,
@@ -121,6 +178,8 @@ pub struct Joined {
     pub logged_in_as: Option<String>,
     pub access: RoomAccess,
     pub clock: ServerClock,
+    /// Given for somebody who has come back: how long they have been in the call by then.
+    pub stay: Option<Stay>,
     pub call: Call,
 }
 
@@ -172,8 +231,34 @@ pub struct RoomAccess {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LostCall {
     pub access: RoomAccess,
-    /// Whoever had muted themselves must not be on air when they come back.
-    pub muted: bool,
+    /// As they were. Whoever had muted themselves must not be on air when they come back.
+    pub choices: Choices,
+    /// None if the server has let them in and they have never got into the call.
+    pub stay: Option<Stay>,
+}
+
+/// How long somebody has been in a call. On the clock of the wall, `Outside::now`: the others stand still while the Mac
+/// sleeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stay {
+    /// Coming back is not joining anew.
+    pub since: SystemTime,
+    pub last_connected: SystemTime,
+}
+
+impl Stay {
+    /// Whoever was away for longer than this does not expect to be on air again.
+    pub const LONGEST_ABSENCE: Duration = Duration::from_secs(5 * 60);
+
+    pub fn is_over(self, now: SystemTime) -> bool {
+        Self::was_away(self.last_connected, now)
+    }
+
+    /// Whether so much time lies between the two that nobody expects to be on air now.
+    pub fn was_away(since: SystemTime, now: SystemTime) -> bool {
+        let away = now.duration_since(since);
+        away.is_ok_and(|away| away >= Self::LONGEST_ABSENCE)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,18 +272,18 @@ pub enum RecordingRequest {
 pub struct Online {
     runtime: tokio::runtime::Handle,
     api: Api,
-    audio: AudioMode,
+    equipment: Equipment,
     /// Each call holds a receiver until it is over, from the moment when somebody asks to join. A
     /// change tells them all to end.
     calls: watch::Sender<()>,
 }
 
 impl Online {
-    pub fn new(runtime: tokio::runtime::Handle, api: Api, audio: AudioMode) -> Self {
+    pub fn new(runtime: tokio::runtime::Handle, api: Api, equipment: Equipment) -> Self {
         Self {
             runtime,
             api,
-            audio,
+            equipment,
             calls: watch::Sender::new(()),
         }
     }
@@ -218,17 +303,20 @@ impl Online {
     fn enter(
         &self,
         admission: impl Future<Output = Result<(JoinResponse, ServerClock), NotJoined>> + Send + 'static,
-        muted: bool,
+        choices: Choices,
+        stay: Option<Stay>,
         knows_of_recording: bool,
     ) -> Entry {
-        let audio = self.audio;
+        let equipment = self.equipment;
         let leave = self.calls.subscribe();
-        let (wanted, given_up) = oneshot::channel::<()>();
-        let entering = self.run(async move {
+        let (sender, choices) = watch::channel(choices);
+        let answer = self.run(async move {
             let (joined, clock) = tokio::select! {
                 biased;
                 // Nobody is there any more to hear it.
-                _ = given_up => return Err(Failure::from(CallError::Other).into()),
+                () = call::given_up(choices.clone()) => {
+                    return Err(Failure::from(CallError::Other).into());
+                }
                 admitted = admission => admitted?,
             };
             let access = RoomAccess {
@@ -239,17 +327,16 @@ impl Online {
                 failure,
                 lost: Some(LostCall {
                     access: access.clone(),
-                    muted,
+                    choices: choices.borrow().clone(),
+                    stay,
                 }),
             };
             if joined.recording.is_active() && !knows_of_recording {
                 return Err(not_joined(Failure::Recorded));
             }
-            let permission = match audio {
-                AudioMode::Devices => ask_for_microphone(),
-                AudioMode::Synthetic => watch::Sender::new(Permission::Granted).subscribe(),
-            };
-            let call = call::connect(&joined, audio, muted, permission, leave).await;
+            let permissions = Permissions::of(equipment);
+            let entering = choices.clone();
+            let call = call::connect(&joined, equipment, entering, permissions, leave).await;
             let call = call.map_err(|error| not_joined(error.into()))?;
             Ok(Joined {
                 room_title: joined.room_title,
@@ -257,13 +344,14 @@ impl Online {
                 logged_in_as: joined.logged_in_as,
                 access,
                 clock,
+                stay,
                 call,
             })
         });
-        Box::pin(async move {
-            let _wanted = wanted;
-            entering.await
-        })
+        Entry {
+            answer,
+            choices: sender,
+        }
     }
 }
 
@@ -276,13 +364,6 @@ fn refuse<T: 'static>(failure: Failure) -> Reply<T> {
     Box::pin(ready(Err(failure)))
 }
 
-/// Nobody waits for the answer. The person can also end the login in the browser, in their settings.
-async fn end_login(api: Api, login: EndedLogin) {
-    if let Err(error) = api.end_login(login).await {
-        tracing::warn!(%error, "the server still knows the old login");
-    }
-}
-
 impl Backend for Online {
     fn offers_login(&self) -> bool {
         self.api.keeps_secrets()
@@ -292,28 +373,26 @@ impl Backend for Online {
         if !self.offers_login() {
             return refuse(Failure::NotEncrypted);
         }
-        let api = self.api.clone();
+        // If somebody logs in in another way before the browser is back, it is too late.
+        let api = self.api.as_of_now();
+        let pages = api.clone();
         let opening: Reply<_> = self.run(async move {
-            let pages = api.web_address().await?;
+            let pages = pages.web_address().await?;
             let listener = Listener::open().await.map_err(|error| {
                 tracing::error!(%error, "the browser has no way back to us");
                 Failure::from(CallError::Other)
             })?;
             Ok((listener.page(&pages), listener))
         });
-        let (api, runtime) = (self.api.clone(), self.runtime.clone());
+        let runtime = self.runtime.clone();
         Box::pin(async move {
             let (page, listener) = opening.await?;
             // Ends its work when it is dropped, other than a task that was only spawned.
             let mut waiting = JoinSet::new();
-            waiting.spawn_on(listener.wait(api.clone(), login::TIME_LIMIT), &runtime);
+            waiting.spawn_on(listener.wait(api, login::TIME_LIMIT), &runtime);
             let login = async move {
                 let answer = waiting.join_next().await.expect("it was spawned just now");
-                let login = answer.unwrap_or_else(|error| Err(ended_early(error)))?;
-                if let Some(old) = api.log_in(&login.login_token)? {
-                    runtime.spawn(end_login(api, old));
-                }
-                Ok(login)
+                answer.unwrap_or_else(|error| Err(ended_early(error)))
             };
             Ok(LoginAttempt {
                 page,
@@ -323,59 +402,118 @@ impl Backend for Online {
     }
 
     fn resume_login(&self, login: LoginToken) -> Reply<Account> {
-        if let Err(failure) = self.api.log_in(&login) {
+        if let Err(failure) = self.api.resume_login(&login) {
             return refuse(failure);
         }
-        let api = self.api.clone();
-        self.run(async move {
-            let account = api.account().await;
-            if account == Err(Failure::Refused(ErrorCode::LoginRequired)) {
-                api.forget_login(&login);
-            }
-            account
-        })
+        self.account()
+    }
+
+    fn resume_mark(&self, mark: DeviceMark) {
+        self.api.resume_mark(mark);
+    }
+
+    fn has_login(&self) -> bool {
+        self.api.has_login()
+    }
+
+    fn new_logins(&self) -> mpsc::UnboundedReceiver<NewLogin> {
+        self.api.new_logins()
+    }
+
+    fn log_in(&self, email: String, password: Password) -> Reply<Account> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.log_in(email, password).await })
     }
 
     fn log_out(&self) -> Reply<()> {
         let Some(login) = self.api.log_out() else {
             return Box::pin(ready(Ok(())));
         };
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.end_login(login).await })
     }
 
     fn account(&self) -> Reply<Account> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.account().await })
     }
 
+    fn rename(&self, display_name: String) -> Reply<Account> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.rename(display_name).await })
+    }
+
+    fn change_password(&self, current: Password, new: Password) -> Reply<Account> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.change_password(current, new).await })
+    }
+
+    fn logins(&self) -> Reply<Vec<LoginEntry>> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.logins().await })
+    }
+
+    fn end_login(&self, login: LoginId) -> Reply<()> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.end_other_login(&login).await })
+    }
+
+    fn end_other_logins(&self) -> Reply<()> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.end_other_logins().await })
+    }
+
     fn web_address(&self) -> Reply<Url> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.web_address().await })
     }
 
+    fn accounts(&self) -> Reply<Vec<ManagedAccount>> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.accounts().await })
+    }
+
+    fn create_account(&self, account: CreateAccountRequest) -> Reply<CreateAccountResponse> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.create_account(&account).await })
+    }
+
+    fn change_account(
+        &self,
+        account: AccountId,
+        change: UpdateAccountRequest,
+    ) -> Reply<ManagedAccount> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.change_account(&account, &change).await })
+    }
+
+    fn password_link(&self, account: AccountId) -> Reply<PasswordLink> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.password_link(&account).await })
+    }
+
     fn meetings(&self, count: usize) -> Reply<MeetingList> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.meetings(count.min(MOST_MEETINGS)).await })
     }
 
     fn people(&self) -> Reply<Vec<Person>> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.people().await })
     }
 
     fn create(&self, meeting: CreateRoomRequest) -> Reply<Meeting> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.create(&meeting).await })
     }
 
     fn meeting(&self, room: RoomId) -> Reply<Meeting> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.meeting(&room).await })
     }
 
     fn change(&self, room: RoomId, change: MeetingChange) -> Reply<Meeting> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move {
             match change {
                 MeetingChange::GuestEntry(guest_entry) => {
@@ -396,22 +534,22 @@ impl Backend for Online {
     }
 
     fn invite(&self, invite: InviteToken) -> Reply<InviteInfo> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.invite(&invite).await })
     }
 
     fn ask(&self, invite: InviteToken, display_name: String) -> Reply<RequestToken> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.ask(&invite, display_name).await })
     }
 
     fn check(&self, invite: InviteToken, request: RequestToken) -> Reply<EntryAnswer> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.check(&invite, request).await })
     }
 
     fn withdraw(&self, invite: InviteToken, request: RequestToken) -> Reply<()> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.withdraw(&invite, request).await })
     }
 
@@ -420,26 +558,27 @@ impl Backend for Online {
         invite: InviteToken,
         display_name: String,
         request: Option<RequestToken>,
+        choices: Choices,
         knows_of_recording: bool,
     ) -> Entry {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         let admission = async move { Ok(api.join(&invite, display_name, request).await?) };
-        self.enter(admission, false, knows_of_recording)
+        self.enter(admission, choices, None, knows_of_recording)
     }
 
     fn rejoin(&self, lost: LostCall, knows_of_recording: bool) -> Entry {
-        let api = self.api.clone();
-        let muted = lost.muted;
+        let api = self.api.as_of_now();
+        let (choices, stay) = (lost.choices.clone(), lost.stay);
         let admission = async move {
             let RoomAccess { room, session } = &lost.access;
             let admitted = api.rejoin(room, session).await;
             admitted.map_err(|failure| NotJoined::after_rejoin(failure, lost))
         };
-        self.enter(admission, muted, knows_of_recording)
+        self.enter(admission, choices, stay, knows_of_recording)
     }
 
     fn identify(&self, access: RoomAccess) -> Reply<Role> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move {
             // Its token for the media room stays unused. Connecting with it would end the call that we are in.
             let (joined, _) = api.rejoin(&access.room, &access.session).await?;
@@ -448,22 +587,22 @@ impl Backend for Online {
     }
 
     fn requests(&self, room: RoomId) -> Reply<Vec<EntryRequest>> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.requests(&room).await })
     }
 
     fn answer(&self, room: RoomId, decision: EntryDecision) -> Reply<Vec<EntryRequest>> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.answer_requests(&room, &decision).await })
     }
 
     fn remove(&self, room: RoomId, removal: RemovalRequest) -> Reply<Meeting> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move { api.remove(&room, &removal).await })
     }
 
     fn record(&self, access: RoomAccess, request: RecordingRequest) -> Reply<RecordingState> {
-        let api = self.api.clone();
+        let api = self.api.as_of_now();
         self.run(async move {
             let RoomAccess { room, session } = &access;
             match request {
@@ -471,6 +610,16 @@ impl Backend for Online {
                 RecordingRequest::Stop => api.stop_recording(room, session).await,
             }
         })
+    }
+
+    fn recordings(&self, of: RecordingsOf) -> Reply<RecordingList> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.recordings(&of).await })
+    }
+
+    fn file(&self, of: FileOf, part: Range<u64>) -> Reply<FileStream> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.file(&of, part).await })
     }
 
     fn leave(&self) -> LocalBoxFuture<'static, ()> {

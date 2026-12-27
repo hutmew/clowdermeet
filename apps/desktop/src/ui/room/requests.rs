@@ -1,12 +1,13 @@
 //! People who ask to come in, for the host and the co-hosts.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use clowdermeet_protocol::{EntryDecision, EntryRequest, EntryRequestId, GuestEntry};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, Role, SharedString, Task, TestSupportExt as _, Window, div, px,
+    AnyElement, Context, Div, FocusHandle, Role, SharedString, Task, TestSupportExt as _, Window,
+    div, px,
 };
 
 use super::RoomView;
@@ -16,7 +17,7 @@ use crate::ui::page::problem;
 use crate::ui::parts::avatar;
 use crate::ui::space::Space;
 use crate::ui::theme::{self, Type, Typed as _};
-use crate::ui::words::requests as words;
+use crate::ui::words::room::requests as words;
 
 /// How often it asks who is there.
 const ASK_AGAIN: Duration = Duration::from_secs(3);
@@ -25,6 +26,8 @@ const ASK_AGAIN: Duration = Duration::from_secs(3);
 pub(super) struct Requests {
     /// The first one first.
     list: Vec<EntryRequest>,
+    /// The two buttons of each: the one that lets them in, and the one that refuses.
+    buttons: HashMap<EntryRequestId, [FocusHandle; 2]>,
     /// Those that were there when somebody closed the line about them.
     closed: HashSet<EntryRequestId>,
     /// Those whose answer is on its way.
@@ -52,7 +55,7 @@ impl RoomView {
         let had_some = !self.requests.list.is_empty();
         self.requests = Requests::default();
         if had_some {
-            (self.outside.show_requests)(0);
+            (self.shared.outside.show_requests)(0);
         }
     }
 
@@ -63,7 +66,7 @@ impl RoomView {
                 cx.background_executor().timer(pause).await;
                 pause = ASK_AGAIN;
                 let Ok(answer) = this.update(cx, |this, _| {
-                    this.backend.requests(this.access.room.clone())
+                    this.shared.backend.requests(this.access.room.clone())
                 }) else {
                     return;
                 };
@@ -72,7 +75,9 @@ impl RoomView {
                     Ok(list) => this.show_requests(list, cx),
                     // The next round may work. The list stays as it is.
                     Err(failure) => {
-                        this.login.update(cx, |login, cx| login.heard(&failure, cx));
+                        this.shared
+                            .login
+                            .update(cx, |login, cx| login.heard(&failure, cx));
                     }
                 }) else {
                     return;
@@ -87,11 +92,16 @@ impl RoomView {
             return;
         }
         if requests.list.len() != list.len() {
-            (self.outside.show_requests)(list.len());
+            (self.shared.outside.show_requests)(list.len());
         }
         let is_here = |id: &EntryRequestId| list.iter().any(|request| request.id == *id);
         requests.closed.retain(is_here);
         requests.answering.retain(is_here);
+        requests.buttons.retain(|id, _| is_here(id));
+        for request in &list {
+            let buttons = requests.buttons.entry(request.id.clone());
+            buttons.or_insert_with(|| [cx.focus_handle(), cx.focus_handle()]);
+        }
         requests.list = list;
         cx.notify();
     }
@@ -114,9 +124,27 @@ impl RoomView {
 
     /// Shows them from the first one on, or from as far down as the newest one needs.
     pub(super) fn open_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_panel(Panel::People, cx);
+        self.open_panel(Panel::People, window, cx);
         self.panel_scroll.scroll_to_item(END_OF_REQUESTS);
-        self.focus.panel.focus(window, cx);
+    }
+
+    /// Whoever has answered one goes on with the same button of the next, or else of the one before.
+    fn button_after(&self, answered: &[EntryRequestId], let_in: bool) -> Option<&FocusHandle> {
+        let Requests {
+            list,
+            buttons,
+            answering,
+            ..
+        } = &self.requests;
+        let [id] = answered else {
+            return None;
+        };
+        let at = list.iter().position(|request| request.id == *id)?;
+        let (before, after) = list.split_at(at);
+        let next = after.iter().chain(before.iter().rev());
+        let mut open = next.filter(|request| !answering.contains(&request.id));
+        let [accept, refuse] = buttons.get(&open.next()?.id)?;
+        Some(if let_in { accept } else { refuse })
     }
 
     /// Only for those that somebody has seen, and not for one that arrives in this moment.
@@ -129,13 +157,17 @@ impl RoomView {
     ) {
         self.requests.failed = false;
         self.requests.answering.extend(ids.iter().cloned());
-        // The button goes away with the request. From here Tab leads to the next one.
-        self.focus.panel.focus(window, cx);
+        // The button goes away with the request.
+        let next = self.button_after(&ids, let_in);
+        next.unwrap_or(&self.focus.panel).focus(window, cx);
         let decision = EntryDecision {
             requests: ids.clone(),
             let_in,
         };
-        let answer = self.backend.answer(self.access.room.clone(), decision);
+        let answer = self
+            .shared
+            .backend
+            .answer(self.access.room.clone(), decision);
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| {
@@ -153,7 +185,9 @@ impl RoomView {
                     }
                     Err(failure) => {
                         this.requests.failed = true;
-                        this.login.update(cx, |login, cx| login.heard(&failure, cx));
+                        this.shared
+                            .login
+                            .update(cx, |login, cx| login.heard(&failure, cx));
                         Duration::ZERO
                     }
                 };
@@ -195,7 +229,7 @@ impl RoomView {
             };
             div()
                 .flex()
-                .gap(px(10.))
+                .gap(px(6.))
                 .child(button("let-in-all", "すべて許可", true))
                 .child(button("refuse-all", "すべて拒否", false))
         });
@@ -246,10 +280,12 @@ impl RoomView {
             Some(account) => format!("{}{account}", words::LOGGED_IN),
         };
         let is_answered = self.requests.answering.contains(id);
-        let button = |what: &str, word: &'static str, skin, let_in| {
-            let name = format!("{name}さんの参加を{word}");
+        let button = |what: &str, word: &'static str, name, skin, let_in| {
             let request = id.clone();
+            let focus = self.requests.buttons.get(id);
+            let focus = focus.map(|[accept, refuse]| if let_in { accept } else { refuse });
             Button::new(SharedString::from(format!("{what}-{id}")), name, skin)
+                .when_some(focus, |button, focus| button.track_focus(focus))
                 .min_h(px(38.))
                 .px(px(15.))
                 .busy(is_answered)
@@ -262,9 +298,15 @@ impl RoomView {
         let buttons = div()
             .flex()
             .flex_none()
-            .gap(px(10.))
-            .child(button("let-in", "許可", PRIMARY, true))
-            .child(button("refuse", "拒否", Skin::NORMAL, false));
+            .gap(px(6.))
+            .child(button("let-in", "許可", words::let_in(name), PRIMARY, true))
+            .child(button(
+                "refuse",
+                "拒否",
+                words::refuse(name),
+                Skin::NORMAL,
+                false,
+            ));
         let (below, at_the_end) = match beside {
             true => (None, Some(buttons)),
             false => (Some(buttons.mt(px(8.))), None),

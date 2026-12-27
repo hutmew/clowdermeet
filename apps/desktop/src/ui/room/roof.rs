@@ -7,14 +7,15 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, Role, TestSupportExt as _, div, px};
 
 use super::chip::chip;
-use super::{Layout, RoomView};
+use super::{Go, Layout, RoomView};
 use crate::ui::button::{Button, Skin};
 use crate::ui::icon::{self, Icon};
-use crate::ui::parts::{brand, rule, running_time};
+use crate::ui::parts::{brand, home, rule, running_time};
 use crate::ui::popup::{Choice, menu_below};
 use crate::ui::recording::clock;
 use crate::ui::space::Space;
 use crate::ui::theme::{self, Type, Typed as _};
+use crate::ui::words::DEVICES;
 
 const FULL_SCREEN: &str = "全画面を切り替える";
 const LAYOUT: &str = "レイアウト";
@@ -57,15 +58,18 @@ impl RoomView {
             .min_h(space.roof())
             .when(space.is_low(), |roof| roof.mb(px(5.)))
             .px(space.margin())
-            .child(match space {
-                _ if space.is_small() => div()
-                    .flex_none()
-                    .child(Icon::Brand.view(px(22.), theme::ACCENT)),
-                _ if space.is_narrow() => brand(px(26.), 18.).gap(px(6.)),
-                _ => brand(px(32.), 22.),
-            })
+            .child(
+                home(match space {
+                    _ if space.is_small() => div()
+                        .flex_none()
+                        .child(Icon::Brand.view(px(22.), theme::ACCENT)),
+                    _ if space.is_narrow() => brand(px(26.), 18.).gap(px(6.)),
+                    _ => brand(px(32.), 22.),
+                })
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(Go::Home))),
+            )
             .children(line())
-            .child(self.render_title(space, cx))
+            .child(self.render_title(space))
             .children(self.render_recording(space, cx))
             .children(line())
             .child(
@@ -75,26 +79,28 @@ impl RoomView {
                     .items_center()
                     .gap(px(if space.is_narrow() { 2. } else { 5. }))
                     .child(self.render_layouts(space, cx))
+                    // Where there is no room for one of them, it is still in the menu of the other bar.
+                    .when(!space.is_small(), |tools| {
+                        tools.child(tool("open-devices", DEVICES, Icon::Settings).on_click(
+                            cx.listener(|this, _, window, cx| this.open_devices(window, cx)),
+                        ))
+                    })
                     .when(!space.is_up_to(940.), |tools| {
-                        tools.child(
-                            Button::new("full-screen", FULL_SCREEN, Skin::BARE)
-                                .tip()
-                                .size(px(36.))
-                                .icon(Icon::FullScreen, icon::NORMAL)
-                                .on_click(|_, window, _| window.toggle_fullscreen()),
-                        )
+                        tools.child(tool("full-screen", FULL_SCREEN, Icon::FullScreen).on_click(
+                            cx.listener(|this, _, window, _| this.toggle_full_screen(window)),
+                        ))
                     }),
             )
     }
 
-    fn render_title(&self, space: Space, cx: &Context<Self>) -> Div {
+    fn render_title(&self, space: Space) -> Div {
         let size = match space {
             _ if space.is_small() => 13.,
             _ if space.is_narrow() => 14.,
             _ => 15.,
         };
         let spacing = size * theme::HEADING_SPACING * self.title.chars().count() as f32;
-        let running = clock(self.running(cx));
+        let running = clock(self.running());
         div()
             .flex()
             .flex_1()
@@ -126,7 +132,7 @@ impl RoomView {
                             running_time(running.clone(), Type::new(13., 400., 1.6))
                                 .id("call-time")
                                 .role(Role::Timer)
-                                .aria_label(running)
+                                .aria_label(["通話時間", &running].join(" "))
                                 .test_support(),
                         ),
                 )
@@ -134,24 +140,32 @@ impl RoomView {
     }
 
     fn render_signal(&self) -> impl IntoElement + use<> {
+        let bars = match self.is_reconnecting() {
+            true => 0,
+            false => self.state.signal,
+        };
         div()
             .id("signal")
             .role(Role::Image)
-            .aria_label(match self.is_reconnecting() {
-                true => "再接続中",
-                false => "接続良好",
+            .aria_label(match bars {
+                0 => "接続が切れています",
+                1 | 2 => "接続が不安定です",
+                _ => "接続良好",
             })
+            .test_support()
             .flex()
             .flex_none()
             .items_end()
             .gap(px(2.))
             .h(px(13.))
-            .children([4., 7., 10., 13.].map(|height| {
+            .children([(1, 4.), (2, 7.), (3, 10.), (4, 13.)].map(|(bar, height)| {
                 div()
                     .w(px(3.))
                     .h(px(height))
                     .rounded(px(1.5))
                     .bg(theme::GOOD)
+                    // One that is missing is faint.
+                    .when(bar > bars, |bar| bar.opacity(0.3))
             }))
     }
 
@@ -185,7 +199,7 @@ impl RoomView {
         })
     }
 
-    fn render_layouts(&self, space: Space, cx: &mut Context<Self>) -> Div {
+    fn render_layouts(&self, space: Space, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let [margin, padding, gap] = match space {
             _ if space.is_small() => [0., 2., 0.],
             _ if space.is_up_to(930.) => [4., 3., 2.],
@@ -200,7 +214,9 @@ impl RoomView {
             let button = Button::new(id, layout.name(), if chosen { CHOSEN } else { OTHER })
                 .on(chosen)
                 .tip_of(format!("{} ({})", layout.name(), at + 1))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_layout(layout, cx)));
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_layout(layout, window, cx);
+                }));
             match space {
                 _ if space.is_small() => button.w(px(35.)).h(px(30.)).icon(layout.icon(), px(16.)),
                 _ if space.is_up_to(930.) => {
@@ -222,12 +238,15 @@ impl RoomView {
             let room = room.clone();
             Choice {
                 chosen: Some(layout == self.layout),
-                ..Choice::new(id, layout.icon(), layout.name(), move |_, cx| {
-                    room.update(cx, |room, cx| room.set_layout(layout, cx));
+                ..Choice::new(id, layout.icon(), layout.name(), move |window, cx| {
+                    room.update(cx, |room, cx| room.set_layout(layout, window, cx));
                 })
             }
         };
         div()
+            .id("layouts")
+            .role(Role::Group)
+            .aria_label("会議の表示")
             .relative()
             .flex()
             .flex_none()
@@ -268,11 +287,17 @@ impl RoomView {
     }
 
     /// How long we have been in this call.
-    fn running(&self, cx: &Context<Self>) -> Duration {
-        cx.background_executor()
-            .now()
-            .saturating_duration_since(self.began)
+    fn running(&self) -> Duration {
+        let now = (self.shared.outside.now)();
+        now.duration_since(self.stay.since).unwrap_or_default()
     }
+}
+
+fn tool(id: &'static str, name: &'static str, icon: Icon) -> Button {
+    Button::new(id, name, Skin::BARE)
+        .tip()
+        .size(px(36.))
+        .icon(icon, icon::NORMAL)
 }
 
 const OTHER: Skin = Skin {

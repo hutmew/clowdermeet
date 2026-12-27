@@ -30,7 +30,7 @@ test("only the host decides whether guests see the recordings, and it shows at o
   const link = await createRoom(host);
   await join(host, link, "司会");
   await join(coHost, link, "相方");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
 
   await openRecords(host);
   await expect(hostsOnly(host)).toBeChecked();
@@ -82,7 +82,7 @@ test("a meeting created for everybody has the list for guests from the start", a
   await everyone(host).check();
   await host.getByRole("button", { name: "作成する" }).click();
   const link = await host.getByRole("textbox", { name: "招待リンク" }).inputValue();
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await openPeople(guest);
   await expect(listButton(guest)).toBeVisible();
 });
@@ -92,7 +92,7 @@ test("a guest who has left sees the list only while the host allows it", async (
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await recordAudio(host);
   const refused = guest.waitForResponse((r) => r.url().endsWith("/recordings") && r.status() === 403);
   await guest.getByRole("button", { name: "退出" }).click();
@@ -175,7 +175,7 @@ test("the host and co-hosts copy the link of the meeting during the call", async
   await expect(host.getByText("コピーしました")).toBeVisible();
   expect(await clipboard()).toBe(link);
 
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await expect(guest.locator("footer").getByText("ゲスト", { exact: true })).toBeVisible();
   await openPeople(guest);
   await expect(people(guest, 3)).toBeVisible();

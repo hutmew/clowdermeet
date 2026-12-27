@@ -1,7 +1,7 @@
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Pixels, Size, TitlebarOptions, Window, div, px, size};
 
-use super::theme::{BG, TitleStrip};
+use super::theme::{BG, TitleStrips};
 
 /// What macOS keeps for its title bar.
 const HEIGHT: Pixels = px(32.);
@@ -15,10 +15,14 @@ impl<Page: Render> Frame<Page> {
     pub fn new(page: Entity<Page>) -> Self {
         Self { page }
     }
+
+    pub fn page(&self) -> &Entity<Page> {
+        &self.page
+    }
 }
 
-/// What the window begins with. The lobby fits in without scrolling, whatever it has to say, and so does the
-/// dashboard with a handful of meetings. The highest is `lobby-waiting-long` in `examples/views.rs`. On a screen that
+/// What the window begins with. The page before joining fits in without scrolling, whatever it has to say, and so does the
+/// dashboard with a handful of meetings. The highest is `prejoin-waiting-long` in `examples/views/entry.rs`. On a screen that
 /// is lower the window is as high as that has room for.
 pub fn first_size() -> Size<Pixels> {
     size(px(1120.), px(1070.) + HEIGHT)
@@ -46,11 +50,10 @@ impl<Page: Render> Render for Frame<Page> {
         } else {
             HEIGHT
         };
-        if cx
-            .try_global::<TitleStrip>()
-            .is_none_or(|known| known.0 != strip)
-        {
-            cx.set_global(TitleStrip(strip));
+        let id = window.window_handle().window_id();
+        let known = cx.default_global::<TitleStrips>().0.get(&id);
+        if known != Some(&strip) {
+            cx.update_global(|strips: &mut TitleStrips, _| strips.0.insert(id, strip));
         }
         div()
             .size_full()

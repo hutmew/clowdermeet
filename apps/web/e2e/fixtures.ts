@@ -28,8 +28,8 @@ export async function newPage(browser: Browser): Promise<Page> {
 }
 
 /** Those who have an account at the beginning of every test. A is the administrator. */
-export type Letter = "A" | "B" | "C" | "D" | "E" | "F" | "G";
-const letters: Letter[] = ["A", "B", "C", "D", "E", "F", "G"];
+export type Letter = "A" | "B" | "C" | "D" | "E" | "F";
+const letters: Letter[] = ["A", "B", "C", "D", "E", "F"];
 
 export const nameOf = (letter: Letter) => `参加者${letter}`;
 export const emailOf = (letter: Letter) => `${letter.toLowerCase()}@example.com`;

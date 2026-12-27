@@ -545,7 +545,12 @@ export class MockServer {
     }
     const chosen = accounts.find(id);
     if (!chosen) throw new Refusal("not_found");
-    if (method === "POST" && what === "password-link") return { body: linkFor(chosen) };
+    if (method === "POST" && what === "password-link") {
+      if (chosen === mine.account) throw new Refusal("conflict");
+      const body = linkFor(chosen);
+      void this.keepRoles();
+      return { body };
+    }
     if (method !== "PUT") throw new Refusal("not_found");
     const { email, display_name, disabled } = body as UpdateAccountRequest;
     if (disabled && chosen === mine.account) throw new Refusal("conflict");

@@ -82,7 +82,7 @@ async function meet(person: (letter?: Letter) => Promise<Page>, answers: Answers
   await join(host, link, "司会");
   beforeGuest();
   await guest.goto(link);
-  await guest.getByLabel("表示名").fill("ゲスト太郎");
+  await guest.getByLabel("表示名").fill("参加者E");
   // The page asks once by itself for the names of the devices. That has to be over first.
   await expect(guest.getByLabel("マイク", { exact: true }).locator("option:not([disabled])")).toHaveCount(3);
   if (!microphone) await guest.getByRole("button", { name: "マイクをオフ" }).click();
@@ -98,7 +98,7 @@ async function meet(person: (letter?: Letter) => Promise<Page>, answers: Answers
 }
 
 async function expectHeard(host: Page, guest: Page) {
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("マイクON");
+  await expect(voiceOf(host, "参加者E")).toContainText("マイクON");
   await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   await expect(notice(guest)).toHaveCount(0);
 }
@@ -109,7 +109,7 @@ test("a microphone that does not open is tried again, and the notice stays until
   await expect(notice(guest).getByRole("button")).toHaveCount(0);
   await expect(mute(guest)).toBeVisible();
   // Not like somebody who is muted on purpose, to nobody.
-  for (const page of [host, guest]) await expect(voiceOf(page, "ゲスト太郎")).toContainText("音声なし");
+  for (const page of [host, guest]) await expect(voiceOf(page, "参加者E")).toContainText("音声なし");
 
   const asked = await timesAsked(guest, "audio");
   await expect.poll(() => timesAsked(guest, "audio")).toBeGreaterThan(asked + 1);
@@ -143,14 +143,14 @@ test("a microphone that the media server does not take is sent again", async ({ 
   const { host, guest } = await meet(person, {}, false, () => {
     mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
   });
-  await expect(voiceOf(host, "ゲスト太郎")).toBeVisible();
+  await expect(voiceOf(host, "参加者E")).toBeVisible();
   mock.holdSignal(true);
   await unmute(guest).click();
   await expect(notice(guest)).toContainText(`マイクの音声を送信できていないため、${nobodyHears}`);
   // LiveKit gives up after 10 s.
   await guest.waitForTimeout(9000);
   await expect(notice(guest)).toContainText(nobodyHears);
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("音声なし");
+  await expect(voiceOf(host, "参加者E")).toContainText("音声なし");
   mock.holdSignal(false);
   await expectHeard(host, guest);
 });
@@ -160,12 +160,13 @@ test("neither of microphone and camera waits for the other", async ({ person }) 
   await expect(notice(guest)).toContainText("あなたの声は誰にも届いていません");
   await answer(guest, "audio", "yes");
   await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
-  await expect(guest.getByRole("button", { name: "カメラを入れる" })).toBeVisible();
+  // It is still opening, so it can be taken back and does not look as if it were on.
+  await expect(guest.getByRole("button", { name: "カメラを切る" })).toHaveClass(/\boff\b/);
 });
 
 test("a prompt for the microphone that nobody answers is explained, and the camera is on", async ({ person }) => {
   const { host, guest } = await meet(person, { audio: "not yet", video: "yes" });
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await expectPlaying(host, "参加者Eの映像");
   await expect(notice(guest)).toContainText("ブラウザの確認画面で許可するまで、あなたの声は届きません");
   await answer(guest, "audio", "yes");
   await expectHeard(host, guest);
@@ -230,7 +231,7 @@ test("the device settings show how loud one's own microphone is", async ({ perso
 
 test("another microphone and camera out of the short menus", async ({ person }) => {
   const { host, guest } = await meet(person, { video: "yes" });
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await expectPlaying(host, "参加者Eの映像");
   const changed = guest.getByText("機器を変更しました");
   for (const [kind, name] of [
     ["audio", "マイク"],
@@ -253,7 +254,7 @@ test("another microphone and camera out of the short menus", async ({ person }) 
     await guest.keyboard.press("Escape");
   }
   await expectHeard(host, guest);
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await expectPlaying(host, "参加者Eの映像");
 });
 
 test("whoever mutes before the prompt is answered is not heard afterwards", async ({ person }) => {
@@ -264,7 +265,7 @@ test("whoever mutes before the prompt is answered is not heard afterwards", asyn
   const before = await microphones(guest);
   await answer(guest, "audio", "yes");
   await expect.poll(() => microphones(guest)).toEqual([...before, "ended"]);
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("音声なし");
+  await expect(voiceOf(host, "参加者E")).toContainText("音声なし");
   await unmute(guest).click();
   await expectHeard(host, guest);
 });
@@ -273,7 +274,7 @@ test("a microphone that never opens is given up and opened anew", async ({ perso
   const { host, guest } = await meet(person, { audio: "never" });
   await expect(notice(guest)).toContainText(nobodyHears);
   await answer(guest, "audio", "yes");
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("マイクON", { timeout: 20_000 });
+  await expect(voiceOf(host, "参加者E")).toContainText("マイクON", { timeout: 20_000 });
   await expectHeard(host, guest);
 });
 
@@ -295,7 +296,7 @@ test("a microphone that the system silences is announced until it is back", asyn
   await expectHeard(host, guest);
   await happensToMicrophone(guest, "mute");
   await expect(notice(guest)).toContainText(nobodyHears);
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("ミュート中");
+  await expect(voiceOf(host, "参加者E")).toContainText("ミュート中");
   await happensToMicrophone(guest, "unmute");
   await expectHeard(host, guest);
 });
@@ -317,7 +318,7 @@ test("a microphone that LiveKit loses in a complete reconnect is sent again", as
   await expect.poll(connections, { timeout: 30_000 }).toBeGreaterThan(before);
   await expect(guest.getByText("再接続しています")).toBeHidden({ timeout: 30_000 });
   await expect(notice(guest)).toContainText("あなたの声は誰にも届いていません");
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("音声なし");
+  await expect(voiceOf(host, "参加者E")).toContainText("音声なし");
   await answer(guest, "audio", "yes");
   await expectHeard(host, guest);
 });
@@ -344,7 +345,7 @@ test("whoever is muted on purpose is left alone", async ({ person }) => {
   await unmute(guest).click();
   await expectHeard(host, guest);
   await mute(guest).click();
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("ミュート中");
+  await expect(voiceOf(host, "参加者E")).toContainText("ミュート中");
   await quiet();
 });
 

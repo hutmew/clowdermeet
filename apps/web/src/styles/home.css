@@ -216,7 +216,9 @@
   border-top: 0;
 }
 
-.files > h2 + .notice {
+/* With its page, because the notice in a list without a heading has more weight in records.css. */
+.files > h2 + .notice,
+.home .files > h2 + .notice {
   margin: 14px 0 4px;
 }
 

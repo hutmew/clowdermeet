@@ -3,12 +3,11 @@ use std::rc::Rc;
 use clowdermeet_desktop::api::Api;
 use clowdermeet_desktop::backend::Online;
 use clowdermeet_desktop::options::{Options, USAGE};
-use clowdermeet_desktop::ui::lobby::Prefill;
 use clowdermeet_desktop::ui::outside::Outside;
-use clowdermeet_desktop::ui::{AppView, frame, menu, theme};
+use clowdermeet_desktop::ui::shared::Shared;
+use clowdermeet_desktop::ui::{self, Prefill, menu, theme};
 use gpui_kit::assets::Assets;
-use gpui_kit::prelude::*;
-use gpui_kit::{Bounds, WindowBounds, WindowOptions, WindowingRequest};
+use gpui_kit::{TaskExt as _, WindowingRequest};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
@@ -30,17 +29,18 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let background = options.background;
+    let equipment = options.equipment;
     let outside = match background {
-        true => Outside::in_background(),
-        false => Outside::of_this_mac(&options.server),
+        true => Outside::in_background(equipment, options.save_to),
+        false => Outside::of_this_mac(&options.server, equipment, options.save_to),
     };
     let backend = Rc::new(Online::new(
         runtime.handle().clone(),
         Api::new(options.server)?,
-        options.audio,
+        equipment,
     ));
-    let prefill = Prefill {
-        link: options.invite,
+    let start = Prefill {
+        link: options.invite.unwrap_or_default(),
         name: options.name,
         join_when_ready: options.join,
         ..Prefill::default()
@@ -55,29 +55,16 @@ fn main() -> anyhow::Result<()> {
         gpui_kit::init(cx);
         gpui_kit::component::set_locale("ja");
         theme::apply(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-        menu::set_up(cx);
-        let window = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                frame::first_size(),
-                cx,
-            ))),
-            window_min_size: Some(frame::least_size()),
-            show: !background,
-            focus: !background,
-            titlebar: Some(frame::titlebar("clowdermeet")),
-            ..Default::default()
-        };
-        gpui_kit::open_window(window, cx, |window, cx| {
-            let view = cx.new(|cx| AppView::new(backend, outside, prefill, window, cx));
-            cx.new(|_| frame::Frame::new(view))
+        cx.on_window_closed(|cx, _| {
+            // The call may be in the other one.
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
         })
-        .detach_and_log_err(cx);
-        if !background {
-            // A window behind other windows gets no frames, so nothing would be drawn.
-            cx.activate(true);
-        }
+        .detach();
+        menu::set_up(outside.clone(), cx);
+        let shared = Shared::new(backend, outside, cx);
+        ui::open(shared, start, cx).detach_and_log_err(cx);
     });
     Ok(())
 }

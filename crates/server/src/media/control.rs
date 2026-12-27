@@ -22,7 +22,7 @@ use clowdermeet_recorder::{
 };
 use tokio::sync::Notify;
 use tokio::task::JoinError;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use super::backends::{
     AudioRecorder, AudioRecording, MediaServer, Occupants, RoomEvent, VideoRecorder, VideoStatus,
@@ -172,6 +172,21 @@ struct Ended {
     videos: Vec<String>,
     video_lost: bool,
     interrupted: bool,
+}
+
+/// Says in the log how far a stop is. Each step can wait for the media server or for the disk, and when a stop has
+/// taken long only this tells which one it was.
+#[derive(Clone)]
+struct Progress {
+    id: RecordingId,
+    begun: Instant,
+}
+
+impl Progress {
+    fn say(&self, what: &str) {
+        let after_ms = self.begun.elapsed().as_millis() as u64;
+        info!(id = %self.id, after_ms, "stopping a recording: {what}");
+    }
 }
 
 impl Session {
@@ -882,8 +897,13 @@ impl Control {
 
     async fn finish(self: &Arc<Self>, room: &Arc<Room>, session: Session, interrupted: bool) {
         let ended_at = SystemTime::now().into();
+        let progress = Progress {
+            id: session.id.clone(),
+            begun: Instant::now(),
+        };
         room.set(RecordingState::Stopping);
         let _ = self.publish(room).await;
+        progress.say("the room was told");
 
         let mut jobs = session.dead_jobs;
         if let Some(job) = session.video.job() {
@@ -891,6 +911,7 @@ impl Control {
             if let Err(error) = self.video.stop(&job.id).await {
                 warn!(%error, "cannot stop the video");
             }
+            progress.say("the video was asked to end");
             jobs.push(WatchedJob {
                 job: job.clone(),
                 began: matches!(session.video, Video::Running(..)),
@@ -900,7 +921,17 @@ impl Control {
         let has_video = !(jobs.is_empty() && session.videos.is_empty());
         // Their own tasks, so that giving up on waiting does not interrupt them.
         let audio = tokio::spawn(session.audio.stop());
-        let mut video = tokio::spawn(self.clone().end_video_jobs(room.clone(), jobs));
+        let ending = self.clone().end_video_jobs(room.clone(), jobs);
+        let mut video = tokio::spawn({
+            let progress = progress.clone();
+            async move {
+                let jobs = ending.await;
+                if has_video {
+                    progress.say("the video has ended");
+                }
+                jobs
+            }
+        });
 
         let manifest = match tokio::time::timeout(self.timing.audio_stop, audio).await {
             Ok(Ok(Ok(manifest))) => Some(manifest),
@@ -917,6 +948,7 @@ impl Control {
                 None
             }
         };
+        progress.say("the audio has ended");
         let audio_incomplete = manifest.is_none();
         let ended = Ended {
             ended_at,
@@ -937,7 +969,8 @@ impl Control {
         }
 
         if let Ok(jobs) = tokio::time::timeout(self.timing.video_finish, &mut video).await {
-            return self.conclude(room, ended, jobs).await;
+            self.conclude(room, ended, jobs).await;
+            return progress.say("the room was told how it went");
         }
         // The video may still be recording, so the room stays at `stopping`. Counting one more
         // stop keeps a new recording from starting until this one is over.
@@ -947,6 +980,7 @@ impl Control {
         tokio::spawn(async move {
             let jobs = video.await;
             control.conclude(&room, ended, jobs).await;
+            progress.say("the room was told how it went");
             room.view().stops_done += 1;
         });
     }

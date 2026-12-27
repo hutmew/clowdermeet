@@ -3,10 +3,15 @@
 //! A hash takes some tens of milliseconds on purpose, on the same threads on which recordings are finished. So
 //! never more than two run at once: one for people whom the account knows, and one for everybody else, so that
 //! strangers cannot take both places.
+//!
+//! Only wrong passwords are counted. Whoever sends right ones without a break does not hold up the others, because
+//! everybody waits for a place with one request at a time. Against strangers who make up a new address for every
+//! request only a limit in front of the server helps, for each address that they come from.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use argon2::Argon2;
@@ -102,7 +107,7 @@ static NOBODYS: LazyLock<String> = LazyLock::new(|| hash(&Normalised(crate::stor
 /// Who waits for a place to hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// A browser that the account knows, or somebody with a link that sets the password.
+    /// A browser or an app that the account knows, or somebody with a link that sets the password.
     Known,
     Stranger,
 }
@@ -111,19 +116,86 @@ pub enum Place {
 #[derive(Debug, PartialEq, Eq)]
 pub struct TooMany;
 
-/// Whose failures are counted together: those of a browser that the account knows, or all others for an address.
+/// Whose failures are counted together, and whose requests wait for each other: those of a browser or an app that the
+/// account knows, or all others for an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Guesser([u8; 32]);
 
 impl Guesser {
-    pub fn new(browser_or_address: &str) -> Self {
-        Self(Sha256::digest(browser_or_address).into())
+    pub fn new(device_or_address: &str) -> Self {
+        Self(Sha256::digest(device_or_address).into())
+    }
+}
+
+/// Those who wait for one of the two places.
+struct Queue {
+    place: Arc<Semaphore>,
+    lines: Mutex<HashMap<Guesser, Line>>,
+}
+
+/// The requests of one guesser. Only the first of them waits for the place, and the others wait for that one.
+struct Line {
+    first: Arc<Semaphore>,
+    requests: usize,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self {
+            place: Arc::new(Semaphore::new(1)),
+            lines: Mutex::default(),
+        }
+    }
+
+    async fn wait(&self, guesser: Guesser) -> OwnedSemaphorePermit {
+        let (_leave, first) = self.line_up(guesser);
+        let _first = first.acquire().await.expect("nobody closes it");
+        let place = self.place.clone().acquire_owned().await;
+        place.expect("nobody closes it")
+    }
+
+    fn line_up(&self, guesser: Guesser) -> (Leave<'_>, Arc<Semaphore>) {
+        let mut lines = self.lines();
+        let line = lines.entry(guesser).or_insert_with(|| Line {
+            first: Arc::new(Semaphore::new(1)),
+            requests: 0,
+        });
+        line.requests += 1;
+        let leave = Leave {
+            queue: self,
+            guesser,
+        };
+        (leave, line.first.clone())
+    }
+
+    fn lines(&self) -> MutexGuard<'_, HashMap<Guesser, Line>> {
+        self.lines
+            .lock()
+            .expect("nothing panics while holding the lines")
+    }
+}
+
+/// Takes a request out of its line, also if nobody waits for it any more.
+struct Leave<'a> {
+    queue: &'a Queue,
+    guesser: Guesser,
+}
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        let mut lines = self.queue.lines();
+        if let Entry::Occupied(mut line) = lines.entry(self.guesser) {
+            line.get_mut().requests -= 1;
+            if line.get().requests == 0 {
+                line.remove();
+            }
+        }
     }
 }
 
 pub struct Passwords {
-    known: Arc<Semaphore>,
-    strangers: Arc<Semaphore>,
+    known: Queue,
+    strangers: Queue,
     patience: Duration,
     failures: Mutex<Failures>,
     hashes: AtomicUsize,
@@ -133,10 +205,9 @@ impl Passwords {
     /// `patience` is how long somebody waits for a place.
     pub(crate) fn new(patience: Duration) -> Self {
         LazyLock::force(&NOBODYS);
-        let place = || Arc::new(Semaphore::new(1));
         Self {
-            known: place(),
-            strangers: place(),
+            known: Queue::new(),
+            strangers: Queue::new(),
             patience,
             failures: Mutex::default(),
             hashes: AtomicUsize::new(0),
@@ -150,9 +221,13 @@ impl Passwords {
 
     /// Where a hash gets its place. Whoever takes the permit keeps others from it.
     pub fn place(&self, place: Place) -> Arc<Semaphore> {
+        self.queue(place).place.clone()
+    }
+
+    fn queue(&self, place: Place) -> &Queue {
         match place {
-            Place::Known => self.known.clone(),
-            Place::Stranger => self.strangers.clone(),
+            Place::Known => &self.known,
+            Place::Stranger => &self.strangers,
         }
     }
 
@@ -165,7 +240,7 @@ impl Passwords {
         password: Normalised,
         hash: Option<String>,
     ) -> Result<bool, TooMany> {
-        let permit = self.wait_for(place).await?;
+        let permit = self.wait_for(place, guesser).await?;
         if !self.failures().attempt(guesser, Instant::now()) {
             return Err(TooMany);
         }
@@ -181,8 +256,13 @@ impl Passwords {
         Ok(is_right)
     }
 
-    pub(crate) async fn hash(&self, place: Place, password: Normalised) -> Result<String, TooMany> {
-        let permit = self.wait_for(place).await?;
+    pub(crate) async fn hash(
+        &self,
+        place: Place,
+        guesser: Guesser,
+        password: Normalised,
+    ) -> Result<String, TooMany> {
+        let permit = self.wait_for(place, guesser).await?;
         Ok(self.run(permit, move || hash(&password)).await)
     }
 
@@ -190,15 +270,19 @@ impl Passwords {
         self.failures().0.remove(&guesser);
     }
 
-    fn failures(&self) -> std::sync::MutexGuard<'_, Failures> {
+    fn failures(&self) -> MutexGuard<'_, Failures> {
         self.failures
             .lock()
             .expect("nothing panics while holding the failures")
     }
 
-    async fn wait_for(&self, place: Place) -> Result<OwnedSemaphorePermit, TooMany> {
-        let permit = tokio::time::timeout(self.patience, self.place(place).acquire_owned()).await;
-        Ok(permit.map_err(|_| TooMany)?.expect("nobody closes it"))
+    async fn wait_for(
+        &self,
+        place: Place,
+        guesser: Guesser,
+    ) -> Result<OwnedSemaphorePermit, TooMany> {
+        let permit = tokio::time::timeout(self.patience, self.queue(place).wait(guesser)).await;
+        permit.map_err(|_| TooMany)
     }
 
     /// The place belongs to the work and not to whoever asked for it. Work that has begun cannot be ended, also
@@ -488,7 +572,8 @@ mod tests {
         let asking = {
             let passwords = passwords.clone();
             tokio::spawn(async move {
-                let permit = passwords.wait_for(Place::Stranger).await.unwrap();
+                let guesser = Guesser::new(EMAIL);
+                let permit = passwords.wait_for(Place::Stranger, guesser).await.unwrap();
                 let work = move || {
                     begin.send(()).unwrap();
                     finished.recv().unwrap();
@@ -501,22 +586,20 @@ mod tests {
         asking.abort();
         assert!(asking.await.unwrap_err().is_cancelled());
         let password = || typed("correct horse battery staple").unwrap();
+        let guesser = Guesser::new(EMAIL);
+        let hash = async |place| passwords.hash(place, guesser, password()).await;
         let asked = Instant::now();
-        assert_eq!(
-            passwords.hash(Place::Stranger, password()).await,
-            Err(TooMany)
-        );
+        assert_eq!(hash(Place::Stranger).await, Err(TooMany));
         assert!(asked.elapsed() >= Duration::from_millis(100));
         // The other place is free.
-        assert!(passwords.hash(Place::Known, password()).await.is_ok());
+        assert!(hash(Place::Known).await.is_ok());
         // Whoever did not get a place was not counted.
-        let guesser = Guesser::new(EMAIL);
         let check = passwords.check(Place::Stranger, guesser, password(), None);
         assert_eq!(check.await, Err(TooMany));
         assert!(passwords.failures().0.is_empty());
 
         finish.send(()).unwrap();
-        assert!(passwords.hash(Place::Stranger, password()).await.is_ok());
+        assert!(hash(Place::Stranger).await.is_ok());
     }
 
     #[tokio::test]
@@ -524,10 +607,12 @@ mod tests {
         let passwords = Arc::new(Passwords::new(Duration::from_secs(5)));
         let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let mut asking = Vec::new();
-        for _ in 0..50 {
+        let guesser = |n: usize| Guesser::new(&n.to_string());
+        for n in 0..50 {
             let (passwords, running, most) = (passwords.clone(), running.clone(), most.clone());
             asking.push(tokio::spawn(async move {
-                let permit = passwords.wait_for(Place::Stranger).await.unwrap();
+                let permit = passwords.wait_for(Place::Stranger, guesser(n));
+                let permit = permit.await.unwrap();
                 let work = move || {
                     most.fetch_max(running.fetch_add(1, Relaxed) + 1, Relaxed);
                     std::thread::sleep(Duration::from_millis(5));
@@ -540,8 +625,35 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
             asking.abort();
         }
-        let _last = passwords.wait_for(Place::Stranger).await.unwrap();
+        let last = passwords.wait_for(Place::Stranger, guesser(50));
+        let _last = last.await.unwrap();
         assert_eq!(running.load(Relaxed), 0);
         assert_eq!(most.load(Relaxed), 1);
+        assert!(passwords.strangers.lines().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_behind_more_than_one_request_of_somebody_else() {
+        for place in [Place::Known, Place::Stranger] {
+            let passwords = Passwords::new(Duration::from_secs(5));
+            let taken = passwords.place(place).acquire_owned().await.unwrap();
+            let served = Mutex::new(Vec::new());
+            let ask = async |who: &'static str| {
+                let permit = passwords.wait_for(place, Guesser::new(who)).await.unwrap();
+                served.lock().unwrap().push(who);
+                drop(permit);
+            };
+            let many = futures_util::future::join_all((0..20).map(|_| ask("busy")));
+            let begin = async {
+                tokio::task::yield_now().await;
+                assert_eq!(passwords.queue(place).lines().len(), 3);
+                drop(taken);
+            };
+            tokio::join!(many, ask("first"), ask("second"), begin);
+            let served = served.into_inner().unwrap();
+            assert_eq!(served.len(), 22);
+            assert_eq!(served[..3], ["busy", "first", "second"]);
+            assert!(passwords.queue(place).lines().is_empty());
+        }
     }
 }

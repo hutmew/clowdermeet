@@ -56,7 +56,7 @@ test("whoever asks waits, and comes in as they have chosen once they are let in"
   await expect(guest.getByText("参加にはホストの許可が必要です。")).toBeVisible();
   // Nor does it say that nothing is recorded, because it does not know.
   await expect(guest.getByText(/録画/)).toHaveCount(0);
-  await nameField(guest).fill("  ゲスト太郎 ");
+  await nameField(guest).fill("  参加者E ");
   await guest.getByText("機器の設定").click();
   const microphones = guest.getByRole("combobox", { name: "マイク" });
   const options = microphones.locator("option:not([disabled])");
@@ -68,19 +68,19 @@ test("whoever asks waits, and comes in as they have chosen once they are let in"
   await expect(waiting(guest)).toBeVisible();
   await expect(button(guest, "許可を待っています…")).toHaveAttribute("aria-disabled", "true");
   await expect(nameField(guest)).toHaveJSProperty("readOnly", true);
-  await expect(nameField(guest)).toHaveValue("ゲスト太郎");
+  await expect(nameField(guest)).toHaveValue("参加者E");
   // The devices still can be changed.
   await button(guest, "カメラをオン").click();
   await expectPlaying(guest, "カメラのプレビュー");
   await hasRequests(host, 1);
   expect(sent).toEqual([]);
 
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await answerRequest(host, "参加者E", "許可");
   await isIn(guest);
   expect(sent.length).toBeGreaterThan(0);
-  await expectPlaying(host, "ゲスト太郎の映像");
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("マイクON");
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("ゲスト");
+  await expectPlaying(host, "参加者Eの映像");
+  await expect(voiceOf(host, "参加者E")).toContainText("マイクON");
+  await expect(voiceOf(host, "参加者E")).toContainText("ゲスト");
   await button(guest, "機器の設定").click();
   await expect(guest.getByRole("combobox", { name: "マイク" })).toHaveValue(chosen);
   await hasRequests(host, 0);
@@ -93,8 +93,8 @@ test("whoever is let in during a recording reads that first, and decides", async
   await join(host, link, "司会");
   await chooseRecording(host, "音声のみ");
   const sent = mediaRequests(guest);
-  await ask(guest, link, "ゲスト太郎");
-  await ask(other, link, "ゲスト花子");
+  await ask(guest, link, "参加者E");
+  await ask(other, link, "参加者F");
   await expect(guest.getByText(/録画/)).toHaveCount(0);
   await hasRequests(host, 2);
   await openPeople(host);
@@ -124,8 +124,8 @@ test("the button says so if the recording ends before they come in, and nothing 
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
   await chooseRecording(host, "音声のみ");
-  await ask(guest, link, "ゲスト太郎");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await ask(guest, link, "参加者E");
+  await answerRequest(host, "参加者E", "許可");
   await expect(button(guest, "録画中の会議に参加")).toBeVisible();
   await chooseRecording(host, "録画を停止");
   await expect(button(guest, "参加する")).toBeVisible();
@@ -140,8 +140,8 @@ test("whoever is refused can ask again after a minute", async ({ person }) => {
   const guest = await person();
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
-  await ask(guest, link, "ゲスト太郎");
-  await answerRequest(host, "ゲスト太郎", "拒否");
+  await ask(guest, link, "参加者E");
+  await answerRequest(host, "参加者E", "拒否");
   await expect(guest.getByRole("alert")).toHaveText("参加は許可されませんでした。");
   const pause = button(guest, "1分後にもう一度リクエストできます");
   await expect(pause).toHaveAttribute("aria-disabled", "true");
@@ -154,7 +154,7 @@ test("whoever is refused can ask again after a minute", async ({ person }) => {
   await button(guest, "もう一度リクエスト").click();
   await expect(waiting(guest)).toBeVisible();
   await expect(guest.getByRole("alert")).toHaveCount(0);
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await answerRequest(host, "参加者E", "許可");
   await isIn(guest);
 });
 
@@ -162,7 +162,7 @@ test("a request that nobody answers says what else to do, and ends after an hour
   const host = await person("A");
   const guest = await person();
   const link = await createRoom(host, { guestEntry: "ask" });
-  await ask(guest, link, "ゲスト太郎");
+  await ask(guest, link, "参加者E");
   const late = guest.getByText("まだ返事がありません。急ぐときは、招待してくれた人に連絡してください。");
   await letTimePass(guest, 2);
   await guest.waitForTimeout(1500);
@@ -194,8 +194,8 @@ test("a hidden page asks at once when somebody looks at it again", async ({ pers
     const wait = window.setTimeout.bind(window);
     window.setTimeout = ((task: () => void, ms = 0) => wait(task, ms >= 3000 ? 3_600_000 : ms)) as typeof setTimeout;
   });
-  await ask(guest, link, "ゲスト太郎");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await ask(guest, link, "参加者E");
+  await answerRequest(host, "参加者E", "許可");
   await guest.waitForTimeout(4000);
   await expect(waiting(guest)).toBeVisible();
   await guest.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -211,7 +211,7 @@ test("too many who wait are told so, and nobody asks by themselves", async ({ pe
     expect((await guest.request.post(requests, { data: { display_name: `だれか${i}` } })).status()).toBe(200);
   }
   await guest.goto(link);
-  await nameField(guest).fill("ゲスト太郎");
+  await nameField(guest).fill("参加者E");
   await button(guest, "参加をリクエスト").click();
   const full = guest.getByRole("alert").filter({
     hasText: "参加のリクエストが多いため、今は受け付けられません。少し待ってから、もう一度お試しください。",
@@ -234,7 +234,7 @@ test("a reload goes on waiting with the same request, name and devices", async (
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
   await openPeople(host);
-  await ask(guest, link, "ゲスト太郎");
+  await ask(guest, link, "参加者E");
   await button(guest, "カメラをオン").click();
   await button(guest, "マイクをオフ").click();
   await hasRequests(host, 1);
@@ -243,16 +243,16 @@ test("a reload goes on waiting with the same request, name and devices", async (
 
   await guest.reload();
   await expect(waiting(guest)).toBeVisible();
-  await expect(nameField(guest)).toHaveValue("ゲスト太郎");
+  await expect(nameField(guest)).toHaveValue("参加者E");
   await expect(button(guest, "カメラをオフ")).toBeVisible();
   await expect(button(guest, "マイクをオン")).toBeVisible();
   await guest.waitForTimeout(3500);
   expect(await requests()).toEqual(before);
 
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await answerRequest(host, "参加者E", "許可");
   await isIn(guest);
-  await expect(voiceOf(host, "ゲスト太郎")).toContainText("音声なし");
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await expect(voiceOf(host, "参加者E")).toContainText("音声なし");
+  await expectPlaying(host, "参加者Eの映像");
   // And coming back into the call needs nobody.
   await guest.reload();
   await isIn(guest);
@@ -265,7 +265,7 @@ test("of a tab and its copy the first to join is in, and the other can ask again
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
   await openPeople(host);
-  await ask(guest, link, "ゲスト太郎");
+  await ask(guest, link, "参加者E");
   // Opened by the page itself, a tab gets a copy of its sessionStorage, as a duplicated one does.
   const opened = guest.waitForEvent("popup");
   await guest.evaluate((url) => void window.open(url), link);
@@ -274,7 +274,7 @@ test("of a tab and its copy the first to join is in, and the other can ask again
   await copy.waitForTimeout(3500);
   await hasRequests(host, 1);
 
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await answerRequest(host, "参加者E", "許可");
   const ended = "リクエストの期限が切れました。もう一度リクエストしてください。";
   const states = async () =>
     (await Promise.all([guest, copy].map(async (page) => {
@@ -293,7 +293,7 @@ test("a request that is taken back is gone at once", async ({ person }) => {
   const guest = await person();
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
-  await ask(guest, link, "ゲスト太郎");
+  await ask(guest, link, "参加者E");
   await hasRequests(host, 1);
   await button(guest, "やめる").click();
   await expect(button(guest, "参加をリクエスト")).toBeVisible();
@@ -311,7 +311,7 @@ test("without a server the page goes on waiting, and after some minutes the requ
   const host = await person("A");
   const guest = await person();
   const link = await createRoom(host, { guestEntry: "ask" });
-  await ask(guest, link, "ゲスト太郎");
+  await ask(guest, link, "参加者E");
   const offline = guest.getByRole("alert").filter({
     hasText: "サーバーに接続できません。自動でもう一度試します。リクエストは2分ほど残ります。",
   });
@@ -337,7 +337,7 @@ test("whoever waits follows what the host makes of guest entry", async ({ person
   const guest = await person();
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
-  await ask(guest, link, "ゲスト太郎");
+  await ask(guest, link, "参加者E");
   const room = mock.lastRoomId;
 
   await setGuestEntry(host, room, "closed");
@@ -347,7 +347,7 @@ test("whoever waits follows what the host makes of guest entry", async ({ person
 
   await setGuestEntry(host, room, "ask");
   await expect(button(guest, "参加をリクエスト")).toBeVisible();
-  await expect(nameField(guest)).toHaveValue("ゲスト太郎");
+  await expect(nameField(guest)).toHaveValue("参加者E");
   await button(guest, "参加をリクエスト").click();
   await expect(waiting(guest)).toBeVisible();
   await setGuestEntry(host, room, "open");
@@ -358,7 +358,7 @@ test("a new link ends the waiting", async ({ person, mock }) => {
   const host = await person("A");
   const guest = await person();
   const link = await createRoom(host, { guestEntry: "ask" });
-  await ask(guest, link, "ゲスト太郎");
+  await ask(guest, link, "参加者E");
   expect((await host.request.post(`/api/rooms/${mock.lastRoomId}/invite`)).status()).toBe(200);
   await expect(guest.getByRole("heading", { name: "この招待リンクは使えません" })).toBeVisible();
   await guest.reload();
@@ -402,15 +402,15 @@ test("logging in before asking changes the role and the button, and keeps the re
 
   // A name that somebody has typed stays, and an account that is not invited is a guest like before.
   await second.goto(link);
-  await nameField(second).fill("ゲスト花子");
+  await nameField(second).fill("参加者F");
   await button(second, "ログイン").click();
   await fillLogin(second, "D");
   await expect(second.getByText(`${nameOf("D")}さんでログイン中`)).toBeVisible();
   await expect(role(second, "ゲスト")).toBeVisible();
-  await expect(nameField(second)).toHaveValue("ゲスト花子");
+  await expect(nameField(second)).toHaveValue("参加者F");
   await button(second, "参加をリクエスト").click();
   await openPeople(first);
-  const request = first.getByRole("listitem").filter({ hasText: "ゲスト花子" });
+  const request = first.getByRole("listitem").filter({ hasText: "参加者F" });
   await expect(request).toContainText(`ログイン中のアカウント：${nameOf("D")}`);
   await button(second, "別のアカウントでログイン").click();
   await expect(second.getByRole("dialog").getByLabel("メールアドレス")).toBeVisible();
@@ -462,7 +462,7 @@ test("a door that closes between looking and pressing is told by the page", asyn
   const guest = await person();
   const link = await createRoom(host);
   await guest.goto(link);
-  await nameField(guest).fill("ゲスト太郎");
+  await nameField(guest).fill("参加者E");
   await setGuestEntry(host, mock.lastRoomId, "ask");
   await button(guest, "参加する").click();
   await expect(button(guest, "参加をリクエスト")).toBeVisible({ timeout: 2000 });
@@ -479,8 +479,8 @@ test("a call server that does not answer costs nobody what they were given", asy
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
   mock.livekitUrl = `ws://127.0.0.1:${DEAD_PORT}`;
-  await ask(guest, link, "ゲスト太郎");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await ask(guest, link, "参加者E");
+  await answerRequest(host, "参加者E", "許可");
   const problem = guest.getByRole("alert").filter({ hasText: "通話サーバーに接続できません。" });
   await expect(problem).toBeVisible({ timeout: 30_000 });
   await button(guest, "参加する").click();
@@ -500,8 +500,8 @@ test("whoever reloads instead comes in without asking again, too", async ({ pers
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
   mock.livekitUrl = `ws://127.0.0.1:${DEAD_PORT}`;
-  await ask(guest, link, "ゲスト太郎");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await ask(guest, link, "参加者E");
+  await answerRequest(host, "参加者E", "許可");
   await expect(guest.getByRole("alert").filter({ hasText: "通話サーバーに接続できません。" })).toBeVisible({ timeout: 30_000 });
   mock.livekitUrl = LIVEKIT_URL;
   await guest.reload();
@@ -518,8 +518,8 @@ for (const way of ["press", "reload"] as const) {
     const link = await createRoom(host, { guestEntry: "ask" });
     await join(host, link, "司会");
     mock.livekitUrl = `ws://127.0.0.1:${DEAD_PORT}`;
-    await ask(guest, link, "ゲスト太郎");
-    await answerRequest(host, "ゲスト太郎", "許可");
+    await ask(guest, link, "参加者E");
+    await answerRequest(host, "参加者E", "許可");
     await expect(guest.getByRole("alert").filter({ hasText: "通話サーバーに接続できません。" })).toBeVisible({ timeout: 30_000 });
     await button(guest, "マイクをオフ").click();
     // Nobody tells the page any more, so it does not claim to know.
@@ -531,7 +531,7 @@ for (const way of ["press", "reload"] as const) {
     if (way === "press") await button(guest, "参加する").click();
     else await guest.reload();
     await expect(recorded(guest)).toBeVisible();
-    await expect(nameField(guest)).toHaveValue("ゲスト太郎");
+    await expect(nameField(guest)).toHaveValue("参加者E");
     await expect(button(guest, "マイクをオン")).toBeVisible();
     // Longer than it takes to ask again.
     await guest.waitForTimeout(4500);
@@ -554,7 +554,7 @@ test("a recording that begins between looking and pressing is told by the page",
   const link = await createRoom(host);
   await join(host, link, "司会");
   await guest.goto(link);
-  await nameField(guest).fill("ゲスト太郎");
+  await nameField(guest).fill("参加者E");
   await expect(guest.getByText("現在、録画はしていません。")).toBeVisible();
   await guest.route("**/api/invites/*", (route) => route.abort());
   await chooseRecording(host, "音声のみ");
@@ -592,8 +592,8 @@ test("after leaving they have to ask again, after a reload or a lost connection 
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
   mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
-  await ask(guest, link, "ゲスト太郎");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await ask(guest, link, "参加者E");
+  await answerRequest(host, "参加者E", "許可");
   await isIn(guest);
   await guest.reload();
   await isIn(guest);
@@ -620,7 +620,7 @@ for (const [entry, what] of [
     const link = await createRoom(host);
     await join(host, link, "司会");
     await openPeople(host);
-    await join(guest, link, "ゲスト太郎");
+    await join(guest, link, "参加者E");
     await setGuestEntry(host, mock.lastRoomId, entry);
     // The page thinks that it was only a moment.
     await guest.goto("about:blank");

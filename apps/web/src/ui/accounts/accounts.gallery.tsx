@@ -3,7 +3,7 @@ import { samples } from "../../gallery/samples";
 import type { ManagedAccount } from "../../generated/protocol";
 import { accountsText } from "../../logic/messages";
 import { account, longName } from "../meeting/sample";
-import { AccountsView, type AccountForm } from "./AccountsView";
+import { AccountsView, type AccountForm, type Loss } from "./AccountsView";
 
 const { people } = samples;
 
@@ -35,7 +35,18 @@ const form = (more: Partial<AccountForm> = {}): AccountForm => ({
   ...more,
 });
 
-const accounts = (more: Partial<Parameters<typeof AccountsView>[0]> = {}) => (
+type Props = Parameters<typeof AccountsView>[0];
+
+const asked = (about: Loss): Props["question"] => ({
+  about,
+  name: people.B,
+  busy: false,
+  problem: null,
+  onConfirm: nothing,
+  onCancel: nothing,
+});
+
+const accounts = (more: Partial<Props> = {}) => (
   <AccountsView
     account={account({ isAdmin: true })}
     ownId="A"
@@ -50,7 +61,7 @@ const accounts = (more: Partial<Parameters<typeof AccountsView>[0]> = {}) => (
     onStop={nothing}
     onResume={nothing}
     edit={null}
-    stop={null}
+    question={null}
     {...more}
   />
 );
@@ -70,10 +81,8 @@ export const views: GalleryViews = {
     node: accounts({ edit: { ...form({ email: "b@example.com", name: people.B }), onCancel: nothing } }),
     addition: true,
   },
-  "accounts-stop": {
-    node: accounts({ stop: { name: people.B, busy: false, problem: null, onConfirm: nothing, onCancel: nothing } }),
-    addition: true,
-  },
+  "accounts-stop": { node: accounts({ question: asked("stop") }), addition: true },
+  "accounts-new-link": { node: accounts({ question: asked("link") }), addition: true },
   "accounts-error": {
     node: accounts({ create: form({ email: "b@example.com", name: people.F, problem: accountsText.taken }) }),
     addition: true,

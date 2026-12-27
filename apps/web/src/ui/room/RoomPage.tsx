@@ -130,7 +130,8 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
     const failure = await session.setCamera(on);
     setCameraProblem(failure);
     if (failure === "denied") sayRefused();
-    if (!failure) remember({ camera: on });
+    // Or the person has changed their mind while it opened.
+    if (!failure && session.getSnapshot().cameraOn === on) remember({ camera: on });
   }
 
   function setMicrophone(on: boolean) {

@@ -14,13 +14,15 @@ const program =
 
 export type RealAccount = { email: string; name: string; password: string };
 
-const run = randomBytes(4).toString("hex");
 /** What to fill in for an account that nobody has yet. */
-export const newAccount = (name: string): RealAccount => ({
-  email: `${name.toLowerCase().replace(/[^a-z]/g, "")}-${run}@example.com`,
-  name: `${name}-${run}`,
-  password: randomBytes(16).toString("hex"),
-});
+export function newAccount(name: string): RealAccount {
+  const own = randomBytes(4).toString("hex");
+  return {
+    email: `${name.toLowerCase().replace(/[^a-z]/g, "")}-${own}@example.com`,
+    name: `${name}-${own}`,
+    password: randomBytes(16).toString("hex"),
+  };
+}
 
 /** The address of the page that sets the password of an administrator. */
 export async function adminLink(email: string): Promise<string> {

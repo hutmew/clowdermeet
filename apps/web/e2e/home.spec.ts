@@ -92,7 +92,7 @@ test("the meeting used last is on top, and the rest is there with a press", asyn
   await expect(link(page, "会議1に参加する")).toBeFocused();
 
   // Used by somebody, and not by the one who looks.
-  await join(await person(), first, "ゲスト太郎");
+  await join(await person(), first, "参加者E");
   await expect(titles.first()).toHaveText("会議1", { timeout: 15_000 });
 });
 
@@ -136,12 +136,12 @@ test("a call and those who ask to come in appear by themselves, and lead to the 
   await join(await person("B"), url, "相方");
   const guest = await person();
   const requests = url.replace("/join/", "/api/invites/") + "/requests";
-  expect((await guest.request.post(requests, { data: { display_name: "ゲスト太郎" } })).status()).toBe(200);
+  expect((await guest.request.post(requests, { data: { display_name: "参加者E" } })).status()).toBe(200);
   await expect(row(host, "テスト放送").getByText("通話中 1人")).toBeVisible({ timeout: 15_000 });
   await expect(row(host, "テスト放送").getByText("リクエスト 1件")).toBeVisible();
   await expect(row(host, "テスト放送")).toContainText("参加のリクエストには、参加すると答えられます。");
   // It is not for the page to say who that is.
-  await expect(host.getByText("ゲスト太郎")).toHaveCount(0);
+  await expect(host.getByText("参加者E")).toHaveCount(0);
 
   await link(host, "テスト放送に参加する").click();
   await expect(heading(host, "テスト放送")).toBeVisible();
@@ -444,8 +444,10 @@ test("somebody who is no longer a co-host loses the page with the next change", 
   const coHost = await person("B");
   for (const who of [host, coHost]) await who.goto(page);
   await expect(heading(coHost, "テスト放送")).toBeVisible();
+  // Listening from before the change on. The answer may be there as soon as the box is.
+  const answer = host.waitForResponse((response) => response.url().includes("/invited/") && response.ok());
   await coHostBox(host, "B").uncheck();
-  await host.waitForResponse((response) => response.url().includes("/invited/") && response.ok()).catch(() => {});
+  await answer;
   await radio(coHost, "拒否").click();
   await expect(heading(coHost, "このページは表示できません")).toBeVisible();
 });

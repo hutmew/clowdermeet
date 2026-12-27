@@ -2,7 +2,10 @@
 //!
 //! A login is a secret that a browser has in a cookie and the desktop app sends in a header. All rights in all
 //! meetings of the account come from it. The other cookie only marks a browser in which somebody has logged in
-//! before, see `passwords.rs`.
+//! before, see `passwords.rs`. The app has such a mark too, and sends it in the body.
+//!
+//! Browsers and apps have routes of their own for whatever gives them a login, because one gets it as a cookie that
+//! scripts cannot read, and the other in the body.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,21 +18,22 @@ use axum::response::{AppendHeaders, IntoResponse};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use clowdermeet_protocol::{
-    Account, AccountId, AccountList, AppLoginApproval, AppLoginCode, AppLoginRequest,
-    AppLoginResponse, AppLoginTokenRequest, AppLoginVerifier, ChangePasswordRequest,
-    CreateAccountRequest, CreateAccountResponse, ErrorCode, LoginId, LoginKind, LoginList,
-    LoginRequest, LoginToken, ManagedAccount, Password, PasswordLink, PasswordLinkInfo,
-    PasswordLinkRequest, PasswordLinkToken, PeopleList, SetPasswordRequest, UpdateAccountRequest,
-    UpdateOwnAccountRequest, WebAddress,
+    Account, AccountId, AccountList, AppChangePasswordRequest, AppLoginApproval, AppLoginCode,
+    AppLoginRequest, AppLoginResponse, AppLoginTokenRequest, AppLoginVerifier,
+    AppPasswordLoginRequest, ChangePasswordRequest, CreateAccountRequest, CreateAccountResponse,
+    DeviceMark, ErrorCode, LoginId, LoginKind, LoginList, LoginRequest, LoginToken, ManagedAccount,
+    Password, PasswordLink, PasswordLinkInfo, PasswordLinkRequest, PasswordLinkToken, PeopleList,
+    SetPasswordRequest, UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
 };
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::http::{
-    Administrator, Credentials, Failure, InBrowser, LoggedIn, Path, body, cookie, cookie_name, text,
+    Administrator, Credentials, Failure, InApp, InBrowser, LoggedIn, Path, body, cookie,
+    cookie_name, login_in_cookie, login_in_header, outside_of_pages, text,
 };
 use crate::passwords::{Guesser, Normalised, Place, TooMany, normalise};
-use crate::store::{AccountRefusal, BrowserToken, Device, Entered, PasswordRefusal, new_token};
+use crate::store::{AccountRefusal, Device, Entered, PasswordRefusal, new_token};
 use crate::{App, Config};
 
 /// Characters of Unicode, after `trim`. The contract tells the clients too.
@@ -62,6 +66,10 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/web-address", get(web_address))
         .route("/api/app-logins", post(approve_app))
         .route("/api/app-logins/token", post(log_in_app))
+        .route(
+            "/api/app-logins/password",
+            post(log_in_app_by_password).put(change_password_in_app),
+        )
         .route("/api/people", get(people))
 }
 
@@ -211,8 +219,18 @@ fn this_browser(app: &App, headers: &HeaderMap) -> Device {
     Device {
         kind: LoginKind::Browser,
         label: label(headers),
-        replaces: cookie(headers, &cookie_name(&app.config, "login")).map(LoginToken),
-        browser: cookie(headers, &cookie_name(&app.config, "browser")).map(BrowserToken),
+        replaces: login_in_cookie(&app.config, headers),
+        browser: cookie(headers, &cookie_name(&app.config, "browser")).map(DeviceMark),
+    }
+}
+
+/// The same for the desktop app. It has no cookies, so its mark comes in the body.
+fn this_app(headers: &HeaderMap, mark: Option<DeviceMark>) -> Device {
+    Device {
+        kind: LoginKind::App,
+        label: APP_LABEL.to_owned(),
+        replaces: login_in_header(headers),
+        browser: mark,
     }
 }
 
@@ -230,23 +248,25 @@ fn set_cookie(config: &Config, name: &str, value: &str, age: Duration) -> Header
 fn welcome(app: &App, entered: Entered) -> impl IntoResponse + use<> {
     // Calls that run under the login which this one replaces get a new role.
     app.roles_changed.notify_one();
-    let mut cookies = vec![set_cookie(
-        &app.config,
-        "login",
-        &entered.login.0,
-        LOGIN_COOKIE_AGE,
-    )];
-    if let Some(browser) = &entered.browser {
-        let cookie = set_cookie(&app.config, "browser", &browser.0, BROWSER_COOKIE_AGE);
-        cookies.push(cookie);
-    }
-    let cookies = cookies
-        .into_iter()
-        .map(|cookie| (header::SET_COOKIE, cookie));
-    (
-        AppendHeaders(cookies.collect::<Vec<_>>()),
-        Json(entered.account),
-    )
+    let cookies = [
+        ("login", &entered.login.0, LOGIN_COOKIE_AGE),
+        ("browser", &entered.browser.0, BROWSER_COOKIE_AGE),
+    ];
+    let cookies = cookies.map(|(name, value, age)| {
+        let cookie = set_cookie(&app.config, name, value, age);
+        (header::SET_COOKIE, cookie)
+    });
+    (AppendHeaders(cookies), Json(entered.account))
+}
+
+/// The same for the desktop app, which gets everything in the body.
+fn welcome_app(app: &App, entered: Entered) -> Json<AppLoginResponse> {
+    app.roles_changed.notify_one();
+    Json(AppLoginResponse {
+        login_token: entered.login,
+        account: entered.account,
+        mark: entered.browser,
+    })
 }
 
 /// The account that has this password, and the hash with which it was compared. Every wrong one is counted.
@@ -254,16 +274,16 @@ async fn check_password(
     app: &App,
     email: &str,
     password: &Password,
-    browser: Option<&BrowserToken>,
+    mark: Option<&DeviceMark>,
 ) -> Result<(AccountId, String), Failure> {
     let password = normalise(password).ok_or_else(login_failed)?;
     let found = match address(email) {
-        Some(email) => app.store.password_check(&email, browser).await?,
+        Some(email) => app.store.password_check(&email, mark).await?,
         None => None,
     };
-    let known = found.as_ref().filter(|found| found.is_known_browser);
-    let (place, guesser) = match (known, browser) {
-        (Some(found), Some(browser)) => (Place::Known, of_browser(browser, &found.account)),
+    let known = found.as_ref().filter(|found| found.is_known_device);
+    let (place, guesser) = match (known, mark) {
+        (Some(found), Some(mark)) => (Place::Known, of_device(mark, &found.account)),
         _ => (Place::Stranger, of_address(email)),
     };
     let hash = found.as_ref().and_then(|found| found.password_hash.clone());
@@ -279,8 +299,8 @@ async fn check_password(
 }
 
 /// Of the account too: whoever gets into one account must not clear the count for another one that way.
-fn of_browser(browser: &BrowserToken, account: &AccountId) -> Guesser {
-    Guesser::new(&format!("{} {account}", browser.0))
+fn of_device(mark: &DeviceMark, account: &AccountId) -> Guesser {
+    Guesser::new(&format!("{} {account}", mark.0))
 }
 
 fn of_address(typed: &str) -> Guesser {
@@ -300,6 +320,19 @@ fn new_password(password: &Password, email: &str, name: &str) -> Result<Normalis
     Ok(password)
 }
 
+/// Logs the device in for whoever knows the password.
+async fn enter_with_password(
+    app: &App,
+    email: &str,
+    password: &Password,
+    device: &Device,
+) -> Result<Entered, Failure> {
+    let (account, verified) = check_password(app, email, password, device.browser.as_ref()).await?;
+    let ttl = app.config.login_ttl;
+    let entered = app.store.log_in(&account, &verified, device, ttl).await?;
+    entered.ok_or_else(login_failed)
+}
+
 async fn log_in(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -307,11 +340,24 @@ async fn log_in(
 ) -> Result<impl IntoResponse, Failure> {
     let LoginRequest { email, password } = body(request)?;
     let device = this_browser(&app, &headers);
-    let (account, verified) =
-        check_password(&app, &email, &password, device.browser.as_ref()).await?;
-    let ttl = app.config.login_ttl;
-    let entered = app.store.log_in(&account, &verified, &device, ttl).await?;
-    Ok(welcome(&app, entered.ok_or_else(login_failed)?))
+    let entered = enter_with_password(&app, &email, &password, &device).await?;
+    Ok(welcome(&app, entered))
+}
+
+async fn log_in_app_by_password(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    request: Result<Json<AppPasswordLoginRequest>, JsonRejection>,
+) -> Result<Json<AppLoginResponse>, Failure> {
+    outside_of_pages(&app.config, &headers)?;
+    let AppPasswordLoginRequest {
+        email,
+        password,
+        mark,
+    } = body(request)?;
+    let device = this_app(&headers, mark);
+    let entered = enter_with_password(&app, &email, &password, &device).await?;
+    Ok(welcome_app(&app, entered))
 }
 
 async fn log_out(
@@ -345,7 +391,33 @@ async fn rename_oneself(
     }))
 }
 
-/// Asks for the present password too, or an open browser would be enough to take the account.
+/// Asks for the present password too. Otherwise an open browser or the stolen login of an app would be enough to take
+/// the account.
+async fn replace_password(
+    app: &App,
+    who: &LoggedIn,
+    current: &Password,
+    new: &Password,
+    device: &Device,
+) -> Result<Entered, Failure> {
+    let (email, name) = (&who.account.email, &who.account.display_name);
+    let (_, verified) = check_password(app, email, current, device.browser.as_ref()).await?;
+    let new = new_password(new, email, name)?;
+    let hash = app
+        .passwords
+        .hash(Place::Known, of_address(email), new)
+        .await?;
+    let ttl = app.config.login_ttl;
+    let changed = app
+        .store
+        .change_password(&who.login, &verified, &hash, device, ttl)
+        .await?;
+    changed.map_err(|refusal| match refusal {
+        PasswordRefusal::LoginEnded => Failure::no_login(),
+        PasswordRefusal::OutOfDate => login_failed(),
+    })
+}
+
 async fn change_password(
     State(app): State<Arc<App>>,
     InBrowser(who): InBrowser,
@@ -353,21 +425,21 @@ async fn change_password(
     request: Result<Json<ChangePasswordRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, Failure> {
     let ChangePasswordRequest { current, new } = body(request)?;
-    let (email, name) = (&who.account.email, &who.account.display_name);
     let device = this_browser(&app, &headers);
-    let (_, verified) = check_password(&app, email, &current, device.browser.as_ref()).await?;
-    let new = new_password(&new, email, name)?;
-    let hash = app.passwords.hash(Place::Known, new).await?;
-    let ttl = app.config.login_ttl;
-    let changed = app
-        .store
-        .change_password(&who.login, &verified, &hash, &device, ttl)
-        .await?;
-    let entered = changed.map_err(|refusal| match refusal {
-        PasswordRefusal::LoginEnded => Failure::no_login(),
-        PasswordRefusal::OutOfDate => login_failed(),
-    })?;
+    let entered = replace_password(&app, &who, &current, &new, &device).await?;
     Ok(welcome(&app, entered))
+}
+
+async fn change_password_in_app(
+    State(app): State<Arc<App>>,
+    InApp(who): InApp,
+    headers: HeaderMap,
+    request: Result<Json<AppChangePasswordRequest>, JsonRejection>,
+) -> Result<Json<AppLoginResponse>, Failure> {
+    let AppChangePasswordRequest { current, new, mark } = body(request)?;
+    let device = this_app(&headers, mark);
+    let entered = replace_password(&app, &who, &current, &new, &device).await?;
+    Ok(welcome_app(&app, entered))
 }
 
 async fn logins(State(app): State<Arc<App>>, who: LoggedIn) -> Result<Json<LoginList>, Failure> {
@@ -420,7 +492,10 @@ async fn use_password_link(
     let link = app.store.password_link(&token).await?;
     let link = link.ok_or_else(link_is_over)?;
     let password = new_password(&password, &link.email, &link.display_name)?;
-    let hash = app.passwords.hash(Place::Known, password).await?;
+    let hash = app
+        .passwords
+        .hash(Place::Known, of_address(&link.email), password)
+        .await?;
     let device = this_browser(&app, &headers);
     let ttl = app.config.login_ttl;
     let entered = app
@@ -430,10 +505,8 @@ async fn use_password_link(
     let entered = entered.ok_or_else(link_is_over)?;
     // Wrong ones from before say nothing about the new password.
     app.passwords.forgive(of_address(&entered.account.email));
-    if let Some(browser) = &entered.browser {
-        app.passwords
-            .forgive(of_browser(browser, &entered.account.id));
-    }
+    app.passwords
+        .forgive(of_device(&entered.browser, &entered.account.id));
     Ok(welcome(&app, entered))
 }
 
@@ -499,10 +572,21 @@ async fn update_account(
 
 async fn make_password_link(
     State(app): State<Arc<App>>,
-    _: Administrator,
+    Administrator(who): Administrator,
     Path(account): Path<String>,
 ) -> Result<Json<PasswordLink>, Failure> {
-    let token = app.store.make_password_link(&AccountId(account)).await??;
+    let account = AccountId(account);
+    if account == who.account.id {
+        // Otherwise an open browser or the stolen login of an app would be enough to set a new password without
+        // knowing the present one.
+        return Err(Failure::new(
+            ErrorCode::Conflict,
+            "nobody can make a password link for their own account",
+        ));
+    }
+    let token = app.store.make_password_link(&account).await??;
+    // Its logins have ended.
+    app.roles_changed.notify_one();
     Ok(Json(password_link(&app, &token)))
 }
 
@@ -585,25 +669,21 @@ async fn approve_app(
 
 async fn log_in_app(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     request: Result<Json<AppLoginTokenRequest>, JsonRejection>,
 ) -> Result<Json<AppLoginResponse>, Failure> {
-    let AppLoginTokenRequest { code, verifier } = body(request)?;
+    let AppLoginTokenRequest {
+        code,
+        verifier,
+        mark,
+    } = body(request)?;
     let refused = || Failure::new(ErrorCode::NotFound, "this code does not work");
     let approved_by = app.app_codes.take(&code, &verifier, Instant::now());
     let approved_by = approved_by.ok_or_else(refused)?;
-    let device = Device {
-        kind: LoginKind::App,
-        label: APP_LABEL.to_owned(),
-        replaces: None,
-        browser: None,
-    };
+    let device = this_app(&headers, mark);
     let ttl = app.config.login_ttl;
     let entered = app.store.log_in_app(&approved_by, &device, ttl).await?;
-    let entered = entered.ok_or_else(refused)?;
-    Ok(Json(AppLoginResponse {
-        login_token: entered.login,
-        account: entered.account,
-    }))
+    Ok(welcome_app(&app, entered.ok_or_else(refused)?))
 }
 
 #[cfg(test)]

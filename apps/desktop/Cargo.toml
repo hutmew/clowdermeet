@@ -16,6 +16,8 @@ driver = ["gpui-kit/driver"]
 clowdermeet-protocol.workspace = true
 anyhow.workspace = true
 block2 = "0.6.2"
+# The queues that macOS calls back on, for the pictures of the camera and the bytes of a recording.
+dispatch2 = "0.3.1"
 futures-util.workspace = true
 gpui-kit.workspace = true
 httpdate = "1.0.3"
@@ -23,13 +25,36 @@ livekit.workspace = true
 # Only to tell errors apart. Has to be the version that livekit uses.
 livekit-signaling = { version = "0.4.3", default-features = false }
 objc2 = "0.6.4"
-# For the number on the icon in the Dock. NSApplication is only there together with NSResponder.
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
-objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
+# For the number on the icon in the Dock, and the system's field for passwords.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols",
+    "NSActionCell", "NSAppearance", "NSApplication", "NSAttributedString", "NSCell", "NSColor",
+    "NSColorSpace", "NSControl", "NSDockTile", "NSDragging", "NSEvent", "NSFont",
+    "NSFontDescriptor", "NSGraphics", "NSImage", "NSLayoutManager", "NSMenu", "NSMenuItem",
+    "NSPanel", "NSParagraphStyle", "NSPasteboard", "NSResponder", "NSRunningApplication",
+    "NSScreen", "NSSecureTextField", "NSSpellChecker", "NSText", "NSTextCheckingClient",
+    "NSTextContainer", "NSTextField", "NSTextFieldCell", "NSTextInputClient", "NSTextInputContext",
+    "NSTextStorage", "NSTextView", "NSTouch", "NSUserInterfaceItemIdentification",
+    "NSUserInterfaceValidation", "NSView", "NSWindow", "objc2-core-foundation",
+] }
+# For the camera, the level of the microphone and playing recordings.
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "dispatch2", "AVAsset", "AVAssetResourceLoader", "AVAssetTrack",
+    "AVAsynchronousKeyValueLoading", "AVAudioMix", "AVAudioProcessingSettings",
+    "AVCaptureAudioDataOutput", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutput",
+    "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput",
+    "AVError", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput",
+    "AVPlayerItemTrack", "AVTime", "AVVideoSettings", "objc2-core-foundation", "objc2-core-media",
+    "objc2-core-video", "objc2-media-toolbox",
+] }
+objc2-core-audio = "0.3.2"
+objc2-core-audio-types = "0.3.2"
 # The same version and buffer types that gpui draws from.
 objc2-core-foundation = "0.3.2"
+objc2-core-media = "0.3.2"
 objc2-core-video = "0.3.2"
 objc2-foundation = "0.3.2"
+objc2-media-toolbox = "0.3.2"
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -46,3 +71,4 @@ axum.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 hound.workspace = true
 objc2-app-kit = "0.3.2"
+tokio = { workspace = true, features = ["test-util"] }

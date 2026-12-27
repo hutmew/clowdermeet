@@ -1,6 +1,6 @@
-// Half an hour with three people and video: scripts/e2e.sh long
+// Half an hour with three people and their cameras, one of them in the app: scripts/e2e.sh long
 import assert from "node:assert/strict";
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { round, say, talkIsRight, videoIsRight } from "./lib/finished.ts";
@@ -86,9 +86,16 @@ describe(`${minutes} minutes with three people and video`, () => {
 
     const asked = Date.now();
     await host.stopRecording();
-    await allAreTold([host, coHost, desktop], "", 150);
-    say(`everybody can go on ${round((Date.now() - asked) / 1000)} s after stop`);
-    assert.ok(Date.now() - asked < 10_000, "a stop does not take longer the longer the recording is");
+    const goesOn = async (person: WebPerson | DesktopPerson) => {
+      await allAreTold([person], "", 150);
+      say(`${person.name} can go on ${round((Date.now() - asked) / 1000)} s after stop`);
+    };
+    await Promise.all([host, coHost, desktop].map(goesOn));
+    const took = Date.now() - asked;
+    // Where the time went.
+    const log = readFileSync(join(stack.folder, "server.log"), "utf8").split("\n");
+    for (const line of log) if (/stopping a recording:|the audio files are finished/.test(line)) say(line);
+    assert.ok(took < 10_000, "a stop does not take longer the longer the recording is");
     const [recording] = await recordings(host);
     say(`the video is finished ${round((Date.now() - asked) / 1000)} s after stop`);
     assert.equal(recording?.video, "complete");
@@ -139,6 +146,7 @@ describe(`${minutes} minutes with three people and video`, () => {
       { person: host },
       { person: coHost, to: files.at(reload.gone) },
       { person: coHost, from: files.at(reload.back) + 3 },
+      { person: desktop },
     ]);
   });
 
@@ -156,7 +164,7 @@ describe(`${minutes} minutes with three people and video`, () => {
       const { at, tookMs, late } = await host.still(player, target, files.manifest.videos[0]!.started_at);
       say(`at ${round(target)} s the player shows ${round(at)} s after ${Math.round(tookMs)} ms, ${JSON.stringify(late)} ms late`);
       assert.ok(Math.abs(at - target) < 0.1 && tookMs < 2000);
-      for (const colour of ["red", "blue"] as const) assert.ok(Math.abs(late[colour]!) < 150);
+      for (const colour of ["red", "blue", "yellow"] as const) assert.ok(Math.abs(late[colour]!) < 150);
     }
   });
 });

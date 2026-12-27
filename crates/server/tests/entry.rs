@@ -880,7 +880,12 @@ async fn names_are_kept_as_they_were_typed() {
     }
     let body = json!({"name": "参加者E"});
     assert_eq!(why(&door.call("requests", (), body).await), INVALID);
-    let names = ["<b>参加者</b>", "\u{202E}参加者", "שלום", "葵（ホスト）"];
+    let names = [
+        "<b>参加者</b>",
+        "\u{202E}参加者",
+        "שלום",
+        "参加者E（ホスト）",
+    ];
     for name in names {
         door.ask((), name).await;
     }

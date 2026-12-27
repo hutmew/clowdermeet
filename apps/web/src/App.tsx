@@ -1,5 +1,4 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { AccountId } from "./generated/protocol";
 import { readAppLogin } from "./logic/appLogin";
 import { pages } from "./logic/pages";
 import { AccountsPage } from "./ui/accounts/AccountsPage";
@@ -22,8 +21,6 @@ type Kept = {
   invite?: string;
   /** Of a password link. */
   token?: string;
-  /** Of the desktop app that has opened this page. */
-  account?: AccountId;
   /** The meeting on this page has just been made. */
   created?: true;
 };
@@ -37,10 +34,8 @@ function takeFromAddress(): Kept {
   const { pathname, hash } = window.location;
   const keep = (kept: Kept, address = pathname) => window.history.replaceState(kept, "", address);
   const invite = /^\/join\/([^/]+)\/?$/.exec(pathname)?.[1];
-  const account = /^#account=(.+)$/.exec(hash)?.[1];
   if (invite) keep({ invite: decode(invite) }, "/join");
   else if (pathname === pages.password && hash) keep({ token: hash.slice(1) });
-  else if (account) keep({ account: decode(account) });
   else if (hash === "#created") keep({ created: true });
   return (window.history.state ?? {}) as Kept;
 }
@@ -67,9 +62,9 @@ export function App() {
 }
 
 /** The server knows the same addresses, see crates/server/src/web.rs. */
-function page({ invite, token, account, created }: Kept): ReactNode {
+function page({ invite, token, created }: Kept): ReactNode {
   const { pathname, search, hash } = window.location;
-  const withLogin = (show: (login: Login) => ReactNode) => <LoginGate expected={account}>{show}</LoginGate>;
+  const withLogin = (show: (login: Login) => ReactNode) => <LoginGate>{show}</LoginGate>;
 
   switch (pathname) {
     case pages.home:

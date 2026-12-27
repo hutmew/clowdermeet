@@ -141,7 +141,7 @@ test("a server that is away is told, and the call goes on", async ({ person, moc
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   const goesOn = await watchCall(guest);
   await mock.closeApi();
   try {
@@ -195,21 +195,25 @@ test("a login in another tab, and the end of it, is one in the call too", async 
   await expect(people(host, 2)).toBeVisible();
 });
 
-test("a password link in another tab keeps the host what they are", async ({ person, mock }) => {
+test("a password link takes the host's role in the call, and gives it back once it is used in another tab", async ({ person, mock }) => {
   const host = await person("A");
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await openPeople(guest);
   const goesOn = await watchCall(host);
   const other = await host.context().newPage();
   await other.goto(`/password#${mock.accounts.passwordLink(accountOf(mock, "A"))}`);
+  // All logins of the account have ended with it, also the one with which this participant came in.
+  await toast(host, "あなたの役割が「ゲスト」に変わりました。");
+  await expect(voiceOf(guest, "司会")).toContainText("ゲスト");
   const next = `${passwordOf("A")} again`;
   await other.getByLabel("新しいパスワード", { exact: true }).fill(next);
   await button(other, "設定してログイン").click();
   await expect(heading(other, "ホーム")).toBeVisible();
-  // All other logins of the account have ended with it, also the one with which this participant came in.
+  await toast(host, "あなたの役割が「ホスト」に変わりました。");
+  // Longer than it takes the server to look again.
   await other.waitForTimeout(2500);
   await expect(ownRole(host)).toHaveText("ホスト");
   await expect(voiceOf(guest, "司会")).toContainText("ホスト");
@@ -238,7 +242,7 @@ test("two windows of the host are two people, and neither is thrown out", async 
   const link = await createRoom(first);
   await join(first, link, "司会");
   await join(second, link, "司会のスマホ");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await openPeople(first);
   await expect(people(first, 3).getByRole("listitem").filter({ hasText: "司会" }).getByText("ホスト", { exact: true })).toHaveCount(2);
 

@@ -113,6 +113,16 @@ impl Phase {
             _ => self.shown(),
         }
     }
+
+    /// Above the menu, which says what can be done about it.
+    pub fn menu(self) -> &'static str {
+        match self {
+            Self::Audio => "音声のみ",
+            Self::Video => "映像と音声",
+            Self::Failed => Self::Idle.name(),
+            _ => self.name(),
+        }
+    }
 }
 
 /// How long the recording has been running. None while it does not.
@@ -128,7 +138,23 @@ fn since(start: UnixMillis, now: UnixMillis) -> Duration {
     Duration::from_millis(now.0.saturating_sub(start.0))
 }
 
-/// What went wrong with it, for everybody in the room.
+/// What went wrong with it, for one person in the room. If they may see the list of recordings, it also says what they
+/// find there.
+pub fn problem_for(state: Option<&RecordingState>, may_see: bool) -> Option<String> {
+    let text = problem(state)?;
+    let in_list = match state {
+        Some(RecordingState::Failed { reason }) if may_see => match reason {
+            FailureReason::CouldNotStart => "",
+            FailureReason::AudioIncomplete => "保存できた分は録画一覧から確認できます。",
+            FailureReason::Interrupted => "そこまでの音声は録画一覧から確認できます。",
+            FailureReason::VideoLost => "録画一覧から確認できます。",
+        },
+        _ => "",
+    };
+    Some(format!("{text}{in_list}"))
+}
+
+/// The part that is the same for everybody in the room.
 pub fn problem(state: Option<&RecordingState>) -> Option<&'static str> {
     let Some(state) = state else {
         return Some("録画の状態を確認できません。");
@@ -137,7 +163,6 @@ pub fn problem(state: Option<&RecordingState>) -> Option<&'static str> {
         RecordingState::Recording {
             video_lost: true, ..
         } => Some("失われた映像があります。音声の録音は続いています。"),
-        // Without the web client's hint at the list of recordings, which this client does not have.
         RecordingState::Failed { reason } => Some(match reason {
             FailureReason::CouldNotStart => "録画を開始できませんでした。何も記録されていません。",
             FailureReason::AudioIncomplete => {
@@ -278,6 +303,29 @@ mod tests {
             let phase = Phase::of(Some(&state), None);
             assert_eq!(phase.is_active(), state.is_active(), "{state:?}");
         }
+    }
+
+    #[test]
+    fn whoever_may_see_the_list_hears_what_is_in_it() {
+        let failed = |reason| RecordingState::Failed { reason };
+        let said = |state: &RecordingState, may_see| problem_for(Some(state), may_see).unwrap();
+        for reason in [
+            FailureReason::AudioIncomplete,
+            FailureReason::Interrupted,
+            FailureReason::VideoLost,
+        ] {
+            let state = failed(reason);
+            let everybody = problem(Some(&state)).unwrap();
+            assert_eq!(said(&state, false), everybody);
+            let more = said(&state, true);
+            let more = more.strip_prefix(everybody).unwrap();
+            assert!(more.contains("録画一覧"), "{state:?}: {more}");
+        }
+        // Nothing was recorded, so there is nothing to find.
+        let state = failed(FailureReason::CouldNotStart);
+        assert_eq!(said(&state, true), said(&state, false));
+        assert_eq!(problem_for(Some(&RecordingState::Idle), true), None);
+        assert!(problem_for(None, true).is_some());
     }
 
     #[test]

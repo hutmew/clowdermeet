@@ -46,6 +46,12 @@ impl Skin {
         line: theme::LINE,
         ..Self::BARE
     };
+    /// Below a few quiet words that stand where a list would be.
+    pub const BELOW_QUIET: Self = Self {
+        ink: theme::QUIET,
+        ink_hover: theme::QUIET,
+        ..Self::NORMAL
+    };
     /// What the page is for. There is one on it.
     pub const PRIMARY: Self = Self {
         face: theme::ACTION,
@@ -77,6 +83,7 @@ pub struct Button {
     enabled: bool,
     busy: bool,
     on: Option<bool>,
+    expanded: Option<bool>,
     tip: Option<SharedString>,
     focus: Option<FocusHandle>,
     style: StyleRefinement,
@@ -108,6 +115,7 @@ impl Button {
             enabled: true,
             busy: false,
             on: None,
+            expanded: None,
             tip: None,
             focus: None,
             style: StyleRefinement::default(),
@@ -146,6 +154,12 @@ impl Button {
     /// For a button that switches something on and off. Its look comes from the skin.
     pub fn on(mut self, on: bool) -> Self {
         self.on = Some(on);
+        self
+    }
+
+    /// For a button below which something opens and closes.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
@@ -270,6 +284,9 @@ impl RenderOnce for Button {
             .when(live, |button| button.cursor_pointer())
             .when_some(self.on_click, |button, on_click| button.on_click(on_click))
             .when_some(self.on, |button, on| button.aria_toggled(on.into()))
+            .when_some(self.expanded, |button, expanded| {
+                button.aria_expanded(expanded)
+            })
             .when_some(self.tip, |button, tip| {
                 button.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })

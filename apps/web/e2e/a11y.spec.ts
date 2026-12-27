@@ -37,7 +37,7 @@ test("no automatically detectable accessibility violations", async ({ person }) 
   await check(guest, "3-prejoin");
 
   await join(host, link, "司会", true);
-  await join(guest, link, "ゲスト太郎", true);
+  await join(guest, link, "参加者E", true);
   await recordingMark(host).click();
   await check(host, "4-menu");
   await host.getByRole("menuitem", { name: "音声のみ" }).click();
@@ -109,6 +109,8 @@ test("nor on the pages for somebody with an account, in their menus and their di
   await press(host, `${nameOf("C")}さんの操作`);
   await check(host, "41-accounts-menu");
   await choose(host, "パスワード設定用リンクを発行");
+  await check(host, "46-accounts-new-link");
+  await host.getByRole("dialog").getByRole("button", { name: "発行する" }).click();
   await expect(host.getByRole("textbox", { name: /のパスワード設定用リンク$/ })).toBeVisible();
   await check(host, "42-accounts-link");
   await press(host, `${nameOf("C")}さんの操作`);
@@ -122,9 +124,6 @@ test("nor on the pages for somebody with an account, in their menus and their di
   await heading(coHost, "このページは表示できません");
   await check(coHost, "45-forbidden");
 
-  await coHost.goto(`/settings#account=${accountOf(mock, "A").id}`);
-  await heading(coHost, "アカウントの確認");
-  await check(coHost, "46-other-account");
   await coHost.goto(`/app-login#port=50000&challenge=${"0".repeat(64)}`);
   await heading(coHost, "アプリへのログイン");
   await check(coHost, "47-app-login");
@@ -149,18 +148,18 @@ test("nor in the layouts, the menus and the dialog of a call", async ({ person }
   await expect(host.getByRole("heading", { name: "ほかの参加者を待っています" })).toBeVisible();
   await check(host, "15-alone");
 
-  await join(guest, link, "ゲスト太郎", true);
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await join(guest, link, "参加者E", true);
+  await expectPlaying(host, "参加者Eの映像");
   await host.getByRole("button", { name: "その他の操作" }).click();
   await check(host, "16-more-menu");
   await host.getByRole("menuitem", { name: "レイアウト" }).click();
   await check(host, "17-layout-menu");
   await host.getByRole("menuitemradio", { name: "ステージ" }).click();
-  await expect(host.locator(".big figure")).toHaveAccessibleName("ゲスト太郎");
+  await expect(host.locator(".big figure")).toHaveAccessibleName("参加者E");
   await check(host, "18-stage");
 
   await guest.getByRole("button", { name: "画面を共有" }).click();
-  await expectPlaying(host, "ゲスト太郎の画面");
+  await expectPlaying(host, "参加者Eの画面");
   await check(host, "19-shared-screen");
   await host.getByRole("button", { name: "マイクを選択" }).click();
   await check(host, "20-microphone-menu");
@@ -188,8 +187,8 @@ test("nor while somebody has to be let in, for them and for the host", async ({ 
   await check(guest, "52-ask-login");
   await guest.keyboard.press("Escape");
   await expect(guest.getByRole("button", { name: "ログイン" })).toBeFocused();
-  await ask(guest, link, "ゲスト太郎");
-  await ask(second, link, "ゲスト花子");
+  await ask(guest, link, "参加者E");
+  await ask(second, link, "参加者F");
   await check(guest, "53-waiting");
 
   await expect(host.getByTestId("requests-notice")).toContainText("2件");
@@ -204,10 +203,10 @@ test("nor while somebody has to be let in, for them and for the host", async ({ 
   await expect(host.getByRole("button", { name: "すべて許可" })).toBeVisible();
   await check(host, "56-requests-narrow");
   await host.setViewportSize({ width: 1280, height: 720 });
-  await answerRequest(host, "ゲスト花子", "拒否");
+  await answerRequest(host, "参加者F", "拒否");
   await expect(second.getByRole("alert")).toBeVisible();
   await check(second, "57-refused");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await answerRequest(host, "参加者E", "許可");
   await expect(guest.getByRole("button", { name: "退出" })).toBeVisible();
 
   for (const [page, name] of [[host, "58-settings-host"], [coHost, "59-settings-co-host"]] as const) {
@@ -219,7 +218,7 @@ test("nor while somebody has to be let in, for them and for the host", async ({ 
     await expect(page.getByRole("button", { name: "その他の操作" })).toBeFocused();
   }
   await setGuestEntry(host, mock.lastRoomId, "open");
-  await press(host, "ゲスト太郎さんを退出させる");
+  await press(host, "参加者Eさんを退出させる");
   await expect(host.getByRole("checkbox", { name: "ゲストの参加を「リクエスト」に変える" })).toBeVisible();
   await check(host, "60-remove");
   await host.getByRole("dialog").getByRole("button", { name: "退出させる" }).click();
@@ -261,7 +260,7 @@ test("nor on the screens before a call that is recorded, for coming back, for gu
   const link = await createRoom(host);
   await join(host, link, "司会");
   await join(coHost, link, "相方");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await coHost.evaluate(() => {
     navigator.clipboard.writeText = () => Promise.reject(new DOMException("no", "NotAllowedError"));
   });

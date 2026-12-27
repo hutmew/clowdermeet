@@ -1,8 +1,7 @@
-use std::fmt;
 use std::time::Duration;
 
 use clowdermeet_protocol::{
-    Account, AccountId, LoginEntry, LoginId, LoginKind, LoginToken, ManagedAccount,
+    Account, AccountId, DeviceMark, LoginEntry, LoginId, LoginKind, LoginToken, ManagedAccount,
     PasswordLinkInfo, PasswordLinkToken, Person, UnixMillis,
 };
 use sqlx::PgConnection;
@@ -10,15 +9,9 @@ use sqlx::PgConnection;
 use super::{Store, again, from_text, hash, is_taken, new_id, new_token, to_text};
 use crate::accounts::{MAX_NAME_CHARS, name_key};
 
-/// Marks a browser in which somebody has logged in before. It gives no right.
-#[derive(Clone, PartialEq, Eq)]
-pub struct BrowserToken(pub String);
-
-impl fmt::Debug for BrowserToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("BrowserToken(redacted)")
-    }
-}
+/// How many browsers and apps an account knows at most. Each of them has its own count of wrong passwords, and an open
+/// browser can let in any number of apps without the password.
+const MAX_KNOWN_DEVICES: i64 = 20;
 
 /// Where somebody logs in.
 #[derive(Clone, Debug)]
@@ -28,8 +21,8 @@ pub struct Device {
     pub label: String,
     /// The login that it has had so far. The new one takes its place, also for the calls that run under it.
     pub replaces: Option<LoginToken>,
-    /// What a browser has sent as its mark.
-    pub browser: Option<BrowserToken>,
+    /// What the browser or the app has sent as its mark.
+    pub browser: Option<DeviceMark>,
 }
 
 /// Somebody who has just logged in.
@@ -37,8 +30,8 @@ pub struct Device {
 pub struct Entered {
     pub account: Account,
     pub login: LoginToken,
-    /// The mark that the browser has from now on. The desktop app has none.
-    pub browser: Option<BrowserToken>,
+    /// The mark that the browser or the app has from now on.
+    pub browser: DeviceMark,
 }
 
 /// What it takes to check a password.
@@ -47,8 +40,8 @@ pub struct PasswordCheck {
     pub account: AccountId,
     /// None if nobody can log in with a password.
     pub password_hash: Option<String>,
-    /// Somebody has logged in to this account before in this browser.
-    pub is_known_browser: bool,
+    /// Somebody has logged in to this account before in this browser or this app.
+    pub is_known_device: bool,
 }
 
 /// Why a password was not changed.
@@ -127,9 +120,10 @@ async fn add_login(
     ttl: Duration,
 ) -> sqlx::Result<Entered> {
     let token = new_token();
+    let browser = remember_device(change, id, device.browser.as_ref()).await?;
     sqlx::query(
-        "insert into logins (token_hash, id, account_id, kind, label, expires_at)
-         values ($1, $2, $3, $4, $5, now() + $6)",
+        "insert into logins (token_hash, id, account_id, kind, label, expires_at, mark)
+         values ($1, $2, $3, $4, $5, now() + $6, $7)",
     )
     .bind(hash(&token))
     .bind(new_id())
@@ -137,25 +131,37 @@ async fn add_login(
     .bind(to_text(&device.kind))
     .bind(&device.label)
     .bind(ttl)
+    .bind(hash(&browser.0))
     .execute(&mut *change)
     .await?;
-    if let Some(old) = &device.replaces {
+    // The one that the device says it has, and any that never arrived there because the answer got lost. No others with
+    // its mark: a computer that was set up as a copy of another one has the same mark, and both are used.
+    let old: Vec<Vec<u8>> = sqlx::query_scalar(
+        "select token_hash from logins
+         where token_hash <> $1
+             and (token_hash = $2 or (mark = $3 and last_used_at = created_at))",
+    )
+    .bind(hash(&token))
+    .bind(device.replaces.as_ref().map(|old| hash(&old.0)))
+    .bind(hash(&browser.0))
+    .fetch_all(&mut *change)
+    .await?;
+    if !old.is_empty() {
         for query in [
-            "update participants set login = $1 where login = $2",
-            "update entry_requests set login = $1 where login = $2",
-            "delete from logins where token_hash = $2 and token_hash <> $1",
+            "update participants set login = $1 where login = any($2)",
+            "update entry_requests set login = $1 where login = any($2)",
         ] {
             sqlx::query(query)
                 .bind(hash(&token))
-                .bind(hash(&old.0))
+                .bind(&old)
                 .execute(&mut *change)
                 .await?;
         }
+        sqlx::query("delete from logins where token_hash = any($1)")
+            .bind(&old)
+            .execute(&mut *change)
+            .await?;
     }
-    let browser = match device.kind {
-        LoginKind::App => None,
-        LoginKind::Browser => Some(remember_browser(change, id, device.browser.as_ref()).await?),
-    };
     let row =
         sqlx::query_as("select id, email, display_name, is_admin from accounts where id = $1")
             .bind(&id.0)
@@ -168,29 +174,58 @@ async fn add_login(
     })
 }
 
-/// A browser keeps the mark that it has, so that several accounts can know it.
-async fn remember_browser(
+/// A browser or an app keeps the mark that it has, so that several accounts can know it. The table is called after
+/// the browsers, because they were there first. The apps are in it too. Behind `lock_account`.
+async fn remember_device(
     change: &mut PgConnection,
     account: &AccountId,
-    sent: Option<&BrowserToken>,
-) -> sqlx::Result<BrowserToken> {
+    sent: Option<&DeviceMark>,
+) -> sqlx::Result<DeviceMark> {
     let is_ours: bool =
         sqlx::query_scalar("select exists (select from known_browsers where token_hash = $1)")
-            .bind(sent.map(|browser| hash(&browser.0)))
+            .bind(sent.map(|mark| hash(&mark.0)))
             .fetch_one(&mut *change)
             .await?;
-    let browser = match sent {
-        Some(browser) if is_ours => browser.clone(),
-        _ => BrowserToken(new_token()),
+    let mark = match sent {
+        Some(mark) if is_ours => mark.clone(),
+        _ => DeviceMark(new_token()),
     };
+    // Not `now()`, which is when the transaction began. It may have waited for the account since.
     sqlx::query(
-        "insert into known_browsers (token_hash, account_id) values ($1, $2) on conflict do nothing",
+        "insert into known_browsers (token_hash, account_id, last_used_at)
+         values ($1, $2, clock_timestamp())
+         on conflict (token_hash, account_id) do update set last_used_at = excluded.last_used_at",
     )
-    .bind(hash(&browser.0))
+    .bind(hash(&mark.0))
     .bind(&account.0)
+    .execute(&mut *change)
+    .await?;
+    sqlx::query(
+        "delete from known_browsers where account_id = $1 and token_hash not in (
+             select token_hash from known_browsers where account_id = $1
+             order by last_used_at desc, token_hash limit $2)",
+    )
+    .bind(&account.0)
+    .bind(MAX_KNOWN_DEVICES)
     .execute(change)
     .await?;
-    Ok(browser)
+    Ok(mark)
+}
+
+/// Whoever had the old password could have made many marks with it, to guess the new one with each of them.
+async fn forget_devices(
+    change: &mut PgConnection,
+    account: &AccountId,
+    keep: Option<&DeviceMark>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "delete from known_browsers where account_id = $1 and token_hash is distinct from $2",
+    )
+    .bind(&account.0)
+    .bind(keep.map(|mark| hash(&mark.0)))
+    .execute(change)
+    .await?;
+    Ok(())
 }
 
 async fn end_logins(
@@ -233,6 +268,21 @@ async fn add_password_link(
     Ok(PasswordLinkToken(token))
 }
 
+/// Shuts everybody out of the account. From then on the link is the only way in, or somebody else who is in it
+/// could replace the link before it is used. Behind `lock_account`.
+async fn leave_only_a_link(
+    change: &mut PgConnection,
+    account: &AccountId,
+) -> sqlx::Result<PasswordLinkToken> {
+    sqlx::query("update accounts set password_hash = null where id = $1")
+        .bind(&account.0)
+        .execute(&mut *change)
+        .await?;
+    end_logins(change, account, None).await?;
+    forget_devices(change, account, None).await?;
+    add_password_link(change, account).await
+}
+
 fn taken<T>(result: sqlx::Result<T>) -> sqlx::Result<Result<T, AccountRefusal>> {
     match result {
         Ok(value) => Ok(Ok(value)),
@@ -249,11 +299,12 @@ impl Store {
             .await
     }
 
-    /// The account of a login that works. Notes that it is used, at most every 5 minutes.
-    pub async fn account(&self, login: &LoginToken) -> sqlx::Result<Option<Account>> {
-        let row: Option<(String, String, String, bool, bool)> = sqlx::query_as(
-            "select accounts.id, email, display_name, is_admin,
-                 last_used_at < now() - interval '5 minutes'
+    /// The account of a login that works, and where that login was made. Notes that it is used, the first time and
+    /// then at most every 5 minutes.
+    pub async fn account(&self, login: &LoginToken) -> sqlx::Result<Option<(Account, LoginKind)>> {
+        let row: Option<(String, String, String, bool, String, bool)> = sqlx::query_as(
+            "select accounts.id, email, display_name, is_admin, kind,
+                 last_used_at = logins.created_at or last_used_at < now() - interval '5 minutes'
              from working_logins
              join logins using (token_hash)
              join accounts on accounts.id = working_logins.account_id
@@ -262,7 +313,7 @@ impl Store {
         .bind(hash(&login.0))
         .fetch_optional(&self.0)
         .await?;
-        let Some((id, email, display_name, is_admin, is_old_news)) = row else {
+        let Some((id, email, display_name, is_admin, kind, is_old_news)) = row else {
             return Ok(None);
         };
         if is_old_news {
@@ -271,7 +322,8 @@ impl Store {
                 .execute(&self.0)
                 .await?;
         }
-        Ok(Some(account((id, email, display_name, is_admin))))
+        let account = account((id, email, display_name, is_admin));
+        Ok(Some((account, from_text(kind)?)))
     }
 
     /// Somebody comes into a call with this login, so it lasts for another 12 hours at least. But 31 days
@@ -283,7 +335,8 @@ impl Store {
                      greatest(expires_at, now() + interval '12 hours'),
                      created_at + interval '31 days'),
                  last_used_at = case
-                     when last_used_at < now() - interval '5 minutes' then now()
+                     when last_used_at = created_at or last_used_at < now() - interval '5 minutes'
+                     then now()
                      else last_used_at end
              where token_hash = $1 and expires_at > now()",
         )
@@ -297,7 +350,7 @@ impl Store {
     pub async fn password_check(
         &self,
         email: &str,
-        browser: Option<&BrowserToken>,
+        mark: Option<&DeviceMark>,
     ) -> sqlx::Result<Option<PasswordCheck>> {
         let row: Option<(String, Option<String>, bool)> = sqlx::query_as(
             "select id, case when not disabled then password_hash end,
@@ -305,14 +358,14 @@ impl Store {
              from accounts where email = $1",
         )
         .bind(email)
-        .bind(browser.map(|browser| hash(&browser.0)))
+        .bind(mark.map(|mark| hash(&mark.0)))
         .fetch_optional(&self.0)
         .await?;
         Ok(
-            row.map(|(id, password_hash, is_known_browser)| PasswordCheck {
+            row.map(|(id, password_hash, is_known_device)| PasswordCheck {
                 account: AccountId(id),
                 password_hash,
-                is_known_browser,
+                is_known_device,
             }),
         )
     }
@@ -445,7 +498,7 @@ impl Store {
     }
 
     /// `verified` is the hash with which the present password was compared. All other logins end, and so does a
-    /// link that sets the password. The one that asks gets a new secret.
+    /// link that sets the password. The one that asks gets a new secret. No other device is known any more.
     pub async fn change_password(
         &self,
         login: &LoginToken,
@@ -475,7 +528,8 @@ impl Store {
     }
 }
 
-/// Sets the password, logs the device in and ends all other logins of the account. Behind `lock_account`.
+/// Sets the password, logs the device in, ends all other logins of the account and forgets all other devices. Behind
+/// `lock_account`.
 async fn set_password(
     change: &mut PgConnection,
     account: &AccountId,
@@ -490,6 +544,7 @@ async fn set_password(
         .await?;
     let entered = add_login(change, account, device, ttl).await?;
     end_logins(change, account, Some(&entered.login)).await?;
+    forget_devices(change, account, Some(&entered.browser)).await?;
     Ok(entered)
 }
 
@@ -514,8 +569,8 @@ impl Store {
         }))
     }
 
-    /// Sets the password, once, and logs the browser in. All other logins of the account end. None if the
-    /// link does not work any more.
+    /// Sets the password, once, and logs the browser in. All other logins of the account end, and no other device is
+    /// known any more. None if the link does not work any more.
     pub async fn use_password_link(
         &self,
         token: &PasswordLinkToken,
@@ -629,21 +684,24 @@ impl Store {
         .await
     }
 
-    /// A new link stops the one before.
+    /// Ends the link before it, the password and all logins of the account. It knows no device any more.
     pub async fn make_password_link(
         &self,
         account: &AccountId,
     ) -> sqlx::Result<Result<PasswordLinkToken, AccountRefusal>> {
-        let mut change = self.0.begin().await?;
-        // None is left over from before if the account is being stopped at this moment.
-        match lock_account(&mut change, account).await? {
-            None => return Ok(Err(AccountRefusal::Unknown)),
-            Some((_, true)) => return Ok(Err(AccountRefusal::Stopped)),
-            Some((_, false)) => {}
-        }
-        let link = add_password_link(&mut change, account).await?;
-        change.commit().await?;
-        Ok(Ok(link))
+        again(async || {
+            let mut change = self.0.begin().await?;
+            // None is left over from before if the account is being stopped at this moment.
+            match lock_account(&mut change, account).await? {
+                None => return Ok(Err(AccountRefusal::Unknown)),
+                Some((_, true)) => return Ok(Err(AccountRefusal::Stopped)),
+                Some((_, false)) => {}
+            }
+            let link = leave_only_a_link(&mut change, account).await?;
+            change.commit().await?;
+            Ok(Ok(link))
+        })
+        .await
     }
 
     /// Everybody whom `asking` can invite.
@@ -663,8 +721,8 @@ impl Store {
     }
 
     /// The way in for the first administrator, and for one who has lost theirs. From then on the link is the
-    /// only way into the account, or somebody else in it could replace the link before it is used. Rooms from
-    /// before there were accounts go to it. `name` is for an account that is new.
+    /// only way into the account. Rooms from before there were accounts go to it. `name` is for an account that is
+    /// new.
     pub async fn admin_link(&self, email: &str, name: &str) -> sqlx::Result<PasswordLinkToken> {
         again(|| self.try_to_make_admin_link(email, name)).await
     }
@@ -705,19 +763,15 @@ impl Store {
             .execute(&mut *change)
             .await?;
         };
-        sqlx::query(
-            "update accounts set is_admin = true, disabled = false, password_hash = null
-             where id = $1",
-        )
-        .bind(&account.0)
-        .execute(&mut *change)
-        .await?;
-        end_logins(&mut change, &account, None).await?;
+        sqlx::query("update accounts set is_admin = true, disabled = false where id = $1")
+            .bind(&account.0)
+            .execute(&mut *change)
+            .await?;
         sqlx::query("update rooms set owner_id = $1 where owner_id is null")
             .bind(&account.0)
             .execute(&mut *change)
             .await?;
-        let link = add_password_link(&mut change, &account).await?;
+        let link = leave_only_a_link(&mut change, &account).await?;
         change.commit().await?;
         Ok(link)
     }

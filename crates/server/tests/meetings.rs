@@ -173,7 +173,7 @@ const OF_ANOTHER: [Answer<'_>; 10] = {
     [N, N, N, N, N, N, LOGIN, N, LOGIN, LOGIN]
 };
 /// They get past the question who they are, and then the present password is wrong.
-const IN_BROWSER: [Answer<'_>; 10] = {
+const WITH_PASSWORD: [Answer<'_>; 10] = {
     const P: Answer<'_> = (401, "login_failed");
     [P, P, P, P, P, P, LOGIN, P, LOGIN, LOGIN]
 };
@@ -199,9 +199,9 @@ const TABLE: &[Row] = &[
     ("POST /accounts", "", ADMIN),
     ("PUT /accounts/{account_id}", "", ADMIN),
     ("POST /accounts/{account_id}/password-link", "", ADMIN),
-    // These two with the cookie only.
     ("POST /app-logins", "", LOGGED_IN),
-    ("PUT /account/password", "", IN_BROWSER),
+    ("PUT /account/password", "", WITH_PASSWORD),
+    ("PUT /app-logins/password", "", WITH_PASSWORD),
     (
         "GET /rooms/{room_id}",
         "",
@@ -271,6 +271,7 @@ const TABLE: &[Row] = &[
     ("POST /invites/{invite}/requests/check", "ask", EVERYBODY),
     ("POST /invites/{invite}/requests/withdraw", "", EVERYBODY),
     ("POST /login", "", [(401, "login_failed"); 10]),
+    ("POST /app-logins/password", "", [(401, "login_failed"); 10]),
     ("POST /logout", "", EVERYBODY),
     ("POST /password-links/read", "", [NOT_FOUND; 10]),
     ("POST /password-links/use", "", [NOT_FOUND; 10]),
@@ -281,6 +282,11 @@ const TABLE: &[Row] = &[
     // The last one, because it changes the link.
     ("POST /rooms/{room_id}/invite", "", HOSTS),
 ];
+
+/// These want a login of a browser as the cookie,
+const IN_A_BROWSER: &[&str] = &["POST /app-logins", "PUT /account/password"];
+/// and these take nothing that comes with a login cookie.
+const IN_THE_APP: &[&str] = &["POST /app-logins/password", "PUT /app-logins/password"];
 
 /// The routes in the documentation of the contract.
 fn routes_of_the_contract() -> BTreeSet<&'static str> {
@@ -415,6 +421,8 @@ impl Stage {
                 Caller::login(&room.guest.session_token.0),
             ),
             ("login as session", Caller::session(&host.login.0)),
+            ("mark as login", Caller::login(&host.mark.0)),
+            ("mark as session", Caller::session(&host.mark.0)),
         ] {
             without(Kind::Nobody, name, caller);
         }
@@ -466,10 +474,15 @@ impl Stage {
         server.sql(&settings).await;
         server.sql("delete from entry_requests").await;
         let (method, path) = route.split_once(' ').unwrap();
+        // A link ends the logins of its account, so it is never for somebody who is still needed.
+        let account = match *route {
+            "POST /accounts/{account_id}/password-link" => &server.account().await,
+            _ => &self.spare,
+        };
         let mut path = path
             .replace("{room_id}", &room.id.0)
             .replace("{invite}", &room.invite.0)
-            .replace("{account_id}", &self.spare.id().0)
+            .replace("{account_id}", &account.id().0)
             .replace("{id}", &self.recording.0)
             .replace("{name}", "mixed.wav");
         let body = match *route {
@@ -498,7 +511,9 @@ impl Stage {
                 Some(json!({"email": email, "display_name": display_name, "disabled": false}))
             }
             "POST /app-logins" => Some(json!({ "challenge": "0".repeat(64) })),
-            "PUT /account/password" => Some(json!({"current": "none", "new": "none"})),
+            "PUT /account/password" | "PUT /app-logins/password" => {
+                Some(json!({"current": "none", "new": "none"}))
+            }
             "PUT /rooms/{room_id}/invited/{account_id}" => Some(json!({"co_host": false})),
             "PUT /rooms/{room_id}/recording-access" => Some(json!({"recording_access": "hosts"})),
             "PUT /rooms/{room_id}/guest-entry" => Some(json!({"guest_entry": "open"})),
@@ -515,7 +530,7 @@ impl Stage {
             "POST /invites/{invite}/requests/check"
             | "POST /invites/{invite}/requests/withdraw" => Some(json!({"request": "made up"})),
             // An address of its own, so that nobody has to wait.
-            "POST /login" => Some(json!({
+            "POST /login" | "POST /app-logins/password" => Some(json!({
                 "email": format!("{}@example.com", who.name.replace(' ', "")),
                 "password": "nobody ever had this password",
             })),
@@ -587,16 +602,17 @@ async fn every_route_for_every_caller() {
         let mut callers = stage.callers().await;
         if in_browser {
             for who in &mut callers {
-                who.caller = who.caller.clone().in_browser();
+                who.caller = stage.server.in_browser(who.caller.clone()).await;
             }
         }
+        let only_for_others = if in_browser { IN_THE_APP } else { IN_A_BROWSER };
         for row in TABLE {
             let (route, case, expected) = row;
-            let only_in_browser = ["POST /app-logins", "PUT /account/password"].contains(route);
+            let is_wrong = only_for_others.contains(route);
             for who in &callers {
                 let answer = stage.send(row, who).await;
                 let expected = match expected[who.kind as usize] {
-                    _ if only_in_browser && !in_browser && who.caller.login.is_some() => LOGIN,
+                    _ if is_wrong && who.caller.login.is_some() => LOGIN,
                     expected => expected,
                 };
                 let what = format!("{route} ({case}) by {}, browser: {in_browser}", who.name);
@@ -1612,7 +1628,7 @@ async fn the_list_of_invited_people() {
 
     let without_password = server
         .store
-        .create_account("mada@example.com", "参加者Z")
+        .create_account("mada@example.com", "参加者F")
         .await;
     let (new, _) = without_password.unwrap().unwrap();
     let people: PeopleList = server
@@ -1847,8 +1863,8 @@ async fn what_has_expired_is_removed() {
     let server = server().await;
     let (kept, old) = (server.room().await, server.room().await);
     server.media.everybody_leaves();
-    let host = kept.host.somebody().id();
-    for account in [host, server.account().await.id()] {
+    let late = server.account().await;
+    for account in [late.id(), server.account().await.id()] {
         server
             .store
             .make_password_link(account)
@@ -1871,8 +1887,9 @@ async fn what_has_expired_is_removed() {
         ask(state, &format!("state = '{state}', {decided}")).await;
     }
     ask("recent", "asked_at = now() - interval '1 hour'").await;
+    let marks = server.count("select count(*) from known_browsers").await;
     for change in [
-        // Of one room everything is over, of the other the guest's session, one login and one link.
+        // Of one room everything is over, of the other the guest's session, one login, one mark and one link.
         format!(
             "update sessions set expires_at = now() where participant_id in (
                  select id from participants where room_id = '{}' or id = '{}')",
@@ -1882,7 +1899,14 @@ async fn what_has_expired_is_removed() {
             "update logins set expires_at = now() where account_id = '{}'",
             kept.invited.somebody().id()
         ),
-        format!("update password_links set expires_at = now() where account_id = '{host}'"),
+        format!(
+            "update known_browsers set last_used_at = now() - interval '401 days' where account_id = '{}'",
+            kept.invited.somebody().id()
+        ),
+        format!(
+            "update password_links set expires_at = now() where account_id = '{}'",
+            late.id()
+        ),
         format!(
             "update participants set joined_at = now() - interval '8 days' where room_id = '{}'",
             old.id
@@ -1900,6 +1924,7 @@ async fn what_has_expired_is_removed() {
     assert_eq!(count("sessions").await, 3);
     assert_eq!(count("password_links").await, 1);
     assert_eq!(count("logins where expires_at <= now()").await, 0);
+    assert_eq!(count("known_browsers").await, marks - 1);
     assert_eq!(count("entry_requests").await, 1);
     assert_eq!(count("entry_requests where id = 'recent'").await, 1);
     // The host expects to find these.

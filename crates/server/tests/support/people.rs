@@ -4,7 +4,7 @@ use std::ops::Deref;
 use std::time::Duration;
 
 use clowdermeet_protocol::*;
-use clowdermeet_server::{Device, Store};
+use clowdermeet_server::{Device, Entered, Store};
 use reqwest::header;
 
 /// What a request says about who sends it.
@@ -12,7 +12,8 @@ use reqwest::header;
 pub struct Caller {
     pub login: Option<LoginToken>,
     pub session: Option<SessionToken>,
-    /// As a browser has it, and not in the header of the desktop app.
+    /// Sent as a browser does it, and not in the header of the desktop app. This says nothing about which of them
+    /// has logged in, see `Server::in_browser`.
     pub login_is_cookie: bool,
 }
 
@@ -31,7 +32,8 @@ impl Caller {
         }
     }
 
-    pub fn in_browser(self) -> Self {
+    /// The same login, sent as the cookie of a browser.
+    pub fn by_cookie(self) -> Self {
         Self {
             login_is_cookie: true,
             ..self
@@ -80,6 +82,18 @@ impl From<&Caller> for Caller {
 pub struct Somebody {
     pub account: Account,
     pub login: LoginToken,
+    /// Of the device in which they have logged in.
+    pub mark: DeviceMark,
+}
+
+impl From<Entered> for Somebody {
+    fn from(entered: Entered) -> Self {
+        Self {
+            account: entered.account,
+            login: entered.login,
+            mark: entered.browser,
+        }
+    }
 }
 
 impl Somebody {
@@ -134,11 +148,7 @@ pub async fn new_account(store: &Store, email: &str, name: &str, ttl: Duration) 
     let (_, link) = store.create_account(email, name).await.unwrap().unwrap();
     let device = device();
     let entered = store.use_password_link(&link, "of no password", &device, ttl);
-    let entered = entered.await.unwrap().unwrap();
-    Somebody {
-        account: entered.account,
-        login: entered.login,
-    }
+    entered.await.unwrap().unwrap().into()
 }
 
 /// Sends along what the caller has.

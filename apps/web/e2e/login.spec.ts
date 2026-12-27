@@ -206,7 +206,7 @@ test("an address that the app has not made asks nothing", async ({ person }) => 
   ]) {
     await page.goto("/");
     await page.goto(`/app-login${wrong}`);
-    await expect(page.getByRole("status"), wrong).toHaveText("アプリの「ログイン」から開き直してください。");
+    await expect(page.getByRole("status"), wrong).toHaveText("アプリの「ブラウザでログイン」から開き直してください。");
     await expect(button(page, "許可する")).toHaveCount(0);
   }
 });

@@ -26,7 +26,7 @@ const answerPrompt = (page: Page) => page.evaluate(() => (window as unknown as {
 
 async function pressJoin(page: Page, url: string, camera = false) {
   await page.goto(url);
-  await page.getByLabel("表示名").fill("ゲスト太郎");
+  await page.getByLabel("表示名").fill("参加者E");
   if (camera) {
     await page.getByRole("button", { name: "カメラをオン" }).click();
     await expectPlaying(page, "カメラのプレビュー");
@@ -219,7 +219,7 @@ test("whoever mutes themselves while it is connecting comes in muted", async ({ 
     await route.continue();
   });
   await page.goto(link);
-  await page.getByLabel("表示名").fill("ゲスト太郎");
+  await page.getByLabel("表示名").fill("参加者E");
   await page.getByRole("button", { name: "参加する" }).click();
   await expect(page.getByRole("button", { name: "接続しています…" })).toBeVisible();
   await page.getByRole("button", { name: "マイクをオフ" }).click();

@@ -307,7 +307,7 @@ mod tests {
 
     fn person(recording: &mut Recording, id: &str) -> usize {
         let id = ParticipantId(id.into());
-        recording.participant(id, "蓮".into()).unwrap()
+        recording.participant(id, "参加者A".into()).unwrap()
     }
 
     fn say(recording: &mut Recording, who: usize, slots: std::ops::Range<u64>, value: i16) {

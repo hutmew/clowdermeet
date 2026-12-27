@@ -10,6 +10,7 @@ const row = (page: Page, email: string) =>
 const passwordLink = (page: Page, name: string) => page.getByRole("textbox", { name: `${name}さんのパスワード設定用リンク` });
 const taken = "同じメールアドレスか名前のアカウントがあります。";
 const chosen = "eleven paper boats on a pond";
+const makeLink = "パスワード設定用リンクを発行";
 
 async function choose(page: Page, name: string, action: string) {
   await button(page, `${name}さんの操作`).click();
@@ -85,16 +86,50 @@ test("somebody new gets an account, sets a password with the link, and is in", a
   await expect(row(admin, "new@example.com")).not.toContainText("パスワード未設定");
 });
 
-test("a second password link ends the first, and the logins of before end with the new password", async ({ person }) => {
+test("a new password link shuts somebody out at once, so it is only made after a question", async ({ person, mock }) => {
   const [admin, page] = [await person("A"), await person("B")];
-  await page.goto("/");
+  await join(page, await createRoom(page, { coHosts: [] }), "司会");
+  const tab = await page.context().newPage();
+  await tab.goto("/");
   await admin.goto("/accounts");
+  const question = admin.getByRole("dialog", { name: makeLink });
+  const field = passwordLink(admin, nameOf("B"));
+  await choose(admin, nameOf("B"), makeLink);
+  await expect(question).toContainText(
+    "参加者Bさんの今のパスワードはすぐに使えなくなり、すべての端末がログアウトします。参加中のミーティングではゲストになります。リンクを発行しますか？",
+  );
+  await question.getByRole("button", { name: "やめる" }).press("Enter");
+  await expect(question).toHaveCount(0);
+  await expect(button(admin, `${nameOf("B")}さんの操作`)).toBeFocused();
+  await expect(field).toHaveCount(0);
+  await tab.reload();
+  await expect(heading(tab, "ホーム")).toBeVisible();
+
+  await choose(admin, nameOf("B"), makeLink);
+  await question.getByRole("button", { name: "発行する" }).press("Enter");
+  await expect(question).toHaveCount(0);
+  await expect(field).toBeFocused();
+  await expect(row(admin, emailOf("B"))).toContainText("パスワード未設定");
+  await expect(heading(tab, "ログイン")).toBeVisible({ timeout: 15_000 });
+  await fillLogin(tab, "B");
+  await expect(alert(tab)).toHaveText("メールアドレスかパスワードが違います。");
+  await expect.poll(() => mock.participants(mock.lastRoomId)).toMatchObject([{ name: "司会", role: "guest" }]);
+  await expect(button(page, "退出")).toBeVisible();
+});
+
+test("a second password link ends the first, and somebody who has used theirs meanwhile is asked about", async ({ person, mock }) => {
+  const admin = await person("A");
+  mock.accounts.passwordLink(accountOf(mock, "B"));
+  await admin.goto("/accounts");
+  const question = admin.getByRole("dialog", { name: makeLink });
+  const field = passwordLink(admin, nameOf("B"));
   const links: string[] = [];
   for (let i = 0; i < 2; i++) {
-    await choose(admin, nameOf("B"), "パスワード設定用リンクを発行");
-    await expect(passwordLink(admin, nameOf("B"))).not.toHaveValue(links[0] ?? "");
-    await expect(passwordLink(admin, nameOf("B"))).toBeFocused();
-    links.push(await passwordLink(admin, nameOf("B")).inputValue());
+    await choose(admin, nameOf("B"), makeLink);
+    await expect(field).not.toHaveValue(links[0] ?? "");
+    await expect(field).toBeFocused();
+    await expect(question).toHaveCount(0);
+    links.push(await field.inputValue());
   }
   const tab = await person();
   await tab.goto(links[0]!);
@@ -102,10 +137,16 @@ test("a second password link ends the first, and the logins of before end with t
   // In the same tab, where only what is behind the # is another.
   await tab.goto(links[1]!);
   await expect(heading(tab, "パスワードの設定")).toBeVisible();
-  await expect(heading(page, "ホーム")).toBeVisible();
   await setPassword(tab, chosen);
   await expect(heading(tab, "ホーム")).toBeVisible();
-  await expect(heading(page, "ログイン")).toBeVisible({ timeout: 15_000 });
+
+  // The list is from before.
+  await expect(row(admin, emailOf("B"))).toContainText("パスワード未設定");
+  await choose(admin, nameOf("B"), makeLink);
+  await expect(question).toBeVisible();
+  await expect(row(admin, emailOf("B"))).not.toContainText("パスワード未設定");
+  await tab.reload();
+  await expect(heading(tab, "ホーム")).toBeVisible();
 });
 
 test("a password link that is used elsewhere meanwhile, or cannot be checked, is told", async ({ person, mock }) => {
@@ -159,7 +200,7 @@ test("an account is changed in its dialog, by keyboard too", async ({ person }) 
   await expect(button(admin, "アカウント：管理する人")).toBeVisible();
 });
 
-test("a stopped account is out until it goes on, and nobody stops their own", async ({ person, mock }) => {
+test("a stopped account is out until it goes on, and nobody shuts themselves out", async ({ person, mock }) => {
   const [admin, page] = [await person("A"), await person("B")];
   const link = await createRoom(page, { coHosts: [] });
   await join(page, link, "司会");
@@ -167,7 +208,7 @@ test("a stopped account is out until it goes on, and nobody stops their own", as
   await tab.goto("/");
   await admin.goto("/accounts");
   await button(admin, `${nameOf("A")}さんの操作`).click();
-  await expect(admin.getByRole("menuitem")).toHaveText(["パスワード設定用リンクを発行", "変更"]);
+  await expect(admin.getByRole("menuitem")).toHaveText(["変更"]);
   await admin.keyboard.press("Escape");
 
   await choose(admin, nameOf("B"), "停止する");
@@ -196,22 +237,26 @@ test("a stopped account is out until it goes on, and nobody stops their own", as
 
 test("what does not work in the list is told there", async ({ person, mock }) => {
   const admin = await person("A");
+  mock.accounts.passwordLink(accountOf(mock, "C"));
   await admin.goto("/accounts");
   await expect(row(admin, emailOf("B"))).toBeVisible();
-  const question = admin.getByRole("dialog", { name: "アカウントを停止" });
+  const question = admin.getByRole("dialog");
   const unreachable = "サーバーに接続できません。";
   await mock.closeApi();
   try {
-    await choose(admin, nameOf("B"), "パスワード設定用リンクを発行");
+    // Nobody loses anything by this one, so there is no question.
+    await choose(admin, nameOf("C"), makeLink);
     await expect(alert(admin)).toContainText(unreachable);
-    await choose(admin, nameOf("B"), "停止する");
-    await question.getByRole("button", { name: "停止する" }).click();
-    await expect(question.getByRole("alert")).toContainText(unreachable);
-    await question.getByRole("button", { name: "やめる" }).click();
+    for (const [action, confirm] of [["停止する", "停止する"], [makeLink, "発行する"]] as const) {
+      await choose(admin, nameOf("B"), action);
+      await question.getByRole("button", { name: confirm }).click();
+      await expect(question.getByRole("alert")).toContainText(unreachable);
+      await question.getByRole("button", { name: "やめる" }).click();
+    }
   } finally {
     await mock.listenApi();
   }
-  await choose(admin, nameOf("B"), "パスワード設定用リンクを発行");
-  await expect(passwordLink(admin, nameOf("B"))).toBeVisible();
+  await choose(admin, nameOf("C"), makeLink);
+  await expect(passwordLink(admin, nameOf("C"))).toBeVisible();
   await expect(alert(admin)).toHaveCount(0);
 });

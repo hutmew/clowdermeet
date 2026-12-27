@@ -648,11 +648,17 @@ impl Server {
         let entered = self
             .store
             .log_in(account, &hash, &device, self.config.login_ttl);
-        let entered = entered.await.unwrap().unwrap();
-        Somebody {
-            account: entered.account,
-            login: entered.login,
+        entered.await.unwrap().unwrap().into()
+    }
+
+    /// The same login as if it had been made in a browser, which has it as its cookie.
+    pub async fn in_browser(&self, who: Caller) -> Caller {
+        if let Some(LoginToken(login)) = &who.login {
+            let change = "update logins set kind = 'browser' where token_hash = sha256($1::bytea)";
+            let change = sqlx::query(change).bind(login.as_bytes());
+            change.execute(&self.pool).await.unwrap();
         }
+        who.by_cookie()
     }
 
     /// A meeting of this account.

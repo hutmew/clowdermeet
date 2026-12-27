@@ -1,7 +1,7 @@
 // What a finished recording has to be like, whatever happened during it.
 import assert from "node:assert/strict";
 import type { Files } from "./meeting.ts";
-import type { WebPerson } from "./people.ts";
+import { WebPerson, type DesktopPerson } from "./people.ts";
 import { lateness, median, sameness, Sound, type Voice } from "./sound.ts";
 import { readTracks, shown, watch, type Picture } from "./video.ts";
 
@@ -72,7 +72,7 @@ export function apart(
 }
 
 /** Somebody with a camera, and the seconds of the audio files in which they were in the room for certain. */
-export type Seen = { person: WebPerson; from?: number; to?: number };
+export type Seen = { person: WebPerson | DesktopPerson; from?: number; to?: number };
 
 /**
  * Checks the last video of a recording as somebody finds it who simply plays it: from the first second to the last its sound is
@@ -98,6 +98,18 @@ export async function videoIsRight(files: Files, n: number, people: Seen[]) {
   const zero = files.manifest.started_at + begins * 1000;
   for (const { person, from: since = begins, to = begins + video.seconds } of people) {
     const from = Math.max(since, begins);
+    if (!(person instanceof WebPerson)) {
+      // Its tone never changes, so it does not tell which picture belongs to it. The clock does.
+      const { lateMs, frozenMs, readable } = shown(pictures, person.look.colour, zero, from - begins, to - begins, []);
+      say(
+        `${person.name} is in ${round(readable * 100)} % of the pictures and still for at most ${round(frozenMs)} ms. ` +
+          `Pictures are ${round(lateMs)} ms late`,
+      );
+      assert.ok(readable > 0.97, `${person.name} is shown`);
+      assert.ok(frozenMs < 500, `${person.name} moves`);
+      assert.ok(Math.abs(lateMs) < 120, `the pictures of ${person.name} are in their place`);
+      continue;
+    }
     const own = { sound: files.only(person.name).sound, zeroMs: files.manifest.started_at };
     const late = apart(person, own, { pictures, begins }, from, to);
     const whole = shown(pictures, person.look.colour, zero, from - begins, to - begins, person.drawn);

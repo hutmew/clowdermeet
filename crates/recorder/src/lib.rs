@@ -86,9 +86,11 @@ pub async fn start(config: RecorderConfig) -> Result<RecorderHandle, RecorderErr
     let runtime = Handle::current();
     // A thread of its own, because it writes to disk and must not hold up the caller's tasks.
     let task = spawn_blocking(move || {
-        runtime.block_on(room::record(
-            &room, events, tracks, recording, zero, stopped,
-        ))
+        runtime.block_on(async {
+            let result = room::record(&room, events, tracks, recording, zero, stopped).await;
+            room::leave(async move { room.close().await }).await;
+            result
+        })
     });
     Ok(RecorderHandle {
         started_at,
@@ -115,7 +117,7 @@ impl RecorderHandle {
         self.stop.closed().await;
     }
 
-    /// Leaves the room, finishes the files and writes `manifest.json`.
+    /// Finishes the files, writes `manifest.json` and leaves the room.
     pub async fn stop(self) -> Result<RecordingManifest, RecorderError> {
         // Fails if the recording has already ended by itself. The result is there all the same.
         let _ = self.stop.send(());

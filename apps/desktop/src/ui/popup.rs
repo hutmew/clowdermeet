@@ -6,12 +6,12 @@ use gpui_kit::base::{FocusTrapElement as _, Popover};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, App, Bounds, ElementId, Focusable as _, Pixels, Role, ScrollHandle, SharedString,
-    Window, div, point, px, size,
+    Anchor, App, Bounds, ElementId, FocusHandle, Focusable as _, Pixels, Role, ScrollHandle,
+    SharedString, TestSupportExt as _, Window, div, point, px, size,
 };
 
 use super::button::{Button, Skin};
-use super::icon::{self, Icon};
+use super::icon::Icon;
 use super::space::Space;
 use super::theme::{self, Typed as _};
 
@@ -22,8 +22,6 @@ pub struct Choice {
     pub name: SharedString,
     /// Given for a choice between several, true for the one in force. That one gets a check mark.
     pub chosen: Option<bool>,
-    /// It opens a page in the browser, and has the sign for it.
-    pub leaves: bool,
     pub choose: Choose,
 }
 
@@ -39,7 +37,6 @@ impl Choice {
             icon: icon.into(),
             name: name.into(),
             chosen: None,
-            leaves: false,
             choose: Rc::new(choose),
         }
     }
@@ -117,13 +114,18 @@ fn lines(
         .offset(px(8.))
         .boundary(within)
         .content(move |menu, window, cx| {
-            let lines = window.use_keyed_state("lines", cx, |_, cx| {
-                choices
-                    .iter()
-                    .map(|_| cx.focus_handle())
-                    .collect::<Vec<_>>()
+            let lines = window.use_keyed_state("lines", cx, |_, _| Vec::<FocusHandle>::new());
+            let lines = lines.update(cx, |lines, cx| {
+                // There may be other choices than at the last time.
+                let left = lines.split_off(choices.len().min(lines.len()));
+                if left.iter().any(|line| line.is_focused(window))
+                    && let Some(last) = lines.last()
+                {
+                    last.focus(window, cx);
+                }
+                lines.resize_with(choices.len(), || cx.focus_handle());
+                lines.clone()
             });
-            let lines = lines.read(cx).clone();
             let focus = menu.focus_handle(cx);
             if focus.is_focused(window)
                 && let Some(first) = lines.first().cloned()
@@ -139,9 +141,11 @@ fn lines(
             let scrolled = scroll.clone();
             let padding = px(8.);
             let words = div()
-                .focus_trap("menu", &focus)
+                .id("menu")
                 .role(Role::Menu)
                 .aria_label(name)
+                .test_support()
+                .focus_trap("menu", &focus)
                 .rounded(theme::radius(window))
                 .border_1()
                 .border_color(theme::LINE)
@@ -149,13 +153,15 @@ fn lines(
                 .shadow(theme::shadow())
                 .text_color(theme::TEXT)
                 .on_key_down(move |event, window, cx| {
-                    let step = match event.keystroke.key.as_str() {
-                        "down" => 1,
-                        "up" => neighbours.len() - 1,
-                        _ => return,
-                    };
+                    let count = neighbours.len();
                     if let Some(at) = neighbours.iter().position(|line| line.is_focused(window)) {
-                        let next = (at + step) % neighbours.len();
+                        let next = match event.keystroke.key.as_str() {
+                            "down" => (at + 1) % count,
+                            "up" => (at + count - 1) % count,
+                            "home" => 0,
+                            "end" => count - 1,
+                            _ => return,
+                        };
                         neighbours[next].focus(window, cx);
                         scrolled.scroll_to_item(next);
                         cx.stop_propagation();
@@ -176,7 +182,6 @@ fn lines(
                     icon,
                     name,
                     chosen,
-                    leaves,
                     choose,
                 } = choice;
                 let is_chosen = chosen == Some(true);
@@ -194,9 +199,6 @@ fn lines(
                 .justify_start()
                 .children(icon.map(|icon| icon.view(px(17.), skin.ink)))
                 .child(div().min_w_0().truncate().child(name))
-                .when(leaves, |line| {
-                    line.child(Icon::Link.view(icon::SMALL, theme::QUIET).ml_auto())
-                })
                 .when(is_chosen, |line| {
                     line.child(Icon::Check.view(px(17.), skin.ink).ml_auto())
                 })

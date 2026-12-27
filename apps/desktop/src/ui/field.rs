@@ -3,14 +3,15 @@
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, Focusable as _, MouseButton, Role, TestSupportExt as _, Window,
-    deferred, div, px,
+    App, Context, Div, Entity, Focusable as _, MouseButton, Role, SharedString,
+    TestSupportExt as _, Window, deferred, div, px,
 };
 
 use super::button::{Button, Skin, ring};
 use super::clause::clause_line;
 use super::icon::{self, Icon};
 use super::theme::{self, Typed as _};
+use super::words::copy as copy_what;
 
 pub const HEIGHT: f32 = 46.4;
 
@@ -43,47 +44,63 @@ pub fn field(
     cx: &App,
 ) -> Div {
     let to_input = input.clone();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(7.))
-        .child(div().typed(theme::LABEL).child(name).on_mouse_down(
-            MouseButton::Left,
-            move |_, window, cx| {
-                to_input.update(cx, |input, cx| input.focus(window, cx));
-                window.prevent_default();
-            },
-        ))
-        .child(face(id, name, input, state, window, cx))
+    labelled(name, move |window, cx| {
+        to_input.update(cx, |input, cx| input.focus(window, cx));
+    })
+    .child(face(id, name.into(), input, state, window, cx))
+}
+
+/// The same for something else that takes what is typed.
+pub fn framed(
+    name: &'static str,
+    focus: impl Fn(&mut Window, &mut App) + 'static,
+    content: impl IntoElement,
+    is_focused: bool,
+    state: State,
+    window: &Window,
+) -> Div {
+    labelled(name, focus).child(frame(content, is_focused, state, window))
+}
+
+fn labelled(name: &'static str, focus: impl Fn(&mut Window, &mut App) + 'static) -> Div {
+    let label = div().typed(theme::LABEL).child(name).on_mouse_down(
+        MouseButton::Left,
+        move |_, window, cx| {
+            focus(window, cx);
+            window.prevent_default();
+        },
+    );
+    div().flex().flex_col().gap(px(7.)).child(label)
 }
 
 /// A link to pass on, with the button that copies it.
 pub fn link_field(
     id: &'static str,
-    name: &'static str,
+    name: impl Into<SharedString>,
     input: &Entity<InputState>,
     copy: impl Fn(&mut Window, &mut App) + 'static,
     window: &Window,
     cx: &App,
 ) -> Div {
     let to_input = input.clone();
+    let name = name.into();
     div()
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(div().typed(theme::PART).child(name))
+        .child(div().typed(theme::PART).child(name.clone()))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(7.))
                 .child(
-                    face(id, name, input, State::Shown, window, cx)
+                    face(id, name.clone(), input, State::Shown, window, cx)
                         .flex_1()
                         .min_w_0(),
                 )
                 .child(
-                    Button::new("copy-link", format!("{name}をコピー"), Skin::NORMAL)
+                    Button::new("copy-link", copy_what(&name), Skin::NORMAL)
                         .min_h(px(HEIGHT))
                         .px(px(11.))
                         .icon(Icon::Copy, icon::SMALL)
@@ -103,27 +120,62 @@ pub fn link_field(
 /// The input without its name.
 fn face(
     id: &'static str,
-    name: &'static str,
+    name: SharedString,
     input: &Entity<InputState>,
     state: State,
     window: &Window,
     cx: &App,
 ) -> Div {
-    let focused = input.focus_handle(cx).is_focused(window);
-    // The words of a small window are larger here, as in the browser.
-    let size = if window.viewport_size().width <= px(655.) {
-        16.
-    } else {
-        14.
-    };
-    let words = theme::Type {
-        size,
-        ..theme::BODY
-    };
-    let line = if focused { theme::ACCENT } else { theme::LINE };
     let ink = match state {
         State::Locked => theme::QUIET,
         _ => theme::TEXT,
+    };
+    let content = div()
+        .size_full()
+        .child(
+            Input::new(input)
+                .id(id)
+                .aria_label(name)
+                .appearance(false)
+                .readonly(matches!(state, State::Locked | State::Shown))
+                // Its own `h` is for several lines only.
+                .min_h_full()
+                .px(px(14.))
+                .py_0()
+                .typed(letters_in(state, window))
+                .text_color(ink),
+        )
+        .child(clause_line(input));
+    let is_focused = input.focus_handle(cx).is_focused(window);
+    frame(content, is_focused, state, window)
+}
+
+/// What is typed. In a small window it is larger, as in the browser.
+pub fn letters(window: &Window) -> theme::Type {
+    letters_in(State::Open, window)
+}
+
+fn letters_in(state: State, window: &Window) -> theme::Type {
+    let is_small = window.viewport_size().width <= px(655.);
+    let size = match state {
+        _ if !is_small => 14.,
+        // Nobody types here, and so more of a link is in sight.
+        State::Shown => 12.,
+        _ => 16.,
+    };
+    theme::Type {
+        size,
+        ..theme::BODY
+    }
+}
+
+/// The borders, with a ring around whatever has the keyboard.
+fn frame(content: impl IntoElement, is_focused: bool, state: State, window: &Window) -> Div {
+    let words = letters_in(state, window);
+    let line = if is_focused {
+        theme::ACCENT
+    } else {
+        theme::LINE
     };
     div()
         .relative()
@@ -139,7 +191,7 @@ fn face(
                 .border_color(line)
                 .bg(theme::TINT),
         )
-        .when(focused, |this| {
+        .when(is_focused, |this| {
             this.child(ring(px(0.), px(3.), theme::SMALL_RADIUS, theme::SOFT))
         })
         .child(
@@ -147,20 +199,8 @@ fn face(
                 .relative()
                 .size_full()
                 .overflow_hidden()
-                .child(
-                    Input::new(input)
-                        .id(id)
-                        .aria_label(name)
-                        .appearance(false)
-                        .readonly(matches!(state, State::Locked | State::Shown))
-                        // Its own `h` is for several lines only.
-                        .min_h_full()
-                        .px(px(14.))
-                        .py_0()
-                        .typed(words)
-                        .text_color(ink),
-                )
-                .child(clause_line(input)),
+                .typed(words)
+                .child(content),
         )
         .when(state == State::Missing, |this| {
             this.child(deferred(missing_hint()))

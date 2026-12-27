@@ -10,8 +10,8 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use clowdermeet_protocol::{
-    Account, ApiError, ErrorCode, LOGIN_HEADER, LoginToken, RecordingAccess, Role, RoomId,
-    SessionToken,
+    Account, ApiError, ErrorCode, LOGIN_HEADER, LoginKind, LoginToken, RecordingAccess, Role,
+    RoomId, SessionToken,
 };
 use serde::de::DeserializeOwned;
 
@@ -115,6 +115,28 @@ pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, value)| value.to_owned())
 }
 
+/// The login that a desktop app sends. None if it cannot be one.
+pub fn login_in_header(headers: &HeaderMap) -> Option<LoginToken> {
+    let login = headers.get(LOGIN_HEADER)?.to_str().ok()?;
+    Some(LoginToken(login.to_owned()))
+}
+
+pub fn login_in_cookie(config: &Config, headers: &HeaderMap) -> Option<LoginToken> {
+    cookie(headers, &cookie_name(config, "login")).map(LoginToken)
+}
+
+/// Whatever brings the login cookie comes out of a page, and a login in the body of the answer would be there for
+/// its scripts to read. Whether the login in the cookie works makes no difference.
+pub fn outside_of_pages(config: &Config, headers: &HeaderMap) -> Result<(), Failure> {
+    match login_in_cookie(config, headers) {
+        Some(_) => Err(Failure::new(
+            ErrorCode::LoginRequired,
+            "only for the desktop app",
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The name of a cookie that belongs to the whole server. With https no other host can set it.
 pub fn cookie_name(config: &Config, name: &str) -> String {
     let prefix = if config.has_https() { "__Host-" } else { "" };
@@ -146,12 +168,13 @@ impl FromRequestParts<Arc<App>> for Credentials {
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Infallible> {
         let headers = &parts.headers;
-        let login = match headers.get(LOGIN_HEADER) {
-            Some(login) => login.to_str().ok().map(str::to_owned),
-            None => cookie(headers, &cookie_name(&app.config, "login")),
+        let login = if headers.contains_key(LOGIN_HEADER) {
+            login_in_header(headers)
+        } else {
+            login_in_cookie(&app.config, headers)
         };
         Ok(Self {
-            login: login.map(LoginToken),
+            login,
             session: bearer(headers),
         })
     }
@@ -161,6 +184,8 @@ impl FromRequestParts<Arc<App>> for Credentials {
 pub struct LoggedIn {
     pub account: Account,
     pub login: LoginToken,
+    /// Where it was made. The way in which it is sent says nothing about that.
+    pub kind: LoginKind,
 }
 
 impl FromRequestParts<Arc<App>> for LoggedIn {
@@ -169,9 +194,13 @@ impl FromRequestParts<Arc<App>> for LoggedIn {
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Failure> {
         let Ok(Credentials { login, .. }) = Credentials::from_request_parts(parts, app).await;
         let login = login.ok_or_else(Failure::no_login)?;
-        let account = app.store.account(&login).await?;
-        let account = account.ok_or_else(Failure::no_login)?;
-        Ok(Self { account, login })
+        let found = app.store.account(&login).await?;
+        let (account, kind) = found.ok_or_else(Failure::no_login)?;
+        Ok(Self {
+            account,
+            login,
+            kind,
+        })
     }
 }
 
@@ -192,20 +221,43 @@ impl LoggedIn {
     }
 }
 
-/// The same, for what is there for a person in a browser. The header of the desktop app is not enough.
+/// The same, for what is there for a person in a browser: with a login of a browser, as its cookie. That of a
+/// desktop app is not enough however it is sent, or whoever has stolen one could make more of them with it.
 pub struct InBrowser(pub LoggedIn);
 
 impl FromRequestParts<Arc<App>> for InBrowser {
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Failure> {
+        let refused = || Failure::new(ErrorCode::LoginRequired, "log in on the web page");
         if parts.headers.contains_key(LOGIN_HEADER) {
-            return Err(Failure::new(
-                ErrorCode::LoginRequired,
-                "log in on the web page",
-            ));
+            return Err(refused());
         }
-        Ok(Self(LoggedIn::from_request_parts(parts, app).await?))
+        let who = LoggedIn::from_request_parts(parts, app).await?;
+        match who.kind {
+            LoginKind::Browser => Ok(Self(who)),
+            LoginKind::App => Err(refused()),
+        }
+    }
+}
+
+/// The same, for what the desktop app does with its own login, which it sends in the header. The answer may have a
+/// login in it.
+pub struct InApp(pub LoggedIn);
+
+impl FromRequestParts<Arc<App>> for InApp {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Failure> {
+        outside_of_pages(&app.config, &parts.headers)?;
+        let who = LoggedIn::from_request_parts(parts, app).await?;
+        match who.kind {
+            LoginKind::App => Ok(Self(who)),
+            LoginKind::Browser => Err(Failure::new(
+                ErrorCode::LoginRequired,
+                "only for the desktop app",
+            )),
+        }
     }
 }
 

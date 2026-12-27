@@ -36,7 +36,7 @@ use url::{Host, Url};
 
 pub use media::{Control, Timing};
 pub use passwords::Place;
-pub use store::{AccountRefusal, Device, OpenError, PasswordRefusal, Store};
+pub use store::{AccountRefusal, Device, Entered, OpenError, PasswordRefusal, Store};
 
 use media::backends::{AudioRecorder, MediaServer, VideoRecorder};
 use passwords::Passwords;

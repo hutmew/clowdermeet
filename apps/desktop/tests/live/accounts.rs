@@ -2,18 +2,23 @@
 
 use clowdermeet_desktop::api::Failure;
 use clowdermeet_desktop::backend::{LoginAttempt, MeetingChange, NotJoined, Reply};
-use clowdermeet_desktop::ui::account::Page;
 use clowdermeet_protocol::{
-    CreateRoomRequest, EntryAnswer, EntryDecision, EntryRequest, ErrorCode, GuestEntry, Meeting,
-    MeetingControl, RecordingAccess, RemovalRequest, RequestToken,
+    Account, CreateAccountRequest, CreateRoomRequest, EntryAnswer, EntryDecision, EntryRequest,
+    ErrorCode, GuestEntry, LoginKind, ManagedAccount, Meeting, MeetingControl, Password,
+    RecordingAccess, RemovalRequest, RequestToken, UpdateAccountRequest,
 };
 use reqwest::StatusCode;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::support::rules::Seat;
 use super::support::stack::{Browser, go_back};
 use super::*;
 
 const RECORDING: RecordingRequest = RecordingRequest::Start(RecordingMode::Audio);
+
+const PASSWORD: &str = "a quiet river in the rain";
+const ANOTHER: &str = "seven paper lanterns at dusk";
+const WRONG: &str = "neither of the two of them";
 
 fn refused<T>(code: ErrorCode) -> Result<T, Failure> {
     Err(Failure::Refused(code))
@@ -35,6 +40,35 @@ impl Client {
         self.log_in(false).await;
     }
 
+    /// Makes an account that nobody has used before. Returns it with the link for its first password.
+    async fn create_account(&self) -> (ManagedAccount, String) {
+        static ACCOUNTS: AtomicU32 = AtomicU32::new(0);
+        let number = ACCOUNTS.fetch_add(1, Ordering::Relaxed);
+        let account = CreateAccountRequest {
+            email: format!("sanka-{number}@example.com"),
+            display_name: format!("参加者F {number}"),
+        };
+        let created = self.backend.create_account(account).await.unwrap();
+        (created.account, created.password_link.url)
+    }
+
+    /// Makes an account with `PASSWORD`, for somebody who is no administrator.
+    async fn create_somebody(&self) -> Account {
+        let (_, link) = self.create_account().await;
+        Browser::set_password(&link, PASSWORD).await.account
+    }
+
+    /// With address and password.
+    async fn enter(&self, email: &str, password: &str) -> Result<Account, Failure> {
+        let password = Password(password.into());
+        self.backend.log_in(email.into(), password).await
+    }
+
+    async fn change_password(&self, current: &str, new: &str) -> Result<Account, Failure> {
+        let [current, new] = [current, new].map(|password| Password(password.into()));
+        self.backend.change_password(current, new).await
+    }
+
     async fn change(&self, room: &RoomId, change: MeetingChange) -> Result<Meeting, Failure> {
         self.backend.change(room.clone(), change).await
     }
@@ -46,9 +80,11 @@ impl Client {
     }
 
     async fn is_not_let_in(&self, invite: &InviteToken, request: Option<&RequestToken>) -> Failure {
+        let (invite, name) = (invite.clone(), String::from("参加者B"));
+        let choices = Choices::default();
         let answer = self
             .backend
-            .join(invite.clone(), "参加者B".into(), request.cloned(), false);
+            .join(invite, name, request.cloned(), choices, false);
         let NotJoined { failure, lost } = answer.await.err().expect("they have to stay outside");
         assert_eq!(lost, None);
         failure
@@ -147,6 +183,7 @@ fn the_browser_brings_a_login_to_the_app() {
     let [app, app_at_the_next_start] = [Client::new(), Client::new()];
     app.runtime.block_on(async {
         let browser = Browser::log_in().await;
+        let mut news = app.backend.new_logins();
         let attempt = app.backend.start_login().await.unwrap();
         let LoginAttempt { page, login } = attempt;
         assert_eq!(page.path(), "/app-login");
@@ -163,23 +200,14 @@ fn the_browser_brings_a_login_to_the_app() {
         assert_eq!(right.status(), StatusCode::OK);
         let text = right.text().await.unwrap();
         assert!(text.contains("ログインしました。アプリに戻ってください。"));
-        let login = login.await.unwrap();
-        assert_eq!(login.account, browser.account);
+        assert_eq!(login.await, Ok(browser.account.clone()));
         assert_eq!(app.backend.account().await, Ok(browser.account.clone()));
         assert!(go_back(&page, "late").await.is_err(), "still listening");
 
         let next = &app_at_the_next_start.backend;
-        let account = next.resume_login(login.login_token).await;
+        let kept = news.recv().await.unwrap().answer;
+        let account = next.resume_login(kept.login_token).await;
         assert_eq!(account, Ok(browser.account.clone()));
-
-        // The pages that the app leaves to the browser are there.
-        let room = app.create(Vec::new(), GuestEntry::Ask).await.room_id;
-        let site = app.backend.web_address().await.unwrap();
-        for page in [Page::Recordings(room), Page::Settings, Page::Accounts] {
-            let address = page.address(&site, &browser.account.id);
-            let shown = reqwest::get(address).await.unwrap();
-            assert_eq!(shown.status(), StatusCode::OK, "{page:?}");
-        }
 
         app.backend.log_out().await.unwrap();
         assert_eq!(next.account().await, refused(ErrorCode::LoginRequired));
@@ -318,7 +346,7 @@ fn the_settings_of_a_meeting_decide_who_comes_in() {
             GuestEntry::Open
         );
 
-        // What the lobby shows to somebody who is not on the list, and to somebody who is.
+        // What the page before joining shows to somebody who is not on the list, and to somebody who is.
         let door = async |client: &Client, invite: &InviteToken| {
             let info = client.backend.invite(invite.clone()).await;
             info.map(|info| (info.role, info.entry, info.recording_active))
@@ -345,7 +373,8 @@ fn the_settings_of_a_meeting_decide_who_comes_in() {
         guest.backend.leave().await;
         let lost = LostCall {
             access: guests_view.access.clone(),
-            muted: false,
+            choices: Choices::default(),
+            stay: None,
         };
         let back = guest.backend.rejoin(lost, true).await;
         let mut guests_view = back.map_err(|not_joined| not_joined.failure).unwrap();
@@ -428,7 +457,7 @@ fn a_new_role_shows_during_the_call() {
         let LoginAttempt { page, login } = person.backend.start_login().await.unwrap();
         let back = browser.allow(&page).await.unwrap();
         assert_eq!(back.status(), StatusCode::OK);
-        let account = login.await.unwrap().account.id;
+        let account = login.await.unwrap().id;
         let role = person.backend.identify(access.clone()).await;
         assert_eq!(role, Ok(Role::Guest));
 
@@ -563,9 +592,11 @@ fn whoever_asks_is_let_in_and_can_be_taken_out_again() {
         assert_eq!(guest.check(invite, request).await, Ok(let_in));
         // As if the recording had begun just now. The request is used by then, and the session leads in.
         let name = "参加者D".into();
+        let (invite_again, request_again) = (invite.clone(), Some(request.clone()));
+        let choices = Choices::default();
         let answer = guest
             .backend
-            .join(invite.clone(), name, Some(request.clone()), false);
+            .join(invite_again, name, request_again, choices, false);
         let NotJoined { failure, lost } = answer.await.err().expect("nobody has told them");
         assert_eq!(failure, Failure::Recorded);
         assert_eq!(hosts_view.call.state.borrow().members.len(), 1);
@@ -593,7 +624,8 @@ fn whoever_asks_is_let_in_and_can_be_taken_out_again() {
         // There is no way back but to ask again.
         let lost = LostCall {
             access: guests_view.access.clone(),
-            muted: false,
+            choices: Choices::default(),
+            stay: None,
         };
         let back = guest.backend.rejoin(lost, true).await.err().unwrap();
         assert_eq!(back, Failure::Refused(ErrorCode::Unauthorized).into());
@@ -721,10 +753,8 @@ fn whoever_is_taken_out_without_a_connection_does_not_slip_back_in() {
         let (mut joined, clock) = api.join(invite, "参加者B".into(), None).await.unwrap();
         let (url, way) = way_to(&joined.livekit_url).await;
         joined.livekit_url = url;
-        let granted = watch::Sender::new(Permission::Granted).subscribe();
         let leave = watch::Sender::new(());
-        let leaving = leave.subscribe();
-        let call = call::connect(&joined, AudioMode::Synthetic, false, granted, leaving).await;
+        let call = connect(&joined, Permissions::granted(), leave.subscribe()).await;
         let access = RoomAccess {
             room: room.clone(),
             session: joined.session_token.clone(),
@@ -735,6 +765,7 @@ fn whoever_is_taken_out_without_a_connection_does_not_slip_back_in() {
             logged_in_as: joined.logged_in_as,
             access: access.clone(),
             clock,
+            stay: None,
             call: call.unwrap(),
         };
         until(&mut hosts_view, "the guest is heard", hears_somebody).await;
@@ -760,14 +791,316 @@ fn whoever_is_taken_out_without_a_connection_does_not_slip_back_in() {
         })
         .await;
 
-        // The lobby tries this next, because the connection was lost, and then says that it is over.
+        // The app tries this next, because the connection was lost, and then says that it is over.
         let lost = LostCall {
             access,
-            muted: false,
+            choices: Choices::default(),
+            stay: None,
         };
         let back = guest.backend.rejoin(lost, true).await.err().unwrap();
         assert_eq!(back, Failure::Refused(ErrorCode::Unauthorized).into());
         assert!(!is_back.is_finished(), "somebody has seen them again");
         host.backend.leave().await;
+    });
+}
+
+#[test]
+#[ignore = "needs scripts/with-stack.sh --server"]
+fn a_password_brings_a_login_to_the_app() {
+    let _alone = alone();
+    let [administrator, app, app_at_the_next_start] = std::array::from_fn(|_| Client::new());
+    app.runtime.block_on(async {
+        administrator.become_somebody().await;
+        let account = administrator.create_somebody().await;
+        let mut news = app.backend.new_logins();
+        for (email, password) in [
+            (&*account.email, WRONG),
+            ("nobody@example.com", PASSWORD),
+            ("no address", PASSWORD),
+        ] {
+            let answer = app.enter(email, password).await;
+            assert_eq!(answer, refused(ErrorCode::LoginFailed), "{email}");
+        }
+        assert!(!app.backend.has_login());
+
+        // An address is the same in capital letters.
+        let email = format!(" {} ", account.email.to_uppercase());
+        assert_eq!(app.enter(&email, PASSWORD).await, Ok(account.clone()));
+        assert_eq!(app.backend.account().await, Ok(account.clone()));
+
+        let kept = news.recv().await.unwrap().answer;
+        assert!(news.try_recv().is_err(), "a wrong password was a login");
+        let next = &app_at_the_next_start.backend;
+        assert_eq!(next.resume_login(kept.login_token).await, Ok(account));
+        app.backend.log_out().await.unwrap();
+        assert_eq!(next.account().await, refused(ErrorCode::LoginRequired));
+    });
+}
+
+#[test]
+#[ignore = "needs scripts/with-stack.sh --server"]
+fn another_password_ends_the_other_logins_during_a_call() {
+    let _alone = alone();
+    let [host, first, second] = std::array::from_fn(|_| Client::new());
+    host.runtime.block_on(async {
+        host.become_somebody().await;
+        let account = host.create_somebody().await;
+        for app in [&first, &second] {
+            app.enter(&account.email, PASSWORD).await.unwrap();
+        }
+        let invited = InvitedAccount {
+            account_id: account.id.clone(),
+            co_host: true,
+        };
+        let meeting = host.create(vec![invited], GuestEntry::Open).await;
+        let invite = &invite_of(&meeting);
+        let mut hosts_view = host.join(invite, "参加者A").await;
+        let mut own_view = second.join(invite, "参加者B").await;
+        let ourselves = own_id(&own_view);
+        let mut views = [&mut hosts_view, &mut own_view];
+        until_all_see(&mut views, &ourselves, Role::CoHost).await;
+
+        for (current, new, code) in [
+            (WRONG, ANOTHER, ErrorCode::LoginFailed),
+            (PASSWORD, "too short", ErrorCode::InvalidRequest),
+            (PASSWORD, "aaaaaaaaaaaaaaaaaaaa", ErrorCode::WeakPassword),
+        ] {
+            assert_eq!(first.change_password(current, new).await, refused(code));
+        }
+        assert_eq!(second.backend.account().await, Ok(account.clone()));
+
+        let changed = first.change_password(PASSWORD, ANOTHER).await;
+        assert_eq!(changed, Ok(account.clone()));
+        assert_eq!(first.backend.account().await, Ok(account.clone()));
+        let logins = first.backend.logins().await.unwrap();
+        let logins: Vec<_> = logins.iter().map(|one| (one.kind, one.current)).collect();
+        assert_eq!(logins, [(LoginKind::App, true)]);
+
+        // The other one stays in the call, as a guest.
+        until_all_see(&mut views, &ourselves, Role::Guest).await;
+        let [_, own_view] = views;
+        assert_eq!(own_view.call.state.borrow().connection, Connection::Online);
+        let answer = second.backend.account().await;
+        assert_eq!(answer, refused(ErrorCode::LoginRequired));
+        let answer = second.enter(&account.email, PASSWORD).await;
+        assert_eq!(answer, refused(ErrorCode::LoginFailed));
+        second.enter(&account.email, ANOTHER).await.unwrap();
+        let role = second.backend.identify(own_view.access.clone()).await;
+        assert_eq!(role, Ok(Role::CoHost));
+        for client in [&second, &host] {
+            client.backend.leave().await;
+        }
+    });
+}
+
+/// By its mark the server tells the app of the owner from everybody else who types this address.
+#[test]
+#[ignore = "needs scripts/with-stack.sh --server"]
+fn strangers_with_wrong_passwords_do_not_keep_the_owner_out() {
+    let _alone = alone();
+    let [administrator, app, app_at_the_next_start, stranger] =
+        std::array::from_fn(|_| Client::new());
+    app.runtime.block_on(async {
+        administrator.become_somebody().await;
+        let account = administrator.create_somebody().await;
+        let mut news = app.backend.new_logins();
+        app.enter(&account.email, PASSWORD).await.unwrap();
+        let kept = news.recv().await.unwrap().answer;
+        app.backend.log_out().await.unwrap();
+
+        let mut wrong = 0;
+        while stranger.enter(&account.email, WRONG).await == refused(ErrorCode::LoginFailed) {
+            wrong += 1;
+            assert!(wrong < 10, "nothing stops them");
+        }
+        // Also with the right one.
+        let too_many = refused(ErrorCode::TooManyAttempts);
+        assert_eq!(stranger.enter(&account.email, PASSWORD).await, too_many);
+
+        // The login has ended, and the mark is still good, also after the next start.
+        assert_eq!(
+            app.enter(&account.email, PASSWORD).await,
+            Ok(account.clone())
+        );
+        let next = &app_at_the_next_start;
+        next.backend.resume_mark(kept.mark);
+        assert_eq!(
+            next.enter(&account.email, PASSWORD).await,
+            Ok(account.clone())
+        );
+        // That helps nobody else.
+        assert_eq!(stranger.enter(&account.email, PASSWORD).await, too_many);
+    });
+}
+
+#[test]
+#[ignore = "needs scripts/with-stack.sh --server"]
+fn people_look_after_their_own_account() {
+    let _alone = alone();
+    let [administrator, app, other_app] = std::array::from_fn(|_| Client::new());
+    app.runtime.block_on(async {
+        administrator.become_somebody().await;
+        let taken = administrator.create_somebody().await.display_name;
+        // Setting the password has logged a browser in.
+        let account = administrator.create_somebody().await;
+        for app in [&other_app, &app] {
+            app.enter(&account.email, PASSWORD).await.unwrap();
+        }
+
+        let renamed = app.backend.rename("参加者E".into()).await.unwrap();
+        assert_eq!(renamed.display_name, "参加者E");
+        assert_eq!(app.backend.account().await, Ok(renamed.clone()));
+        let people = administrator.backend.people().await.unwrap();
+        let found = people.iter().find(|person| person.id == account.id);
+        assert_eq!(found.unwrap().display_name, "参加者E");
+        let answer = app.backend.rename(taken).await;
+        assert_eq!(answer, refused(ErrorCode::Conflict));
+        let answer = app.backend.rename("   ".into()).await;
+        assert_eq!(answer, refused(ErrorCode::InvalidRequest));
+        assert_eq!(app.backend.account().await, Ok(renamed));
+
+        let logins = app.backend.logins().await.unwrap();
+        let [own, others, browser] = &logins[..] else {
+            panic!("{logins:?}");
+        };
+        assert_eq!((own.kind, own.current), (LoginKind::App, true));
+        assert_eq!((others.kind, others.current), (LoginKind::App, false));
+        assert_eq!(browser.kind, LoginKind::Browser);
+
+        app.backend.end_login(others.id.clone()).await.unwrap();
+        let answer = other_app.backend.account().await;
+        assert_eq!(answer, refused(ErrorCode::LoginRequired));
+        let again = app.backend.end_login(others.id.clone()).await;
+        assert_eq!(again, refused(ErrorCode::NotFound));
+        assert_eq!(app.backend.logins().await.unwrap().len(), 2);
+        app.backend.end_other_logins().await.unwrap();
+        let logins = app.backend.logins().await.unwrap();
+        assert!(matches!(&logins[..], [left] if left.current), "{logins:?}");
+    });
+}
+
+#[test]
+#[ignore = "needs scripts/with-stack.sh --server"]
+fn an_administrator_looks_after_the_accounts() {
+    let _alone = alone();
+    let [administrator, person] = [Client::new(), Client::new()];
+    administrator.runtime.block_on(async {
+        administrator.become_somebody().await;
+        let backend = &administrator.backend;
+        let (created, first_link) = administrator.create_account().await;
+        assert!(!created.is_admin && !created.disabled && !created.has_password);
+        let in_the_list = async || {
+            let accounts = backend.accounts().await.unwrap();
+            let mut accounts = accounts.into_iter();
+            accounts.find(|account| account.id == created.id).unwrap()
+        };
+        assert_eq!(in_the_list().await, created);
+        for (email, display_name) in [
+            (created.email.to_uppercase(), "参加者D".to_owned()),
+            ("sanka-d@example.com".into(), created.display_name.clone()),
+        ] {
+            let taken = CreateAccountRequest {
+                email,
+                display_name,
+            };
+            let answer = backend.create_account(taken).await;
+            assert_eq!(answer, refused(ErrorCode::Conflict));
+        }
+
+        // A new link ends the one before, which is how one that went astray is made useless.
+        let link = backend.password_link(created.id.clone()).await.unwrap().url;
+        assert_ne!(link, first_link);
+        let account = Browser::set_password(&link, PASSWORD).await.account;
+        assert!(in_the_list().await.has_password);
+        let logged_in = person.enter(&created.email, PASSWORD).await;
+        assert_eq!(logged_in, Ok(account.clone()));
+
+        // Nothing of this is for others.
+        let forbidden = ErrorCode::Forbidden;
+        let as_it_is = UpdateAccountRequest {
+            email: created.email.clone(),
+            display_name: created.display_name.clone(),
+            disabled: false,
+        };
+        let theirs = &person.backend;
+        assert_eq!(theirs.accounts().await, refused(forbidden));
+        let new = CreateAccountRequest {
+            email: "sanka-d@example.com".into(),
+            display_name: "参加者D".into(),
+        };
+        assert_eq!(theirs.create_account(new).await, refused(forbidden));
+        let change = theirs.change_account(created.id.clone(), as_it_is.clone());
+        assert_eq!(change.await, refused(forbidden));
+        let link = theirs.password_link(created.id.clone()).await;
+        assert_eq!(link, refused(forbidden));
+
+        let invited = InvitedAccount {
+            account_id: created.id.clone(),
+            co_host: false,
+        };
+        let meeting = administrator.create(vec![invited], GuestEntry::Open).await;
+        let mut view = person.join(&invite_of(&meeting), "参加者B").await;
+        let ourselves = own_id(&view);
+        until_all_see(&mut [&mut view], &ourselves, Role::Invited).await;
+
+        // Another address and name end no login.
+        let edited = UpdateAccountRequest {
+            email: format!("new-{}", created.email),
+            display_name: format!("{} さん", created.display_name),
+            disabled: false,
+        };
+        let changed = backend.change_account(created.id.clone(), edited.clone());
+        let changed = changed.await.unwrap();
+        assert_eq!(
+            (&changed.email, &changed.display_name),
+            (&edited.email, &edited.display_name)
+        );
+        assert_eq!(in_the_list().await, changed);
+        assert_eq!(theirs.account().await.unwrap().email, edited.email);
+
+        // A link for somebody who has a password ends that and the logins at once. The call goes on.
+        let link = backend.password_link(created.id.clone()).await.unwrap().url;
+        until_all_see(&mut [&mut view], &ourselves, Role::Guest).await;
+        assert_eq!(theirs.account().await, refused(ErrorCode::LoginRequired));
+        assert!(!in_the_list().await.has_password);
+        let answer = person.enter(&edited.email, PASSWORD).await;
+        assert_eq!(answer, refused(ErrorCode::LoginFailed));
+        Browser::set_password(&link, ANOTHER).await;
+        person.enter(&edited.email, ANOTHER).await.unwrap();
+        let role = theirs.identify(view.access.clone()).await;
+        assert_eq!(role, Ok(Role::Invited));
+        until_all_see(&mut [&mut view], &ourselves, Role::Invited).await;
+
+        // Stopped, and resumed with the password from before.
+        let stopped = UpdateAccountRequest {
+            disabled: true,
+            ..edited.clone()
+        };
+        let changed = backend.change_account(created.id.clone(), stopped).await;
+        assert!(changed.unwrap().disabled);
+        until_all_see(&mut [&mut view], &ourselves, Role::Guest).await;
+        assert_eq!(view.call.state.borrow().connection, Connection::Online);
+        assert_eq!(theirs.account().await, refused(ErrorCode::LoginRequired));
+        let answer = person.enter(&edited.email, ANOTHER).await;
+        assert_eq!(answer, refused(ErrorCode::LoginFailed));
+        let link = backend.password_link(created.id.clone()).await;
+        assert_eq!(link, refused(ErrorCode::Conflict));
+        let resumed = backend.change_account(created.id.clone(), edited.clone());
+        assert!(!resumed.await.unwrap().disabled);
+        person.enter(&edited.email, ANOTHER).await.unwrap();
+        theirs.leave().await;
+
+        // Administrators cannot shut themselves out.
+        let ourselves = backend.account().await.unwrap();
+        let link = backend.password_link(ourselves.id.clone()).await;
+        assert_eq!(link, refused(ErrorCode::Conflict));
+        let stopped = UpdateAccountRequest {
+            email: ourselves.email.clone(),
+            display_name: ourselves.display_name.clone(),
+            disabled: true,
+        };
+        let change = backend.change_account(ourselves.id.clone(), stopped).await;
+        assert_eq!(change, refused(ErrorCode::Conflict));
+        assert_eq!(backend.account().await, Ok(ourselves));
     });
 }

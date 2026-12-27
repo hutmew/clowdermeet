@@ -1,6 +1,7 @@
-//! The window: the dashboard and its pages for whoever is logged in, the lobby, and the room.
+//! The windows of the app: the pages for whoever is logged in, the way into a call, and the call.
 
 pub mod account;
+pub mod accounts;
 pub mod assistant;
 mod backdrop;
 pub mod button;
@@ -9,23 +10,38 @@ mod choice;
 mod clause;
 pub mod create;
 mod dates;
+pub mod devices;
 mod dialog;
+pub mod ended;
 mod field;
-pub mod frame;
+pub mod files;
+mod frame;
+mod gate;
+mod go;
 pub mod home;
 pub mod icon;
-pub mod lobby;
-mod meeting;
+pub mod link;
+pub mod login_page;
+pub mod meeting;
 pub mod menu;
 pub mod notes;
 pub mod outside;
+pub mod own_settings;
 mod page;
+mod page_state;
 pub mod parts;
+mod pasted;
 mod people_picker;
+pub mod player;
 pub mod popup;
+pub mod prejoin;
 pub mod recording;
+pub mod records;
+pub mod returning;
 pub mod room;
+pub mod secret;
 mod settings;
+pub mod shared;
 mod space;
 mod text;
 pub mod theme;
@@ -33,267 +49,249 @@ mod toast;
 mod video;
 pub mod words;
 
-use std::rc::Rc;
-use std::time::Duration;
-
-use clowdermeet_protocol::{ErrorCode, Meeting, Role};
-use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, Subscription, Window, div};
+use gpui_kit::{
+    AnyView, App, Bounds, Context, Entity, EventEmitter, Subscription, Task, Window, WindowBounds,
+    WindowId, WindowOptions,
+};
 
-use crate::api::Failure;
-use crate::backend::{Backend, Joined};
 use crate::call::EndReason;
-use account::{Login, LoginEvent, Who};
-use assistant::Assistant;
-use backdrop::Behind;
-use create::{Create, CreateEvent};
-use home::{Home, HomeEvent};
-use lobby::{Lobby, LobbyEvent, Pace, Prefill};
-use meeting::{MeetingEvent, MeetingPage};
-use outside::Outside;
-use page::Page;
-use room::{RoomEvent, RoomView};
-use words::NOT_YOURS;
+use crate::saving::SavingEvent;
+use ended::Ended;
+pub use frame::first_size;
+use frame::{Frame, least_size, titlebar};
+use gate::{Gate, Wanted};
+pub use go::{Ending, Entered, Go, Pace, Prefill};
+use link::LinkPage;
+use prejoin::Prejoin;
+use records::{Records, RecordsFrom};
+use returning::Returning;
+use room::RoomView;
+use shared::Shared;
+use toast::Toast;
 
-/// How long quitting waits at most until the others can see that we are gone. gpui itself waits for
-/// 200 ms, too short while a join is under way: whoever has been let in by then would stay in the room
-/// for another 20 s.
-pub const GOODBYE: Duration = Duration::from_secs(2);
-
-/// The whole window, below the title bar.
-pub struct AppView {
-    backend: Rc<dyn Backend>,
-    login: Entity<Login>,
-    screen: Screen,
-    /// Link and name of the last call, to make coming back easy.
-    last: Option<(String, String)>,
-    _screen_events: Subscription,
-    _login_events: [Subscription; 2],
+/// Opens a window that begins with this: see `AppView::new`.
+pub fn open(shared: Shared, start: Prefill, cx: &mut App) -> Task<anyhow::Result<Entity<AppView>>> {
+    let in_sight = shared.outside.in_sight;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            first_size(),
+            cx,
+        ))),
+        window_min_size: Some(least_size()),
+        show: in_sight,
+        focus: in_sight,
+        titlebar: Some(titlebar("clowdermeet")),
+        ..Default::default()
+    };
+    let opening = gpui_kit::open_window(options, cx, |window, cx| {
+        let app = cx.new(|cx| AppView::new(shared, start, window, cx));
+        cx.new(|_| Frame::new(app))
+    });
+    if in_sight {
+        // A window behind other windows gets no frames, so nothing would be drawn.
+        cx.activate(true);
+    }
+    cx.spawn(async move |cx| {
+        let (_, frame) = opening.await?;
+        Ok(cx.update(|cx| frame.read(cx).page().clone()))
+    })
 }
 
-enum Screen {
-    /// Nobody knows yet whether somebody is logged in. What the lobby gets if nobody is.
-    Starting(Box<(Page, Prefill)>),
-    Home(Entity<Home>),
-    Create(Entity<Create>),
-    Meeting(Entity<MeetingPage>),
-    Lobby(Entity<Lobby>),
-    Room(Entity<RoomView>),
+/// Everything in one window, below the title bar.
+pub struct AppView {
+    shared: Shared,
+    window: WindowId,
+    screen: AnyView,
+    in_call: bool,
+    /// From the command line, for whoever has no account with a name.
+    name: Option<String>,
+    _goes: Subscription,
+    _savings: Subscription,
 }
 
 impl AppView {
-    /// Starts in the lobby if there is a link, and otherwise on the dashboard if somebody is logged in.
+    /// With a link it begins on the page before joining, whoever is logged in, and otherwise on the first page.
     pub fn new(
-        backend: Rc<dyn Backend>,
-        outside: Outside,
-        prefill: Prefill,
+        shared: Shared,
+        start: Prefill,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let login = cx.new(|cx| Login::new(backend.clone(), outside, cx));
-        // The hook of the app and not of this view, which is already gone when the app quits because
-        // its window was closed.
-        let calls = backend.clone();
-        App::on_app_quit(cx, move |cx| {
-            let goodbye = cx
-                .foreground_executor()
-                .block_with_timeout(GOODBYE, calls.leave());
-            if goodbye.is_err() {
-                tracing::warn!("quit before the others could see it");
-            }
-            std::future::ready(())
+        // A window that is closed has no call any more.
+        cx.on_release(|this, cx| {
+            let window = this.window;
+            this.shared
+                .calls
+                .update(cx, |calls, cx| calls.release(window, cx));
         })
         .detach();
-        let login_events = [
-            cx.observe_in(&login, window, |this, _, window, cx| this.start(window, cx)),
-            cx.subscribe_in(&login, window, |this, _, event, window, cx| {
-                if let LoginEvent::LoggedOut { by_server } = event {
-                    this.on_logged_out(*by_server, window, cx);
-                }
-            }),
-        ];
-        let has_link = prefill.link.is_some();
-        let empty = Page::new(Behind::Glow, cx);
-        let mut view = Self {
-            backend,
-            login,
-            screen: Screen::Starting(Box::new((empty, prefill))),
-            last: None,
-            _screen_events: Subscription::new(|| {}),
-            _login_events: login_events,
+        let shared = Shared {
+            toast: cx.new(|_| Toast::new()),
+            ..shared
         };
-        if has_link {
-            view.open_first_lobby(window, cx);
-        }
+        // What becomes of a file that is being saved, also when the list is no longer there.
+        let savings = cx.subscribe(&shared.savings, |this, _, event, cx| {
+            let text = match event {
+                SavingEvent::Saved(_) => words::records::SAVED,
+                SavingEvent::Failed(_) => words::records::NOT_SAVED,
+            };
+            let toast = &this.shared.toast;
+            toast.update(cx, |toast, cx| toast.say(text, cx));
+        });
+        let mut view = Self {
+            shared,
+            window: window.window_handle().window_id(),
+            screen: cx.new(|_| gpui_kit::Empty).into(),
+            in_call: false,
+            name: start.name.clone(),
+            _goes: Subscription::new(|| {}),
+            _savings: savings,
+        };
+        let first = match start.link.is_empty() {
+            true => Go::Home,
+            false => Go::prejoin(start),
+        };
+        view.go(first, window, cx);
         view
     }
 
-    /// Leaves the empty page as soon as it is known who is logged in.
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let login = self.login.read(cx);
-        if !matches!(self.screen, Screen::Starting(_)) || *login.who() == Who::Unread {
-            return;
-        }
-        match login.is_logged_in() {
-            true => self.open_home(window, cx),
-            false => self.open_first_lobby(window, cx),
+    fn go(&mut self, go: Go, window: &mut Window, cx: &mut Context<Self>) {
+        let shared = self.shared.clone();
+        match go {
+            Go::Home if self.in_call => self.open_beside(cx),
+            Go::Home if !shared.login.read(cx).is_offered() => self.go(Go::Link, window, cx),
+            Go::Home => self.open_gate(Wanted::Home, window, cx),
+            Go::Link => {
+                let link = cx.new(|cx| LinkPage::new(shared, window, cx));
+                self.show(link, window, cx);
+            }
+            Go::Create => self.open_gate(Wanted::Create, window, cx),
+            Go::Meeting { meeting, is_new } => {
+                let room = meeting.room_id.clone();
+                let known = Some((meeting, is_new));
+                self.open_gate(Wanted::Meeting { room, known }, window, cx);
+            }
+            Go::Records(room) => self.open_gate(Wanted::Records(room), window, cx),
+            Go::RecordsAfterCall(ending) => {
+                self.say_no_more(cx);
+                let from = RecordsFrom::Call(ending);
+                let records = cx.new(|cx| Records::new(from, shared, window, cx));
+                self.show(records, window, cx);
+            }
+            Go::Settings => self.open_gate(Wanted::Settings, window, cx),
+            Go::Accounts => self.open_gate(Wanted::Accounts, window, cx),
+            Go::LogOut => {
+                // The next page is there because of this, so it does not have to ask for a login.
+                shared.login.update(cx, |login, cx| login.log_out(cx));
+                self.go(Go::Home, window, cx);
+            }
+            Go::Prejoin(prefill) => self.come_in(*prefill, window, cx),
+            Go::Joined(entered) => {
+                if let Some(entered) = entered.take() {
+                    let room = cx.new(|cx| RoomView::new(entered, shared, window, cx));
+                    self.stand(room, window, cx);
+                    self.in_call = true;
+                }
+            }
+            Go::Ended(ending) => {
+                if ending.reason == EndReason::ConnectionLost && self.has_place(&ending.again) {
+                    self.come_in(ending.again.clone(), window, cx);
+                } else {
+                    self.say_no_more(cx);
+                    let ended = cx.new(|cx| Ended::new(ending, shared, window, cx));
+                    self.show(ended, window, cx);
+                }
+            }
         }
     }
 
-    fn open_first_lobby(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Screen::Starting(starting) = &mut self.screen {
-            let prefill = std::mem::take(&mut starting.1);
-            self.open_lobby(prefill, window, cx);
+    /// The words that are still there belong to the page before.
+    fn say_no_more(&self, cx: &mut Context<Self>) {
+        self.shared.toast.update(cx, Toast::clear);
+    }
+
+    /// They were in the call a short while ago.
+    fn has_place(&self, prefill: &Prefill) -> bool {
+        let stay = prefill.lost.as_ref().and_then(|lost| lost.stay);
+        stay.is_some_and(|stay| !stay.is_over((self.shared.outside.now)()))
+    }
+
+    fn come_in(&mut self, mut prefill: Prefill, window: &mut Window, cx: &mut Context<Self>) {
+        let shared = self.shared.clone();
+        let own_window = self.window;
+        let comes_back = self.has_place(&prefill)
+            && shared
+                .calls
+                .update(cx, |calls, cx| calls.claim(own_window, cx));
+        if comes_back {
+            let returning = cx.new(|cx| Returning::new(prefill, shared, window, cx));
+            self.stand(returning, window, cx);
+        } else {
+            if shared.login.read(cx).name().is_none() {
+                prefill.name = prefill.name.or_else(|| self.name.clone());
+            }
+            let prejoin = cx.new(|cx| Prejoin::new(prefill, shared, window, cx));
+            self.show(prejoin, window, cx);
         }
     }
 
-    /// Those pages need a login. The lobby and the call go on without one.
-    fn on_logged_out(&mut self, by_server: bool, window: &mut Window, cx: &mut Context<Self>) {
-        match self.screen {
-            Screen::Home(_) | Screen::Create(_) | Screen::Meeting(_) => {}
-            Screen::Starting(_) | Screen::Lobby(_) | Screen::Room(_) => return,
-        }
-        self.open_lobby(Prefill::default(), window, cx);
-        if let (Screen::Lobby(lobby), true) = (&self.screen, by_server) {
-            let why = Failure::Refused(ErrorCode::LoginRequired).to_string();
-            lobby.update(cx, |lobby, cx| lobby.say(why, cx));
-        }
+    fn open_gate(&mut self, wanted: Wanted, window: &mut Window, cx: &mut Context<Self>) {
+        let shared = self.shared.clone();
+        let gate = cx.new(|cx| Gate::new(wanted, shared, window, cx));
+        self.show(gate, window, cx);
     }
 
-    fn go_to(&mut self, screen: Screen, events: Subscription, cx: &mut Context<Self>) {
-        // Whoever waits for the browser sees that on the page that they leave.
-        self.login.update(cx, |login, cx| login.cancel(cx));
-        self.screen = screen;
-        self._screen_events = events;
+    /// For every screen that has no call.
+    fn show<Screen: Render + EventEmitter<Go>>(
+        &mut self,
+        screen: Entity<Screen>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let own_window = self.window;
+        self.shared
+            .calls
+            .update(cx, |calls, cx| calls.release(own_window, cx));
+        self.stand(screen, window, cx);
+    }
+
+    fn stand<Screen: Render + EventEmitter<Go>>(
+        &mut self,
+        screen: Entity<Screen>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._goes = cx.subscribe_in(&screen, window, |this, _, go, window, cx| {
+            this.go(go.clone(), window, cx);
+        });
+        self.screen = screen.into();
+        self.in_call = false;
         cx.notify();
     }
 
-    fn open_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (backend, login) = (self.backend.clone(), self.login.clone());
-        let home = cx.new(|cx| Home::new(backend, login, window, cx));
-        let events = cx.subscribe_in(&home, window, |this, _, event, window, cx| match event {
-            HomeEvent::New => this.open_create(window, cx),
-            HomeEvent::Join(link) => this.open_lobby_with(link.clone(), window, cx),
-            HomeEvent::Settings(meeting) => {
-                this.open_meeting(Meeting::clone(meeting), false, window, cx);
-            }
-        });
-        self.go_to(Screen::Home(home), events, cx);
-    }
-
-    fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (backend, login) = (self.backend.clone(), self.login.clone());
-        let create = cx.new(|cx| Create::new(backend, login, window, cx));
-        let events = cx.subscribe_in(&create, window, |this, _, event, window, cx| match event {
-            CreateEvent::Created(meeting) => {
-                this.open_meeting(Meeting::clone(meeting), true, window, cx);
-            }
-            CreateEvent::Home => this.open_home(window, cx),
-        });
-        self.go_to(Screen::Create(create), events, cx);
-    }
-
-    fn open_meeting(
-        &mut self,
-        meeting: Meeting,
-        is_new: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (backend, login) = (self.backend.clone(), self.login.clone());
-        let page = cx.new(|cx| MeetingPage::new(meeting, is_new, backend, login, window, cx));
-        let events = cx.subscribe_in(&page, window, |this, _, event, window, cx| match event {
-            MeetingEvent::Home => this.open_home(window, cx),
-            MeetingEvent::Gone => {
-                this.open_home(window, cx);
-                if let Screen::Home(home) = &this.screen {
-                    home.update(cx, |home, cx| home.say(NOT_YOURS, cx));
-                }
-            }
-            MeetingEvent::Join(link) => this.open_lobby_with(link.clone(), window, cx),
-        });
-        self.go_to(Screen::Meeting(page), events, cx);
-    }
-
-    fn open_lobby_with(&mut self, link: String, window: &mut Window, cx: &mut Context<Self>) {
-        let prefill = Prefill {
-            link: Some(link),
-            ..Prefill::default()
+    /// Everything outside the call works in the other window. The call goes on in this one.
+    fn open_beside(&self, cx: &mut Context<Self>) {
+        let mut windows = cx.windows().into_iter();
+        let Some(other) = windows.find(|other| other.window_id() != self.window) else {
+            let start = Prefill {
+                name: self.name.clone(),
+                ..Prefill::default()
+            };
+            return open(self.shared.clone(), start, cx).detach_and_log_err(cx);
         };
-        self.open_lobby(prefill, window, cx);
-    }
-
-    fn open_lobby(&mut self, prefill: Prefill, window: &mut Window, cx: &mut Context<Self>) {
-        let (backend, login) = (self.backend.clone(), self.login.clone());
-        let lobby = cx.new(|cx| Lobby::new(backend, prefill, login, window, cx));
-        let events = cx.subscribe_in(&lobby, window, |this, lobby, event, window, cx| {
-            let joined = match event {
-                LobbyEvent::Home => return this.open_home(window, cx),
-                LobbyEvent::Joined(joined) => joined.take(),
-            };
-            if let Some(joined) = joined {
-                let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
-                let lobby = lobby.read(cx);
-                this.last = Some((text(lobby.link_input()), text(lobby.name_input())));
-                let assistant = lobby.assistant().cloned();
-                this.enter_room(joined, assistant, window, cx);
-            }
-        });
-        self.go_to(Screen::Lobby(lobby), events, cx);
-    }
-
-    fn enter_room(
-        &mut self,
-        joined: Joined,
-        assistant: Option<Assistant>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (backend, login) = (self.backend.clone(), self.login.clone());
-        let room = cx.new(|cx| RoomView::new(backend, joined, assistant, login, window, cx));
-        let events = cx.subscribe_in(&room, window, |this, room, event, window, cx| {
-            let RoomEvent::Ended(reason) = event;
-            let (link, name) = this.last.take().unzip();
-            // Whoever leaves knows why. Every other end needs its reason, and the way back in.
-            if *reason == EndReason::WeLeft && this.login.read(cx).is_logged_in() {
-                return this.open_home(window, cx);
-            }
-            let prefill = Prefill {
-                link,
-                name,
-                join_when_ready: false,
-                lost: (*reason == EndReason::ConnectionLost).then(|| room.read(cx).lost_call()),
-                ended: Some(*reason),
-                assistant: room.read(cx).assistant().cloned(),
-                pace: Pace::default(),
-            };
-            this.open_lobby(prefill, window, cx);
-        });
-        self.go_to(Screen::Room(room), events, cx);
+        if self.shared.outside.in_sight {
+            // Not while this window is still being worked on.
+            cx.defer(move |cx| {
+                let _ = other.update(cx, |_, window, _| window.activate_window());
+            });
+        }
     }
 }
 
 impl Render for AppView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        theme::page().map(|page| match &self.screen {
-            Screen::Starting(starting) => {
-                page.child(starting.0.render("starting", div(), div(), window, cx))
-            }
-            Screen::Home(home) => page.child(home.clone()),
-            Screen::Create(create) => page.child(create.clone()),
-            Screen::Meeting(meeting) => page.child(meeting.clone()),
-            Screen::Lobby(lobby) => page.child(lobby.clone()),
-            Screen::Room(room) => page.child(room.clone()),
-        })
-    }
-}
-
-fn role_name(role: Role) -> &'static str {
-    match role {
-        Role::Host => "ホスト",
-        Role::CoHost => "共同ホスト",
-        Role::Invited => "招待メンバー",
-        Role::Guest => "ゲスト",
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        theme::page().child(self.screen.clone())
     }
 }

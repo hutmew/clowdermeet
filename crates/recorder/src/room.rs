@@ -31,6 +31,8 @@ const HEAR_INTERVAL: Duration = Duration::from_millis(20);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 /// What was said right before the end is still on its way.
 const IN_FLIGHT: Duration = Duration::from_millis(300);
+/// How long whoever stops a recording waits until the recorder has left the room. Normally it takes some milliseconds.
+const LEAVE_LIMIT: Duration = Duration::from_secs(1);
 /// The jitter buffer may just have grown, and that is noticed after some seconds only. If it has not, this
 /// adds a little fading noise.
 const DRAIN_MARGIN: Duration = Duration::from_millis(100);
@@ -70,28 +72,29 @@ pub async fn hear(room: &Room, events: &mut Events) -> Result<Tracks, RecorderEr
     }
 }
 
-/// Records until `stop` is used or dropped, or until the room closes. `zero` is sample 0.
+/// For the end of a recording, when its files are finished. `closing` is what closes the room. The library waits there
+/// for its own tasks without a limit. If that takes long it goes on by itself, and nobody waits for it.
+pub async fn leave(closing: impl Future<Output = RoomResult<()>> + Send + 'static) {
+    let leaving = async {
+        if let Err(error) = closing.await {
+            // Not an error of the recording.
+            warn!("cannot leave the room properly: {error}");
+        }
+    };
+    let leaving = tokio::spawn(leaving);
+    if tokio::time::timeout(LEAVE_LIMIT, leaving).await.is_err() {
+        warn!(
+            "the recorder is still leaving the room, and the recording ends without waiting for that"
+        );
+    }
+}
+
+/// Records until `stop` is used or dropped, or until the room closes. `zero` is sample 0. Stays in the room.
 pub async fn record(
     room: &Room,
     mut events: Events,
     mut tracks: Tracks,
     mut recording: Recording,
-    zero: Instant,
-    stop: oneshot::Receiver<()>,
-) -> io::Result<RecordingManifest> {
-    let result = record_until(room, &mut events, &mut tracks, &mut recording, zero, stop).await;
-    if let Err(error) = room.close().await {
-        // Not an error of the recording. The files are finished.
-        warn!("cannot leave the room properly: {error}");
-    }
-    result
-}
-
-async fn record_until(
-    room: &Room,
-    events: &mut Events,
-    tracks: &mut Tracks,
-    recording: &mut Recording,
     zero: Instant,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<RecordingManifest> {
@@ -117,7 +120,7 @@ async fn record_until(
                 Some(event) => tracks.on_event(event, room),
             },
             _ = tracks.streams.next_many(&mut frames, usize::MAX), if !tracks.streams.is_empty() => {
-                tracks.on_frames(&frames, zero.elapsed(), recording)?;
+                tracks.on_frames(&frames, zero.elapsed(), &mut recording)?;
                 frames.clear();
             }
             Some(Ok((track, reading))) = tracks.readings.join_next(), if !tracks.readings.is_empty() => {
@@ -140,8 +143,12 @@ async fn record_until(
     }
 
     let end = end.unwrap_or_else(Instant::now);
+    let begun = Instant::now();
     recording.commit(tracks.clock.slot(end.duration_since(zero)))?;
-    recording.checkpoint()
+    let manifest = recording.checkpoint()?;
+    let took_ms = begun.elapsed().as_millis() as u64;
+    info!(took_ms, "the audio files are finished");
+    Ok(manifest)
 }
 
 /// The audio tracks being received.
@@ -342,6 +349,27 @@ mod tests {
 
     use super::*;
     use crate::support::{Flaws, Microphone, Stage, hears, read_wav, tone};
+
+    #[tokio::test]
+    async fn nobody_waits_for_a_room_that_does_not_close() {
+        let (close, closed) = oneshot::channel();
+        let (gone, is_gone) = oneshot::channel();
+        let asked = Instant::now();
+        leave(async move {
+            closed.await.unwrap();
+            gone.send(()).unwrap();
+            Ok(())
+        })
+        .await;
+        assert!((LEAVE_LIMIT..LEAVE_LIMIT * 3).contains(&asked.elapsed()));
+        // It is not broken off either, or the recorder would stay in the room.
+        close.send(()).unwrap();
+        is_gone.await.unwrap();
+
+        let asked = Instant::now();
+        leave(async { Err(RoomError::AlreadyClosed) }).await;
+        assert!(asked.elapsed() < LEAVE_LIMIT);
+    }
 
     /// Here and not in tests/live.rs, because it breaks the recorder's own connection.
     #[tokio::test(flavor = "multi_thread")]

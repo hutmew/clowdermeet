@@ -12,7 +12,7 @@ use crate::ui::choice::Tick;
 use crate::ui::dialog::{Opened, Question};
 use crate::ui::icon::{self, Icon};
 use crate::ui::theme::{self, Typed as _};
-use crate::ui::words::removal as words;
+use crate::ui::words::room::removal as words;
 
 pub(super) struct Removal {
     person: ParticipantId,
@@ -45,7 +45,7 @@ impl RoomView {
             return Some(div().flex_none().w(px(30.)).into_any_element());
         }
         let member = member.clone();
-        let name = format!("{}さんを{REMOVE}", member.name);
+        let name = words::remove(&member.name);
         let id = gpui_kit::SharedString::from(format!("remove-{}", member.id));
         Some(
             Button::new(id, name, Skin::QUIET)
@@ -85,7 +85,10 @@ impl RoomView {
             guest_entry: asks.then_some(GuestEntry::Ask),
         };
         let name = removal.name.clone();
-        let answer = self.backend.remove(self.access.room.clone(), request);
+        let answer = self
+            .shared
+            .backend
+            .remove(self.access.room.clone(), request);
         removal.failed = None;
         removal.removing = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
@@ -103,7 +106,9 @@ impl RoomView {
                 // They have gone by themselves.
                 Err(Failure::Refused(ErrorCode::NotFound)) => this.close_dialog(window, cx),
                 Err(failure) => {
-                    this.login.update(cx, |login, cx| login.heard(&failure, cx));
+                    this.shared
+                        .login
+                        .update(cx, |login, cx| login.heard(&failure, cx));
                     if let Some(Over::Removal(removal)) = &mut this.over {
                         removal.removing = None;
                         removal.failed = Some(failure);
@@ -154,8 +159,6 @@ impl Removal {
                 ))
                 .child(
                     div()
-                        // Under the words, and not under the box.
-                        .pl(px(24.))
                         .typed(theme::HELPER)
                         .text_color(theme::QUIET)
                         .child(words::ASK_FROM_NOW_ON_HINT),

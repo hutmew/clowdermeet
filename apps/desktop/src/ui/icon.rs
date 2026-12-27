@@ -51,6 +51,7 @@ icons! {
     Send => r#"<path d="M12 20V4m-6 6 6-6 6 6"/>"#,
     Close => r#"<path d="m6 6 12 12m0-12L6 18"/>"#,
     Check => r#"<path d="m5 12 4 4L19 6"/>"#,
+    Ticked => r#"<path d="m5.5 12.5 4.5 4.5 8.5-10" stroke-width="3.6"/>"#,
     Done => r#"<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>"#,
     Tasks => r#"<rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2" width="6" height="4" rx="1"/><path d="m9 13 2 2 4-5"/>"#,
     Hand => r#"<path d="M7 12V5a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v7a7 7 0 0 1-13 4l-4-6c-1-2 1.5-3.2 2.8-1.7L7 13Z"/>"#,
@@ -71,6 +72,8 @@ icons! {
     Download => r#"<path d="M12 3v12m-5-5 5 5 5-5M3 16v4h18v-4"/>"#,
     Captions => r#"<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 10q-4-3-4 2t4 2m8-4q-4-3-4 2t4 2"/>"#,
     Clock => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
+    Eye => r#"<path d="M2 12q4-6.5 10-6.5T22 12q-4 6.5-10 6.5T2 12Z"/><circle cx="12" cy="12" r="3"/>"#,
+    NoEye => r#"<path d="M6.5 7.2Q4 9 2 12q4 6.5 10 6.5 2.7 0 5-1.3M10 5.7q1-.2 2-.2 6 0 10 6.5-1 1.6-2.3 2.9M10 10a3 3 0 0 0 4 4M3 3l18 18"/>"#,
 }
 
 /// Beside words that are smaller than a button's.

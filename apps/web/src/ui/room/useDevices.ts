@@ -38,7 +38,7 @@ export function useDevices(call: CallSnapshot, { settings, menu }: Look, onSwitc
     return () => {
       gone = true;
     };
-  }, [version, isShown, call.micSent, call.cameraOn]);
+  }, [version, isShown, call.micSent, call.people[0]?.camera]);
 
   const choose = (kind: DeviceKind, id: string) => onSwitch(kind, devices[kind], id);
   const field = (kind: DeviceKind): DeviceField => ({

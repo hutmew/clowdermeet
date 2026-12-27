@@ -27,7 +27,7 @@ use sqlx::migrate::{Migrate, Migrator};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgConnection, PgPool, Row};
 
-pub use accounts::{AccountRefusal, BrowserToken, Device, Entered, PasswordRefusal};
+pub use accounts::{AccountRefusal, Device, Entered, PasswordRefusal};
 pub use entry::{AskRefusal, RequestState};
 pub use meetings::{Arrival, ListRefusal, MeetingRow, Member, NewRoom, Refusal, RemovalRefusal};
 pub use recordings::Unfinished;
@@ -105,13 +105,15 @@ impl Store {
         }
     }
 
-    /// Removes the sessions, logins and links that have expired, requests that nobody waits for any more, and
-    /// whoever cannot come back. A room is never removed, because its host expects to find it in the list.
+    /// Removes the sessions, logins and links that have expired, requests that nobody waits for any more, whoever
+    /// cannot come back, and the marks of devices in which nobody has logged in for as long as a browser keeps its
+    /// cookie. A room is never removed, because its host expects to find it in the list.
     pub async fn remove_expired(&self) -> sqlx::Result<()> {
         for query in [
             "delete from sessions where expires_at <= now()",
             "delete from logins where expires_at <= now()",
             "delete from password_links where expires_at <= now()",
+            "delete from known_browsers where last_used_at <= now() - interval '400 days'",
             "delete from entry_requests where asked_at <= now() - interval '2 hours'",
             // Not sooner: the role of a host who stays in the call comes from their row.
             "delete from participants where joined_at <= now() - interval '7 days'",

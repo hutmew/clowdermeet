@@ -1,14 +1,14 @@
-//! Logging in through the browser. The app has no field for a password: it opens a page, listens on this computer
-//! for the browser to come back with a code, and gets a login of its own for it. Whoever has only seen the code or
-//! the address of the page cannot use them, because the server also wants the verifier, which never leaves the app
-//! before that.
+//! Logging in through the browser, for whoever does not want to type the password into the app. It opens a page, listens
+//! on this computer for the browser to come back with a code, and gets a login of its own for it. Whoever has only seen
+//! the code or the address of the page cannot use them, because the server also wants the verifier, which never leaves
+//! the app before that.
 
 use std::collections::VecDeque;
 use std::io;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use clowdermeet_protocol::{AppLoginCode, AppLoginResponse, AppLoginVerifier, ErrorCode};
+use clowdermeet_protocol::{Account, AppLoginCode, AppLoginVerifier, ErrorCode};
 use reqwest::Url;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy, sink};
@@ -56,7 +56,7 @@ impl Listener {
     }
 
     /// Ends with a login, at the time limit, or if the server does not answer.
-    pub async fn wait(self, api: Api, limit: Duration) -> Result<AppLoginResponse, Failure> {
+    pub async fn wait(self, api: Api, limit: Duration) -> Result<Account, Failure> {
         let Ok((browser, outcome)) = timeout(limit, self.receive(api)).await else {
             return Err(Failure::LoginTooLate);
         };
@@ -98,7 +98,7 @@ impl Listener {
     }
 }
 
-type Outcome = Result<AppLoginResponse, Failure>;
+type Outcome = Result<Account, Failure>;
 
 fn is_wrong_code(outcome: &Outcome) -> bool {
     matches!(outcome, Err(Failure::Refused(code))

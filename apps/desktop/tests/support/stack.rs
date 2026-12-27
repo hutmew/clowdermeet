@@ -35,19 +35,23 @@ impl Browser {
             format!("{}/{ours}", env!("CARGO_MANIFEST_DIR"))
         });
         // In a folder without .env, so that it can only use the variables of the stack.
-        let link = Command::new(program)
+        let link = Command::new(&program)
             .args(["admin-link", &address])
             .current_dir(std::env::temp_dir())
             .output()
-            .expect("the server's program is there");
+            .unwrap_or_else(|error| panic!("cannot run the server at {program}: {error}"));
         assert!(link.status.success(), "admin-link: {}", link.status);
         let link = String::from_utf8(link.stdout).unwrap();
-        let (_, token) = link.trim().split_once('#').expect("a password link");
+        Self::set_password(link.trim(), &random()).await
+    }
 
+    /// Whoever has got this link gives the account a password, and is logged in by that.
+    pub async fn set_password(link: &str, password: &str) -> Self {
+        let (_, token) = link.split_once('#').expect("a password link");
         let http = reqwest::Client::new();
         let password = SetPasswordRequest {
             token: PasswordLinkToken(token.into()),
-            password: Password(random()),
+            password: Password(password.into()),
         };
         let set = http.post(route("password-links/use")).json(&password);
         let set = set.send().await.unwrap().error_for_status().unwrap();
@@ -108,7 +112,11 @@ pub async fn log_in() -> AppLoginResponse {
     let verifier = AppLoginVerifier(verifier);
     let login = reqwest::Client::new()
         .post(route("app-logins/token"))
-        .json(&AppLoginTokenRequest { code, verifier })
+        .json(&AppLoginTokenRequest {
+            code,
+            verifier,
+            mark: None,
+        })
         .send();
     let login = login.await.unwrap().error_for_status().unwrap();
     login.json().await.unwrap()

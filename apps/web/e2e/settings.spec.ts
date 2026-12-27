@@ -182,39 +182,6 @@ test("a login that cannot be ended is told", async ({ person, mock }) => {
   await expect(logins(page)).toHaveCount(1);
 });
 
-test("a page that the app has opened asks when this browser is somebody else", async ({ person, mock }) => {
-  const idOf = (letter: "A" | "B") => mock.accounts.all.find(({ email }) => email === emailOf(letter))!.id;
-  const text = "このブラウザでは、参加者Bさんとしてログインしています。アプリのアカウントとは違います。";
-  const page = await person("B");
-  await page.goto(`/settings#account=${idOf("A")}`);
-  await expect(heading(page, "アカウントの確認")).toBeFocused();
-  await expect(page.getByText(text)).toBeVisible();
-  expect(new URL(page.url()).hash).toBe("");
-  // It asks again after a reload, until somebody has decided.
-  await page.reload();
-  await expect(page.getByText(text)).toBeVisible();
-  await button(page, "このまま表示する").click();
-  await expect(name(page)).toHaveValue(nameOf("B"));
-  await page.reload();
-  await expect(name(page)).toHaveValue(nameOf("B"));
-
-  await page.goto("/");
-  await page.goto(`/settings#account=${idOf("A")}`);
-  await button(page, "別のアカウントでログイン").click();
-  await fillLogin(page, "A");
-  await expect(name(page)).toHaveValue(nameOf("A"));
-
-  // The right one is not asked, and nobody who has just logged in with another one gets past it.
-  await page.goto("/");
-  await page.goto(`/settings#account=${idOf("A")}`);
-  await expect(name(page)).toHaveValue(nameOf("A"));
-  const fresh = await person();
-  await fresh.goto(`/settings#account=${idOf("A")}`);
-  await fillLogin(fresh, "B");
-  await expect(fresh.getByText(text)).toBeVisible();
-  expect(new URL(fresh.url()).hash).toBe("");
-});
-
 test("a page that cannot be loaded says so, and loads with a press", async ({ person }) => {
   const page = await person();
   await logIn(page, "A");

@@ -1,3 +1,4 @@
+import type { Locator } from "@playwright/test";
 import { expect, createRoom, expectPlaying, join, nameOf, openPeople, people, test, voiceOf } from "./fixtures";
 import { DEAD_PORT, SIGNAL_PROXY_PORT } from "./ports";
 
@@ -10,7 +11,7 @@ test("everybody comes in by the same link, and the login gives the role", async 
     { page: await person("C"), name: "出演者", role: "招待メンバー", account: nameOf("C") },
     // An account that is not invited, and nobody. The name is only what somebody has typed.
     { page: await person("D"), name: "聞く人", role: "ゲスト", account: nameOf("D") },
-    { page: await person(), name: "葵（ホスト）", role: "ゲスト", account: null },
+    { page: await person(), name: "参加者E（ホスト）", role: "ゲスト", account: null },
   ];
   for (const { page, name, role, account } of everybody) {
     await page.goto(link);
@@ -32,17 +33,17 @@ test("two people see and hear each other, with roles, mute, camera and screen sh
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会", true);
-  await join(guest, link, "ゲスト太郎", true);
+  await join(guest, link, "参加者E", true);
 
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await expectPlaying(host, "参加者Eの映像");
   await expectPlaying(guest, "司会の映像");
-  await expectPlaying(guest, "ゲスト太郎（あなた）の映像");
+  await expectPlaying(guest, "参加者E（あなた）の映像");
 
   for (const page of [host, guest]) await openPeople(page);
   const everybody = people(guest, 2).getByRole("listitem");
-  // Exact, because the guest's name contains the word for their role.
+  // Exact, because the word for a co-host contains the one for the host.
   await expect(everybody.filter({ hasText: "司会" }).getByText("ホスト", { exact: true })).toBeVisible();
-  await expect(everybody.filter({ hasText: "ゲスト太郎" }).getByText("ゲスト", { exact: true })).toBeVisible();
+  await expect(everybody.filter({ hasText: "参加者E" }).getByText("ゲスト", { exact: true })).toBeVisible();
 
   // Remote sound arrives: the guest's audio element carries the fake microphone's beeps.
   await expect(host.locator("body > audio")).toHaveCount(1);
@@ -64,19 +65,19 @@ test("two people see and hear each other, with roles, mute, camera and screen sh
   expect(peak).toBeGreaterThan(0.01);
 
   await guest.getByRole("button", { name: "ミュートする" }).click();
-  await expect(host.getByRole("listitem").filter({ hasText: "ゲスト太郎" })).toContainText("ミュート中");
+  await expect(host.getByRole("listitem").filter({ hasText: "参加者E" })).toContainText("ミュート中");
   await guest.getByRole("button", { name: "ミュートを解除" }).click();
-  await expect(host.getByRole("listitem").filter({ hasText: "ゲスト太郎" })).toContainText("マイクON");
+  await expect(host.getByRole("listitem").filter({ hasText: "参加者E" })).toContainText("マイクON");
 
   await guest.getByRole("button", { name: "カメラを切る" }).click();
-  await expect(host.getByLabel("ゲスト太郎の映像", { exact: true })).toHaveCount(0);
+  await expect(host.getByLabel("参加者Eの映像", { exact: true })).toHaveCount(0);
   await guest.getByRole("button", { name: "カメラを入れる" }).click();
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await expectPlaying(host, "参加者Eの映像");
 
   await guest.getByRole("button", { name: "画面を共有" }).click();
-  await expectPlaying(host, "ゲスト太郎の画面");
+  await expectPlaying(host, "参加者Eの画面");
   await guest.getByRole("button", { name: "共有を停止" }).click();
-  await expect(host.getByLabel("ゲスト太郎の画面", { exact: true })).toHaveCount(0);
+  await expect(host.getByLabel("参加者Eの画面", { exact: true })).toHaveCount(0);
 
   await guest.getByRole("button", { name: "機器の設定" }).click();
   const microphones = guest.getByRole("combobox", { name: "マイク" });
@@ -91,6 +92,56 @@ test("two people see and hear each other, with roles, mute, camera and screen sh
   await guest.getByRole("button", { name: "退出" }).click();
   await expect(guest.getByRole("heading", { name: "会議から退出しました" })).toBeFocused();
   await expect(people(host, 1)).toBeVisible();
+});
+
+test("a camera that is still opening can be taken back", async ({ person }) => {
+  const host = await person("A");
+  const guest = await person();
+  const link = await createRoom(host);
+  // The browser asks the person, who takes their time.
+  await guest.addInitScript(() => {
+    const cameras: MediaStreamTrack[] = [];
+    const waiting: (() => void)[] = [];
+    const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (wanted) => {
+      if (!wanted?.video) return real(wanted);
+      await new Promise<void>((allow) => waiting.push(allow));
+      const stream = await real(wanted);
+      cameras.push(...stream.getVideoTracks());
+      return stream;
+    };
+    const allow = () => waiting.splice(0).forEach((go) => go());
+    const states = () => cameras.map(({ readyState }) => readyState);
+    Object.assign(window, { camera: { allow, states, asked: () => waiting.length } });
+  });
+  type Camera = { allow(): void; states(): string[]; asked(): number };
+  const allow = () => guest.evaluate(() => (window as unknown as { camera: Camera }).camera.allow());
+  const states = () => guest.evaluate(() => (window as unknown as { camera: Camera }).camera.states());
+  const asked = () => guest.evaluate(() => (window as unknown as { camera: Camera }).camera.asked());
+  await join(host, link, "司会");
+  await join(guest, link, "参加者E");
+  const [on, off] = ["カメラを入れる", "カメラを切る"].map((name) => guest.getByRole("button", { name })) as [Locator, Locator];
+
+  await on.click();
+  await expect.poll(asked).toBe(1);
+  // Nobody sees them yet, and they do not look as if somebody did.
+  await expect(off).toHaveClass(/\boff\b/);
+  await off.click();
+  await expect(on).toBeVisible();
+  await allow();
+  await expect.poll(states).toEqual(["ended"]);
+  await expect(on).toBeVisible();
+  await expect(host.getByLabel("参加者Eの映像", { exact: true })).toHaveCount(0);
+
+  // Whoever changes their mind again is asked once.
+  await on.click();
+  await off.click();
+  await on.click();
+  await expect.poll(asked).toBe(1);
+  await allow();
+  await expectPlaying(host, "参加者Eの映像");
+  await expect(off).not.toHaveClass(/\boff\b/);
+  expect(await states()).toEqual(["ended", "live"]);
 });
 
 test("devices chosen before joining are the ones used", async ({ person }) => {
@@ -110,7 +161,7 @@ test("devices chosen before joining are the ones used", async ({ person }) => {
   const microphone = await pick("マイク");
   const speaker = await pick("スピーカー");
   await host.getByRole("button", { name: "参加する" }).click();
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
 
   await host.getByRole("button", { name: "機器の設定" }).click();
   await expect(host.getByRole("combobox", { name: "マイク" })).toHaveValue(microphone);

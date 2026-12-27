@@ -11,17 +11,17 @@ use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clowdermeet_desktop::api::{Api, Failure};
-use clowdermeet_desktop::backend::{Backend, LoginAttempt, Online};
-use clowdermeet_desktop::call::AudioMode;
+use clowdermeet_desktop::backend::{Backend as _, By, LoginAttempt, NewLogin, Online};
+use clowdermeet_desktop::call::{Colour, Equipment};
 use clowdermeet_desktop::login::{Listener, challenge};
-use clowdermeet_desktop::ui::account::{self, InMemory, KeptLogin, LoginStore, Page, Resumed};
+use clowdermeet_desktop::ui::account::{InMemory, Kept, KeptLogin, Login, LoginStore, Who};
 use clowdermeet_desktop::ui::outside::{LOGIN_PAGE, Outside};
 use clowdermeet_protocol::{
-    Account, ApiError, AppLoginResponse, AppLoginTokenRequest, ErrorCode, LoginToken, Role, RoomId,
-    WebAddress,
+    Account, ApiError, AppLoginResponse, AppLoginTokenRequest, DeviceMark, ErrorCode, LoginToken,
+    Password, Role, WebAddress,
 };
 use futures_util::FutureExt as _;
-use gpui_kit::{App, Task, TestAppContext};
+use gpui_kit::{App, AppContext as _, Entity, Task, TestAppContext};
 use reqwest::Url;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,12 +29,15 @@ use tokio::runtime::Handle;
 use tokio::time::timeout;
 
 mod support;
-use support::fake::{FakeServer, LOGIN, Question, person, room};
+use support::fake::{FakeServer, LOGIN, MARK, PASSWORD, Question, person};
+use support::mac::Mac;
 
 /// Knows one code, and says what it was asked.
 #[derive(Clone, Default)]
 struct Server {
     verifiers: Arc<Mutex<Vec<String>>>,
+    /// The logins that came along with the questions for a new one.
+    replaced: Arc<Mutex<Vec<Option<String>>>>,
     ended: Arc<Mutex<Vec<String>>>,
 }
 
@@ -42,13 +45,19 @@ const RIGHT: &str = "right-code";
 
 impl Server {
     async fn start(self) -> Online {
-        let verifiers = self.verifiers;
-        let finish = async move |Json(request): Json<AppLoginTokenRequest>| -> Response {
+        let (verifiers, replaced) = (self.verifiers, self.replaced);
+        let finish = async move |headers: HeaderMap,
+                                 Json(request): Json<AppLoginTokenRequest>|
+                    -> Response {
+            let login = headers.get("clowdermeet-login");
+            let login = login.map(|login| login.to_str().unwrap().to_owned());
+            replaced.lock().unwrap().push(login);
             verifiers.lock().unwrap().push(request.verifier.0);
             match request.code.0.as_str() {
                 RIGHT => Json(AppLoginResponse {
                     login_token: LoginToken("new-login".into()),
                     account: account(),
+                    mark: DeviceMark("mark".into()),
                 })
                 .into_response(),
                 "broken" => refuse(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal),
@@ -78,7 +87,7 @@ impl Server {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let api = Api::new(format!("http://{address}").parse().unwrap()).unwrap();
-        Online::new(Handle::current(), api, AudioMode::Synthetic)
+        Online::new(Handle::current(), api, Equipment::Synthetic(Colour::Red))
     }
 }
 
@@ -141,6 +150,7 @@ async fn is_closed(app: SocketAddr) -> bool {
 async fn the_browser_brings_a_login_for_the_app() {
     let server = Server::default();
     let backend = server.clone().start().await;
+    let mut news = backend.new_logins();
     let LoginAttempt { page, login } = start(&backend).await;
     let (app, seen) = read_page(&page);
     assert!(app.port() >= 1024);
@@ -167,9 +177,12 @@ async fn the_browser_brings_a_login_for_the_app() {
     // The address of the page has the code in it.
     assert!(answer.contains("Referrer-Policy: no-referrer\r\n"));
 
-    let login = login.await.unwrap();
-    assert_eq!(login.account, account());
-    assert_eq!(login.login_token, LoginToken("new-login".into()));
+    assert_eq!(login.await, Ok(account()));
+    let NewLogin { answer, by } = news.recv().await.unwrap();
+    assert_eq!((answer.account, by), (account(), By::Browser));
+    // What the app keeps for the next start.
+    assert_eq!(answer.login_token, LoginToken("new-login".into()));
+    assert_eq!(answer.mark, DeviceMark("mark".into()));
     assert_eq!(backend.account().await, Ok(account()));
     assert!(is_closed(app).await);
 
@@ -218,7 +231,7 @@ async fn nothing_but_the_right_code_ends_the_waiting() {
 
     let answer = visit(app, "/?code=right-code").await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-    assert_eq!(login.await.unwrap().account, account());
+    assert_eq!(login.await.unwrap(), account());
 }
 
 /// The browser sends along the cookies of every other program that has pages on this computer.
@@ -239,7 +252,7 @@ async fn long_headers_keep_nobody_from_logging_in() {
         assert!(other.starts_with("HTTP/1.1 404"), "{other}");
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
         assert!(answer.ends_with("</html>\n"), "{answer}");
-        assert_eq!(login.await.unwrap().account, account());
+        assert_eq!(login.await.unwrap(), account());
     }
 }
 
@@ -261,7 +274,7 @@ async fn silent_connections_keep_nobody_from_logging_in() {
     let visiting = timeout(Duration::from_secs(5), visit(app, "/?code=right-code"));
     let answer = visiting.await.expect("nobody has to wait for a place");
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-    assert_eq!(login.await.unwrap().account, account());
+    assert_eq!(login.await.unwrap(), account());
 }
 
 #[tokio::test]
@@ -282,7 +295,7 @@ async fn a_request_can_come_in_pieces() {
     }
     // Also with a browser that does not hang up when it has its answer.
     let logged_in = timeout(Duration::from_secs(5), login).await.unwrap();
-    assert_eq!(logged_in.unwrap().account, account());
+    assert_eq!(logged_in, Ok(account()));
 }
 
 #[tokio::test]
@@ -336,13 +349,18 @@ async fn a_server_that_fails_ends_the_waiting() {
     visit(app, "/?code=right-code").await;
     assert_eq!(waiting.await.unwrap(), Err(Failure::Unreachable));
 
-    let away = Online::new(Handle::current(), nobody().await, AudioMode::Synthetic);
+    let away = Online::new(
+        Handle::current(),
+        nobody().await,
+        Equipment::Synthetic(Colour::Red),
+    );
     assert!(matches!(
         away.start_login().await,
         Err(Failure::Unreachable)
     ));
 }
 
+/// Each question for a new one carries the one before, and with the answer the server has ended that.
 #[tokio::test]
 async fn a_new_login_ends_the_one_before() {
     let server = Server::default();
@@ -350,18 +368,15 @@ async fn a_new_login_ends_the_one_before() {
     // The server is asked whose it is, does not know it, and it is gone again.
     let old = LoginToken("old-login".into());
     assert!(backend.resume_login(old).await.is_err());
-    for expected in [Vec::<&str>::new(), vec!["new-login"]] {
+    for _ in 0..2 {
         let LoginAttempt { page, login } = start(&backend).await;
         visit(read_page(&page).0, "/?code=right-code").await;
         login.await.unwrap();
-        for _ in 0..100 {
-            if server.ended.lock().unwrap().len() == expected.len() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(*server.ended.lock().unwrap(), expected);
     }
+    let replaced = server.replaced.lock().unwrap().clone();
+    assert_eq!(replaced, [None, Some("new-login".to_owned())]);
+    // So nothing is left to do for the app.
+    assert!(server.ended.lock().unwrap().is_empty());
 }
 
 #[derive(Clone, Default)]
@@ -435,30 +450,32 @@ impl Watched {
 }
 
 impl LoginStore for Watched {
-    fn read(&self, cx: &App) -> Task<anyhow::Result<Option<KeptLogin>>> {
+    fn read(&self, cx: &App) -> Task<anyhow::Result<Kept>> {
         self.answer(self.logins.read(cx))
     }
 
-    fn write(&self, login: &KeptLogin, cx: &App) -> Task<anyhow::Result<()>> {
-        self.answer(self.logins.write(login, cx))
-    }
-
-    fn delete(&self, cx: &App) -> Task<anyhow::Result<()>> {
-        self.answer(self.logins.delete(cx))
+    fn write(&self, kept: &Kept, cx: &App) -> Task<anyhow::Result<()>> {
+        self.answer(self.logins.write(kept, cx))
     }
 }
 
-fn kept() -> KeptLogin {
-    KeptLogin {
-        token: LoginToken("of-the-last-time".into()),
-        name: "参加者A".into(),
+fn kept(login: Option<&str>, mark: &str) -> Kept {
+    Kept {
+        login: login.map(|token| KeptLogin {
+            token: LoginToken(token.into()),
+            name: "参加者A".into(),
+        }),
+        mark: Some(DeviceMark(mark.into())),
     }
+}
+
+fn of_the_last_time() -> Kept {
+    kept(Some("of-the-last-time"), "mark-of-the-last-time")
 }
 
 /// An app that starts with a login from the last time.
 struct Start {
     server: Rc<FakeServer>,
-    backend: Rc<dyn Backend>,
     store: Rc<Watched>,
     outside: Outside,
 }
@@ -468,45 +485,54 @@ impl Start {
         let server = FakeServer::new(Role::Host);
         server.is_logged_in.set(false);
         let store = Rc::new(Watched::default());
-        cx.update(|cx| store.logins.write(&kept(), cx)).detach();
+        let written = cx.update(|cx| store.logins.write(&of_the_last_time(), cx));
+        written.detach();
         let outside = Outside {
             logins: store.clone(),
-            ..Outside::in_background()
+            ..Mac::new(cx).outside
         };
         Self {
-            backend: server.clone(),
             server,
             store,
             outside,
         }
     }
 
-    fn resume(&self, cx: &mut TestAppContext) -> Resumed {
-        let resuming = cx.update(|cx| account::resume(&self.backend, &self.outside, cx));
+    /// Everything has answered by then.
+    fn open(&self, cx: &mut TestAppContext) -> Entity<Login> {
+        let (backend, outside) = (self.server.clone(), self.outside.clone());
+        let login = cx.new(|cx| Login::new(backend, outside, cx));
         cx.run_until_parked();
-        resuming.now_or_never().expect("everything has answered")
+        login
     }
 
-    fn is_kept(&self, cx: &mut TestAppContext) -> Option<KeptLogin> {
-        let reading = cx.update(|cx| self.store.logins.read(cx));
-        reading.now_or_never().unwrap().unwrap()
+    fn who(&self, cx: &mut TestAppContext) -> Who {
+        let login = self.open(cx);
+        login.read_with(cx, |login, _| login.who().clone())
+    }
+
+    fn kept(&self) -> Kept {
+        self.store.logins.kept()
     }
 }
 
 #[gpui_kit::test]
 fn the_login_of_the_last_time_goes_on(cx: &mut TestAppContext) {
     let start = Start::new(cx);
-    assert_eq!(start.resume(cx), Resumed::LoggedIn(account()));
-    assert_eq!(start.is_kept(cx), Some(kept()));
+    assert_eq!(start.who(cx), Who::Known(account()));
+    assert_eq!(start.kept(), of_the_last_time());
+    let mark = start.server.mark.borrow().clone();
+    assert_eq!(mark, of_the_last_time().mark);
 }
 
+/// The mark stays. With it nobody can keep the owner of the account out by typing wrong passwords.
 #[gpui_kit::test]
 fn a_login_that_the_server_does_not_know_is_forgotten(cx: &mut TestAppContext) {
     let start = Start::new(cx);
     let refused = Failure::Refused(ErrorCode::LoginRequired);
     start.server.fails(Question::ResumeLogin, refused);
-    assert_eq!(start.resume(cx), Resumed::LoggedOut);
-    assert_eq!(start.is_kept(cx), None);
+    assert_eq!(start.who(cx), Who::Nobody);
+    assert_eq!(start.kept(), kept(None, "mark-of-the-last-time"));
 }
 
 #[gpui_kit::test]
@@ -517,13 +543,9 @@ fn a_server_that_does_not_answer_ends_no_login(cx: &mut TestAppContext) {
         Failure::Refused(ErrorCode::Internal),
         Failure::UnreadableAnswer,
     ] {
-        start.server.fails(Question::ResumeLogin, failure.clone());
-        let unknown = Resumed::Unknown {
-            name: "参加者A".into(),
-            failure,
-        };
-        assert_eq!(start.resume(cx), unknown);
-        assert_eq!(start.is_kept(cx), Some(kept()));
+        start.server.fails(Question::ResumeLogin, failure);
+        assert_eq!(start.who(cx), Who::Named("参加者A".into()));
+        assert_eq!(start.kept(), of_the_last_time());
     }
 }
 
@@ -532,102 +554,90 @@ fn without_a_login_from_the_last_time_nothing_is_asked(cx: &mut TestAppContext) 
     let start = Start::new(cx);
     // If anybody on the way could read the login, not even the store is.
     start.server.offers_login.set(false);
-    assert_eq!(start.resume(cx), Resumed::LoggedOut);
+    assert_eq!(start.who(cx), Who::Nobody);
     assert_eq!(start.store.asked.get(), 0);
     start.server.offers_login.set(true);
 
     start.store.refuses.set(true);
-    assert_eq!(start.resume(cx), Resumed::LoggedOut);
+    assert_eq!(start.who(cx), Who::Nobody);
     start.store.refuses.set(false);
-    cx.update(|cx| start.store.logins.delete(cx)).detach();
-    assert_eq!(start.resume(cx), Resumed::LoggedOut);
+    let written = cx.update(|cx| start.store.logins.write(&kept(None, "mark"), cx));
+    written.detach();
+    assert_eq!(start.who(cx), Who::Nobody);
     assert_eq!(start.server.times(Question::ResumeLogin), 0);
 }
 
 #[gpui_kit::test]
-fn a_new_login_is_kept_and_logging_out_removes_it(cx: &mut TestAppContext) {
+fn a_new_login_is_kept_and_logging_out_leaves_the_mark(cx: &mut TestAppContext) {
     let start = Start::new(cx);
-    let login = AppLoginResponse {
-        login_token: LoginToken(LOGIN.into()),
-        account: account(),
-    };
-    cx.update(|cx| account::keep(&login, &start.outside, cx));
+    let login = start.open(cx);
+    let password = Password(PASSWORD.into());
+    let logging_in = start.server.log_in("a@example.com".into(), password);
+    assert_eq!(logging_in.now_or_never(), Some(Ok(account())));
     cx.run_until_parked();
-    let new = KeptLogin {
-        token: login.login_token,
-        name: "参加者A".into(),
-    };
-    assert_eq!(start.is_kept(cx), Some(new));
+    assert_eq!(start.kept(), kept(Some(LOGIN), MARK));
 
-    start.server.is_logged_in.set(true);
+    // Every login takes the place of the one before, also the one after another password.
+    let new = Password("nine quiet otters swim".into());
+    let changing = start.server.change_password(Password(PASSWORD.into()), new);
+    assert_eq!(changing.now_or_never(), Some(Ok(account())));
+    cx.run_until_parked();
+    assert_eq!(start.kept(), kept(Some("login-of-a-2"), MARK));
+
     // The person is logged out here also if the server does not hear of it.
     start.server.fails(Question::LogOut, Failure::Unreachable);
-    cx.update(|cx| account::log_out(&start.backend, &start.outside, cx));
+    login.update(cx, |login, cx| login.log_out(cx));
     assert!(!start.server.is_logged_in.get());
     cx.run_until_parked();
-    assert_eq!(start.is_kept(cx), None);
+    assert_eq!(start.kept(), kept(None, MARK));
     assert_eq!(start.server.times(Question::LogOut), 1);
+}
+
+/// The first answer that comes back may be older than the login.
+#[gpui_kit::test]
+fn an_old_refusal_logs_nobody_out(cx: &mut TestAppContext) {
+    let start = Start::new(cx);
+    let login = start.open(cx);
+    let refused = Failure::Refused(ErrorCode::LoginRequired);
+    login.update(cx, |login, cx| login.heard(&refused, cx));
+    let who = login.read_with(cx, |login, _| login.who().clone());
+    assert_eq!(who, Who::Known(account()));
+    start.server.is_logged_in.set(false);
+    login.update(cx, |login, cx| login.heard(&refused, cx));
+    let who = login.read_with(cx, |login, _| login.who().clone());
+    assert_eq!(who, Who::Nobody);
 }
 
 #[gpui_kit::test]
 fn in_the_background_nothing_outside_the_app_changes(cx: &mut TestAppContext) {
-    let outside = Outside::in_background();
+    let quiet = Equipment::Synthetic(Colour::Red);
+    let outside = Outside::in_background(quiet, None);
     // The credentials of gpui's test platform keep nothing, so this one has to be a store of its own.
-    cx.update(|cx| outside.logins.write(&kept(), cx)).detach();
-    let read = |cx: &mut TestAppContext| {
-        let reading = cx.update(|cx| outside.logins.read(cx));
-        reading.now_or_never().unwrap().unwrap()
-    };
-    assert_eq!(read(cx), Some(kept()));
-    cx.update(|cx| outside.logins.delete(cx)).detach();
-    assert_eq!(read(cx), None);
+    let written = cx.update(|cx| outside.logins.write(&of_the_last_time(), cx));
+    written.detach();
+    let reading = cx.update(|cx| outside.logins.read(cx));
+    let read = reading.now_or_never().unwrap().unwrap();
+    assert_eq!(read, of_the_last_time());
 
     let page = "https://meet.example.com/app-login".parse().unwrap();
     cx.update(|cx| (outside.browse)(LOGIN_PAGE, &page, cx));
     assert_eq!(cx.opened_url(), None);
 
-    let mac = Outside::of_this_mac(&"http://127.0.0.1:8787".parse().unwrap());
+    let server = "http://127.0.0.1:8787".parse().unwrap();
+    let mac = Outside::of_this_mac(&server, quiet, None);
     cx.update(|cx| (mac.browse)(LOGIN_PAGE, &page, cx));
     assert_eq!(cx.opened_url().as_deref(), Some(page.as_str()));
 }
 
-#[gpui_kit::test]
-fn pages_open_in_the_browser_with_the_account_of_the_app(cx: &mut TestAppContext) {
-    let server = FakeServer::new(Role::Host);
-    let backend: Rc<dyn Backend> = server.clone();
-    let outside = Outside::of_this_mac(&"http://127.0.0.1:8787".parse().unwrap());
-    let open = |page: Page, cx: &mut TestAppContext| {
-        let opening = cx.update(|cx| page.open(account().id, &backend, &outside, cx));
-        cx.run_until_parked();
-        opening.now_or_never().expect("the server has answered")
-    };
-    for (page, address) in [
-        (
-            Page::Recordings(room()),
-            "https://meet.example.com/meetings/room/recordings#account=account-a",
-        ),
-        (
-            Page::Settings,
-            "https://meet.example.com/settings#account=account-a",
-        ),
-        (
-            Page::Accounts,
-            "https://meet.example.com/accounts#account=account-a",
-        ),
-    ] {
-        assert_eq!(open(page, cx), Ok(()));
-        assert_eq!(cx.opened_url().as_deref(), Some(address));
+/// Whoever starts the app with `--devices synthetic` is told that no sound comes from the speakers. That counts for
+/// recordings too, also outside a call.
+#[test]
+fn recordings_are_heard_only_on_the_real_speakers() {
+    let server = "http://127.0.0.1:8787".parse().unwrap();
+    let quiet = Equipment::Synthetic(Colour::Red);
+    assert!(Outside::of_this_mac(&server, Equipment::Real, None).aloud);
+    assert!(!Outside::of_this_mac(&server, quiet, None).aloud);
+    for equipment in [Equipment::Real, quiet] {
+        assert!(!Outside::in_background(equipment, None).aloud);
     }
-
-    // Ids come from the server. Whatever is in them, they stay one part of the address.
-    let strange = Page::Recordings(RoomId("../a?b#c".into()));
-    assert_eq!(open(strange, cx), Ok(()));
-    assert_eq!(
-        cx.opened_url().as_deref(),
-        Some("https://meet.example.com/meetings/..%2Fa%3Fb%23c/recordings#account=account-a")
-    );
-
-    server.fails(Question::WebAddress, Failure::Unreachable);
-    assert_eq!(open(Page::Settings, cx), Err(Failure::Unreachable));
-    assert!(!cx.opened_url().unwrap().contains("settings"));
 }

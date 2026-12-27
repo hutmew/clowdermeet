@@ -1,12 +1,13 @@
 // What breaks during a recording: the media server, the network and the pictures of one person, the video recorder
-// and our own server. scripts/e2e.sh failure
+// and our own server. And while the app shares its screen, plays a file and saves one. scripts/e2e.sh failure
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { Cable } from "./lib/cable.ts";
 import { round, say, talkIsRight, videoIsRight } from "./lib/finished.ts";
-import { allAreTold, Files, gather, heardBetween, notices, recordings } from "./lib/meeting.ts";
+import { Line } from "./lib/line.ts";
+import { allAreTold, Files, gather, heardBetween, logins, notices, recordings } from "./lib/meeting.ts";
 import { DesktopPerson, WebPerson } from "./lib/people.ts";
 import { chordHertz, fullTime } from "./lib/signal.ts";
 import { run, sleep, Stack, until } from "./lib/stack.ts";
@@ -131,6 +132,26 @@ describe("something breaks during a recording", () => {
       say(`the video of ${person.name} stands still for ${round(all!.frozenMs / 1000)} s`);
       assert.ok(all!.frozenMs < 20_000 && late!.frozenMs < 500 && late!.readable > 0.95, "it moves again");
     }
+  });
+
+  it("the media server restarts while the app shares its screen: screen and camera come back", async () => {
+    await desktop.press("share");
+    await until("the host to see the screen", () => host.sees("机上", "画面"));
+    await run("docker", ["restart", "--timeout", "0", await stack.container("livekit")]);
+    await until("the app to be told", async () => (await desktop.connection()).includes("再接続"), 10);
+    await stack.healthy("livekit");
+    back = Date.now();
+    for (const what of ["画面", "映像"] as const) {
+      await until(`the host to see it again: ${what}`, async () => {
+        const seen = await host.sees("机上", what);
+        return seen?.colour === "yellow" && seen.made > back && seen.ageMs < 2000;
+      }, 60);
+    }
+    say(`both are back ${round((Date.now() - back) / 1000)} s after the media server`);
+    await desktop.press("stop-sharing");
+    await until("the screen to be gone", async () => (await host.sees("机上", "画面")) === null);
+    await everybodyHearsEverybody();
+    for (const person of [host, coHost, desktop]) assert.equal(await person.connection(), "");
   });
 
   it("the co-host is without network for a minute and comes back as the same person", async () => {
@@ -318,9 +339,40 @@ describe("something breaks during a recording", () => {
     assert.ok(frozenMs > 200 && frozenMs < 600);
   });
 
+  it("our server is killed while the app plays one file and saves another: it says so, and can do both again", async () => {
+    const line = await Line.lay(stack);
+    const app = new DesktopPerson(stack, "相方", { colour: "green", line });
+    await app.logInWith(logins.相方);
+    await app.press(`recordings-${host.joined!.room_id}`);
+    const { id, files } = (await recordings(host))[1]!;
+    const [video, mix] = (["composite_video", "mixed_audio"] as const).map(
+      (type) => files.find(({ kind }) => kind.type === type)!.name,
+    ) as [string, string];
+    const [size, bytes] = [`size-${id}-${video}`, readFileSync(join(stack.recordings, id, video))];
+
+    // The mix needs half of this to go on. The video takes much longer than what comes now.
+    line.slowDown(200_000);
+    await app.press(`save-${id}-${video}`);
+    await until("a part of it to be there", async () => /^保存しています… [1-9]\d?%$/.test((await app.label(size)) ?? ""));
+    await app.press(`play-${id}-${mix}`);
+    await until("the mix to play", async () => (await app.playsAt()).at >= 2);
+    await stack.endServer("SIGKILL");
+    await app.waitForWords("not-saved", "ファイルを保存できませんでした。もう一度お試しください。");
+    await app.waitForWords("not-played", "ファイルを開けませんでした。もう一度再生してください。", 60);
+    assert.deepEqual(readdirSync(app.saved), [], "no part of a file is left");
+
+    await stack.startServer();
+    line.slowDown(Infinity);
+    assert.ok(readFileSync(await app.save(id, video)).equals(bytes), "now it is whole");
+    await app.press(`play-${id}-${mix}`);
+    await until("the mix to play again", async () => (await app.playsAt()).at >= 2);
+    for (const what of ["not-saved", "not-played"]) assert.equal(await app.shows(what), false, what);
+    await app.quit();
+  });
+
   it("our server is killed while somebody waits at the door: they are still in the list and can be let in", async () => {
     const visitor = await WebPerson.open(stack, "訪問", { hertz: 820, colour: "green" });
-    const app = new DesktopPerson(stack, "廊下", link, true);
+    const app = new DesktopPerson(stack, "廊下", { link, join: true });
     await visitor.ask(link);
     const bothWait = async () => (await coHost.whoAsks()).toSorted().join() === ["廊下", "訪問"].toSorted().join();
     await until("both to be in the list", bothWait);

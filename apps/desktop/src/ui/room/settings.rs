@@ -12,7 +12,7 @@ use crate::ui::dialog::{Opened, Sheet, wide};
 use crate::ui::page::problem;
 use crate::ui::settings::{MeetingSettings, SettingsEvent};
 use crate::ui::theme::{self, Typed as _};
-use crate::ui::words::{SETTINGS, meeting as words};
+use crate::ui::words::{SETTINGS, page::LOADING};
 
 pub(super) struct SettingsDialog {
     opened: Opened,
@@ -42,17 +42,15 @@ impl RoomView {
     }
 
     fn load_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Content {
-        let answer = self.backend.meeting(self.access.room.clone());
+        let answer = self.shared.backend.meeting(self.access.room.clone());
         Content::Loading(cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let content = match answer {
                     Ok(meeting) => {
-                        let (backend, login) = (this.backend.clone(), this.login.clone());
-                        let toast = this.toast.clone();
-                        let settings = cx.new(|cx| {
-                            MeetingSettings::new(meeting, backend, login, toast, window, cx)
-                        });
+                        let (shared, toast) = (this.shared.clone(), this.toast.clone());
+                        let settings =
+                            cx.new(|cx| MeetingSettings::new(meeting, shared, toast, window, cx));
                         let subscriptions = [
                             cx.subscribe_in(
                                 &settings,
@@ -69,7 +67,9 @@ impl RoomView {
                         }
                     }
                     Err(failure) => {
-                        this.login.update(cx, |login, cx| login.heard(&failure, cx));
+                        this.shared
+                            .login
+                            .update(cx, |login, cx| login.heard(&failure, cx));
                         Content::Failed(failure)
                     }
                 };
@@ -110,11 +110,11 @@ impl SettingsDialog {
             Content::Loading(_) => div()
                 .id("settings-loading")
                 .role(Role::Status)
-                .aria_label(words::PEOPLE_LOADING)
+                .aria_label(LOADING)
                 .test_support()
                 .typed(theme::NOTICE)
                 .text_color(theme::QUIET)
-                .child(words::PEOPLE_LOADING)
+                .child(LOADING)
                 .into_any_element(),
             Content::Failed(failure) => div()
                 .flex()

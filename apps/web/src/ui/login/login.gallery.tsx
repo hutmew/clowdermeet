@@ -3,7 +3,6 @@ import { samples } from "../../gallery/samples";
 import { apiMessage } from "../../logic/messages";
 import { guest } from "../prejoin/sample";
 import { LoginDialog, LoginView, type LoginFormProps } from "./LoginView";
-import { OtherAccountView } from "./OtherAccountView";
 
 const { people } = samples;
 
@@ -49,10 +48,6 @@ export const views: GalleryViews = {
         <LoginDialog stranger={{ name: people.C, onOtherAccount: nothing }} onClose={nothing} />
       </>
     ),
-    addition: true,
-  },
-  "other-account": {
-    node: <OtherAccountView name={people.B} onOtherAccount={nothing} onShowAnyway={nothing} />,
     addition: true,
   },
 };

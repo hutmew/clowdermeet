@@ -6,7 +6,8 @@ use gpui_kit::{Context, Role, SharedString, Task, TestSupportExt as _, Window, d
 
 use super::theme::{self, Typed as _};
 
-/// Every screen has one, and it is drawn over everything else there, an open dialog too.
+/// Every window has one, so that new words take the place of the old ones. It is drawn over everything else there, an
+/// open dialog too.
 pub struct Toast {
     text: Option<SharedString>,
     going: Task<()>,
@@ -18,6 +19,13 @@ impl Toast {
             text: None,
             going: Task::ready(()),
         }
+    }
+
+    /// For a page that has nothing to do with what was said before.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.text = None;
+        self.going = Task::ready(());
+        cx.notify();
     }
 
     pub fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -61,6 +69,8 @@ impl Render for Toast {
                     .text_color(theme::BG)
                     .typed(theme::TOAST)
                     .shadow(theme::shadow())
+                    // A field below it does not get what is meant for it.
+                    .occlude()
                     .child(text)
             }));
         deferred(toast).with_priority(TOP_PRIORITY)

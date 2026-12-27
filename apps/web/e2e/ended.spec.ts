@@ -220,11 +220,11 @@ test("a list that is there survives a request that fails, with what is being pla
 test("a session that has ended is told as that, and there is nothing to ask for again", async ({ person, mock }) => {
   const guest = await person();
   const link = await createRoom(await person("A"), { access: "everyone" });
-  await enter(guest, link, "ゲスト太郎");
+  await enter(guest, link, "参加者E");
   await leave(guest);
   await expect(files(guest).getByRole("status")).toHaveText("完了した録画はまだありません。");
   mock.forgetSessions();
-  await expect(files(guest).getByRole("alert")).toContainText("このミーティングへの参加は終わっています。");
+  await expect(files(guest).getByRole("alert")).toContainText("この会議への参加は終わっています。");
   await expect(button(guest, "再読み込み")).toHaveCount(0);
 });
 
@@ -245,7 +245,7 @@ test("a guest finds the recordings only for as long as the host allows it", asyn
   const guest = await person();
   const link = await createRoom(host);
   const hosting = await enter(host, link, "司会");
-  await enter(guest, link, "ゲスト太郎");
+  await enter(guest, link, "参加者E");
   await record(host, hosting);
   const refused = guest.waitForResponse((r) => r.url().endsWith("/recordings") && r.status() === 403);
   await leave(guest);

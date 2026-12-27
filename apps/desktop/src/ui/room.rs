@@ -1,9 +1,9 @@
 //! Inside a call: the pictures of the others, who is here, and the controls.
 
 mod chip;
+mod devices;
 mod dock;
 mod floor;
-mod login;
 mod notices;
 mod panel;
 mod remove;
@@ -13,9 +13,9 @@ mod settings;
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use clowdermeet_protocol::{ParticipantId, RecordingState, Role};
+use clowdermeet_protocol::{ParticipantId, RecordingAccess, RecordingState, Role};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -23,42 +23,57 @@ use gpui_kit::{
     ScrollHandle, SharedString, Subscription, Task, Window, div, point, px,
 };
 
-use super::account::Login;
+use super::account::LoginEvent;
+use super::account::dialog::{Closed as LoginClosed, LoginDialog, Place as LoginPlace};
 use super::assistant::{Ask, Assistant, OnAsk, Place, card};
 use super::captions::Words;
 use super::dialog::Opened;
-use super::outside::Outside;
+use super::files::{Files, Place as FilesPlace, Right};
+use super::player::PlayerView;
 use super::recording::Phase;
+use super::shared::Shared;
 use super::space::Space;
 use super::theme;
 use super::toast::Toast;
 use super::video::VideoTile;
-use super::words::{LINK_COPIED, role_changed};
+use super::words::entry::AWAY_TOO_LONG;
+use super::words::entry::devices::{REFUSED, failed};
+use super::words::{LINK_COPIED, role_changed, room as words};
+use super::{Ending, Entered, Go, Prefill};
 use crate::api::{Failure, ServerClock};
-use crate::backend::{Backend, Joined, LostCall, RecordingRequest, RoomAccess};
-use crate::call::{CallControl, CallState, Connection, EndReason, Member, Voice};
+use crate::backend::{LostCall, MeetingChange, RecordingRequest, RecordingsOf, RoomAccess, Stay};
+use crate::call::{
+    CallControl, CallState, Choices, Command, Connection, EndReason, MediaFailure, Member, Refusal,
+    Voice,
+};
+use devices::{DeviceMenu, DevicesDialog, Switching};
 use notices::Closed;
 use panel::Panel;
 use remove::Removal;
 use requests::Requests;
 use settings::SettingsDialog;
 
-use self::login::LoginDialog;
-
 pub struct RoomView {
-    backend: Rc<dyn Backend>,
-    login: Entity<Login>,
-    outside: Outside,
+    shared: Shared,
     title: SharedString,
     access: RoomAccess,
     server_clock: ServerClock,
     control: CallControl,
     state: CallState,
-    /// When we came in.
-    began: Instant,
-    tiles: HashMap<ParticipantId, (String, Entity<VideoTile>)>,
-    request: Request,
+    stay: Stay,
+    /// For joining again after the call.
+    again: Prefill,
+    /// One for each camera and each screen, by its track.
+    tiles: HashMap<String, Entity<VideoTile>>,
+    /// The last thing we asked the server about the recording. Its state itself comes with the call.
+    asked: Option<Asked>,
     requests: Requests,
+    /// What somebody has just tried and did not work, until they close it or try something else.
+    problem: Option<SharedString>,
+    /// Shown as chosen until the room says so too.
+    access_choice: Option<(RecordingAccess, Task<()>)>,
+    /// The server works out our role again.
+    identifying: Task<()>,
     copying: Task<()>,
     layout: Layout,
     /// Each layout keeps its own.
@@ -70,12 +85,22 @@ pub struct RoomView {
     /// Who spoke last, apart from us.
     speaker: Option<ParticipantId>,
     closed: Closed,
+    device_menu: Option<DeviceMenu>,
+    switching: Option<Switching>,
+    /// Only while the panel shows them, so that nothing plays that nobody sees.
+    files: Option<(Entity<Files>, Subscription)>,
+    /// A recording is played over the whole window.
+    plays_large: bool,
     assistant: Option<Assistant>,
     /// For a question to the assistant.
     question: Option<Entity<InputState>>,
     /// What the panel shows of its content.
     panel_scroll: ScrollHandle,
+    /// The same for the small pictures.
+    others_scroll: ScrollHandle,
     focus: Focus,
+    /// The buttons that make somebody large. Each moves with its person.
+    pins: HashMap<ParticipantId, FocusHandle>,
     over: Option<Over>,
     toast: Entity<Toast>,
     _state_updates: Task<()>,
@@ -85,9 +110,13 @@ pub struct RoomView {
 
 /// The dialog that is open over the call.
 enum Over {
+    Devices(DevicesDialog),
     Settings(SettingsDialog),
     Removal(Removal),
-    Login(LoginDialog),
+    Login {
+        dialog: Entity<LoginDialog>,
+        _closed: Subscription,
+    },
 }
 
 /// How the people are arranged.
@@ -104,57 +133,50 @@ struct Look {
     captions: bool,
 }
 
-/// The last thing we asked the server about the recording. Its state itself comes with the call.
-enum Request {
-    None,
-    Sent {
-        what: RecordingRequest,
-        _answer: Task<()>,
-    },
-    Failed(Failure),
+struct Asked {
+    what: RecordingRequest,
+    _answer: Task<()>,
 }
 
 /// Controls that change what they are while the keyboard is on them, or get it back.
 struct Focus {
-    /// The whole page. Without it the keyboard would stay in the input of the lobby, from where Tab
+    /// The whole page. Without it the keyboard would stay in an input of the page before joining, from where Tab
     /// leads nowhere.
     room: FocusHandle,
     microphone: FocusHandle,
+    camera: FocusHandle,
+    share: FocusHandle,
     recording: FocusHandle,
     people: FocusHandle,
     notes: FocusHandle,
+    /// Around all of the panel.
     panel: FocusHandle,
+    /// What leads to each panel at the head of it.
+    tabs: [FocusHandle; 4],
+    close_panel: FocusHandle,
+    /// The small pictures.
+    others: FocusHandle,
+    /// The buttons of the notices, by their ids.
+    notices: HashMap<&'static str, FocusHandle>,
+    /// What the notice is about whose button has the keyboard, or had it last.
+    after_notice: Option<FocusHandle>,
 }
 
-pub enum RoomEvent {
-    Ended(EndReason),
-}
-
-impl EventEmitter<RoomEvent> for RoomView {}
-
-pub fn explain(reason: EndReason) -> &'static str {
-    match reason {
-        EndReason::WeLeft => "ミーティングから退出しました。",
-        EndReason::JoinedElsewhere => "別の端末で参加しています。",
-        EndReason::Removed => {
-            "会議から退出させられました。ホストか共同ホストの操作によるか、参加してから24時間が過ぎたためです。もう一度参加したいときは、招待してくれた人に確認してください。"
-        }
-        EndReason::RoomClosed => "会議が終了しました。",
-        EndReason::ConnectionLost => {
-            "接続が切れました。再接続できませんでした。通信環境を確認してください。"
-        }
-    }
-}
+impl EventEmitter<Go> for RoomView {}
 
 impl RoomView {
     pub fn new(
-        backend: Rc<dyn Backend>,
-        joined: Joined,
-        assistant: Option<Assistant>,
-        login: Entity<Login>,
+        Entered { joined, again }: Entered,
+        shared: Shared,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (login, toast) = (shared.login.clone(), shared.toast.clone());
+        let assistant = again.assistant.clone();
+        let own_window = window.window_handle().window_id();
+        shared.calls.update(cx, |calls, cx| {
+            calls.begin(own_window, joined.call.control.sound(), cx);
+        });
         let mut updates = joined.call.state;
         let state = updates.borrow().clone();
         // Shows the first state here too: the call may be over by now, and nobody can have
@@ -173,7 +195,12 @@ impl RoomView {
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let Ok(()) = this.update(cx, |_, cx| cx.notify()) else {
+                let Ok(()) = this.update(cx, |this, cx| {
+                    if this.state.connection == Connection::Online {
+                        this.look_at_clock(cx);
+                    }
+                    cx.notify();
+                }) else {
                     return;
                 };
             }
@@ -185,14 +212,17 @@ impl RoomView {
                 this.set_narrow(theme::is_narrow(window), window, cx);
             }),
             cx.observe(&login, |_, _, cx| cx.notify()),
-            cx.subscribe_in(&login, window, |this, _, event, window, cx| {
-                this.on_login(event, window, cx);
+            cx.subscribe(&login, |this, _, event, cx| match event {
+                LoginEvent::LoggedIn => this.identify(cx),
+                // The server knows it already, and with it our role.
+                LoginEvent::LoggedOut => {}
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.refresh_settings(window, cx);
                 }
             }),
+            cx.on_focus_lost(window, Self::go_on_from),
         ];
         let question = assistant.as_ref().map(|assistant| {
             let placeholder = format!("{}に質問する…", assistant.name);
@@ -208,28 +238,41 @@ impl RoomView {
         let focus = Focus {
             room: cx.focus_handle(),
             microphone: cx.focus_handle(),
+            camera: cx.focus_handle(),
+            share: cx.focus_handle(),
             recording: cx.focus_handle(),
             people: cx.focus_handle(),
             notes: cx.focus_handle(),
             panel: cx.focus_handle(),
+            tabs: std::array::from_fn(|_| cx.focus_handle()),
+            close_panel: cx.focus_handle(),
+            others: cx.focus_handle().tab_stop(true),
+            notices: notices::BUTTONS.map(|id| (id, cx.focus_handle())).into(),
+            after_notice: None,
         };
         focus.room.focus(window, cx);
         let is_narrow = theme::is_narrow(window);
         let has_notes = assistant.is_some() && !is_narrow && state.members.len() > 1;
-        let outside = login.read(cx).outside().clone();
+        let now = (shared.outside.now)();
+        let stay = Stay {
+            since: joined.stay.map_or(now, |stay| stay.since),
+            last_connected: now,
+        };
         Self {
-            backend,
-            login,
-            outside,
+            shared,
             title: joined.room_title.into(),
             access: joined.access,
             server_clock: joined.clock,
             control: joined.call.control,
             state,
-            began: cx.background_executor().now(),
+            stay,
+            again,
             tiles: HashMap::new(),
-            request: Request::None,
+            asked: None,
             requests: Requests::default(),
+            problem: None,
+            access_choice: None,
+            identifying: Task::ready(()),
             copying: Task::ready(()),
             layout: Layout::Grid,
             looks: [
@@ -247,12 +290,18 @@ impl RoomView {
             pinned: None,
             speaker: None,
             closed: Closed::default(),
+            device_menu: None,
+            switching: None,
+            files: None,
+            plays_large: false,
             assistant,
             question,
             panel_scroll: ScrollHandle::new(),
+            others_scroll: ScrollHandle::new(),
             focus,
+            pins: HashMap::new(),
             over: None,
-            toast: cx.new(|_| Toast::new()),
+            toast,
             _state_updates: state_updates,
             _clock: clock,
             _subscriptions: subscriptions,
@@ -260,15 +309,48 @@ impl RoomView {
     }
 
     /// How to come back if the connection was lost.
-    pub fn lost_call(&self) -> LostCall {
+    fn lost_call(&self) -> LostCall {
         LostCall {
             access: self.access.clone(),
-            muted: self.state.microphone.is_muted(),
+            choices: Choices {
+                microphone: !self.state.microphone.is_muted(),
+                camera: self.state.camera.is_wanted(),
+                devices: self.state.devices.clone(),
+            },
+            stay: Some(self.stay),
         }
     }
 
-    pub fn assistant(&self) -> Option<&Assistant> {
-        self.assistant.as_ref()
+    fn end(&mut self, reason: EndReason, cx: &mut Context<Self>) {
+        let lost = (reason == EndReason::ConnectionLost).then(|| self.lost_call());
+        cx.emit(Go::Ended(Rc::new(Ending {
+            reason,
+            title: self.title.clone(),
+            access: self.access.clone(),
+            role: self.role(),
+            recording_access: self.state.recording_access,
+            again: Prefill {
+                lost,
+                ..self.again.clone()
+            },
+        })));
+    }
+
+    /// To be called while there is a connection. The Mac may have slept, and the call goes on as if nothing had been.
+    /// Nobody expects to be on air then, so this leaves, and says so.
+    fn look_at_clock(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = (self.shared.outside.now)();
+        let is_over = self.stay.is_over(now);
+        if is_over {
+            self.control.send(Command::Leave);
+            self.forget_requests();
+            cx.emit(Go::prejoin(Prefill {
+                problem: Some(AWAY_TOO_LONG.into()),
+                ..self.again.clone()
+            }));
+        }
+        self.stay.last_connected = now;
+        is_over
     }
 
     /// Ours, as everybody sees it. It can change during the call.
@@ -277,28 +359,36 @@ impl RoomView {
     }
 
     fn show(&mut self, state: CallState, window: &mut Window, cx: &mut Context<Self>) {
-        if let Connection::Ended(reason) = state.connection {
-            self.forget_requests();
-            self.state = state;
-            cx.emit(RoomEvent::Ended(reason));
+        // With a connection that has just come back they are on air at once.
+        let has_been_online =
+            [self.state.connection, state.connection].contains(&Connection::Online);
+        if has_been_online && self.look_at_clock(cx) {
             return;
         }
-        let tiles = &mut self.tiles;
-        tiles.retain(|id, (track, _)| {
-            let feed = state.members.iter().find(|member| member.id == *id);
-            feed.and_then(|member| member.video.as_ref())
-                .is_some_and(|feed| feed.track == *track)
-        });
-        for member in &state.members {
-            if let Some(feed) = &member.video {
-                tiles.entry(member.id.clone()).or_insert_with(|| {
-                    let tile = cx.new(|cx| VideoTile::new(feed.clone(), cx));
-                    (feed.track.clone(), tile)
-                });
+        if let Connection::Ended(reason) = state.connection {
+            self.forget_requests();
+            // Without a connection nobody knows who is here, nor what is on. But whoever has just muted themselves must
+            // not be on air when they come back.
+            if state.microphone.is_muted() {
+                self.state.microphone = state.microphone;
             }
+            self.end(reason, cx);
+            self.state.connection = state.connection;
+            return;
+        }
+        let feeds = || {
+            let members = state.members.iter();
+            members.flat_map(|member| member.camera.iter().chain(&member.screen))
+        };
+        self.tiles
+            .retain(|track, _| feeds().any(|feed| feed.track == *track));
+        for feed in feeds() {
+            self.tiles
+                .entry(feed.track.clone())
+                .or_insert_with(|| cx.new(|cx| VideoTile::new(feed.clone(), cx)));
         }
         if state.recording != self.state.recording {
-            self.request = Request::None;
+            self.asked = None;
             let was_active = self
                 .state
                 .recording
@@ -307,6 +397,9 @@ impl RoomView {
             if was_active && state.recording == Some(RecordingState::Idle) {
                 self.say("録画を停止しました", cx);
             }
+            if let Some((files, _)) = &self.files {
+                files.update(cx, |files, cx| files.look_again(cx));
+            }
         }
         if state.connection != Connection::Reconnecting {
             self.closed.reconnecting = false;
@@ -314,7 +407,19 @@ impl RoomView {
         if self.closed.microphone != Some(state.microphone) {
             self.closed.microphone = None;
         }
+        if state.camera != self.state.camera {
+            self.closed.camera = false;
+        }
+        if state.recording_access != self.state.recording_access {
+            self.access_choice = None;
+        }
         let is_here = |id: &ParticipantId| state.members.iter().any(|member| member.id == *id);
+        self.pins.retain(|id, _| is_here(id));
+        for member in &state.members {
+            self.pins
+                .entry(member.id.clone())
+                .or_insert_with(|| cx.focus_handle());
+        }
         self.pinned = self.pinned.take().filter(is_here);
         // Whoever goes on speaking stays large, even if somebody else joins in.
         let speakers: Vec<_> = state
@@ -335,17 +440,38 @@ impl RoomView {
         if role != self.role() {
             self.say(role_changed(role), cx);
         }
-        let has_other_settings = state.guest_entry != self.state.guest_entry;
+        let has_other_settings = state.guest_entry != self.state.guest_entry
+            || state.recording_access != self.state.recording_access;
+        // Also when they have stopped it in the menu bar of macOS.
+        if state.sharing != self.state.sharing {
+            let said = match state.sharing {
+                true => "画面を共有しています",
+                false => "画面共有を停止しました",
+            };
+            self.say(said, cx);
+            if state.sharing && self.is_narrow {
+                self.close_panel(window, cx);
+            }
+        }
+        let refused = state.refused.filter(|new| {
+            let last = self.state.refused.as_ref();
+            last.is_none_or(|last| last.number != new.number)
+        });
         self.state = state;
+        if let Some(refused) = refused {
+            self.hear_refusal(refused.what, cx);
+        }
+        self.follow_devices(cx);
+        self.follow_right(window, cx);
         self.follow_requests(cx);
         if has_other_settings {
             self.refresh_settings(window, cx);
         }
         let makes_sense = match &self.over {
-            None => true,
+            None | Some(Over::Devices(_)) => true,
             Some(Over::Settings(_)) => role.can_manage_entry(),
             Some(Over::Removal(removal)) => removal.makes_sense(role, &self.state.members),
-            Some(Over::Login(_)) => role == Role::Guest,
+            Some(Over::Login { .. }) => role == Role::Guest,
         };
         if !makes_sense {
             self.close_dialog(window, cx);
@@ -368,11 +494,11 @@ impl RoomView {
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.over.take() {
             None => return,
+            Some(Over::Devices(dialog)) => dialog.close(window, cx),
             Some(Over::Settings(dialog)) => dialog.close(window, cx),
             Some(Over::Removal(dialog)) => dialog.close(window, cx),
-            Some(Over::Login(dialog)) => {
-                self.login.update(cx, |login, cx| login.cancel(cx));
-                dialog.close(window, cx);
+            Some(Over::Login { dialog, .. }) => {
+                dialog.update(cx, |dialog, cx| dialog.close(window, cx));
             }
         }
         cx.notify();
@@ -385,57 +511,196 @@ impl RoomView {
 
     fn render_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         Some(match self.over.as_ref()? {
+            Over::Devices(dialog) => dialog.render(self.problem.clone(), window, cx),
             Over::Settings(dialog) => dialog.render(window, cx),
             Over::Removal(removal) => removal.render(self.state.guest_entry, window, cx),
-            Over::Login(dialog) => dialog.render(self, window, cx),
+            Over::Login { dialog, .. } => dialog.clone().into_any_element(),
         })
+    }
+
+    fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_dialog(window, cx);
+        let place = LoginPlace::InCall(self.access.clone());
+        let dialog = cx.new(|cx| LoginDialog::new(place, self.shared.clone(), window, cx));
+        let closed = cx.subscribe(&dialog, |this, _, LoginClosed, cx| {
+            if let Some(Over::Login { .. }) = this.over {
+                this.over = None;
+                cx.notify();
+            }
+        });
+        self.over = Some(Over::Login {
+            dialog,
+            _closed: closed,
+        });
+        cx.notify();
+    }
+
+    /// Our own line in the list changes a moment after the answer, and with it the buttons.
+    fn identify(&mut self, cx: &mut Context<Self>) {
+        // The dialog asks by itself, and says what has come of it.
+        if let Some(Over::Login { .. }) = self.over {
+            return;
+        }
+        let answer = self.shared.backend.identify(self.access.clone());
+        self.identifying = cx.spawn(async move |_, _| {
+            if let Err(failure) = answer.await {
+                tracing::warn!(%failure, "the server did not say which role the new login has here");
+            }
+        });
     }
 
     /// The link may have been replaced since we came in, so the server has to say what it is now.
     fn copy_link(&mut self, cx: &mut Context<Self>) {
-        let answer = self.backend.meeting(self.access.room.clone());
+        self.problem = None;
+        cx.notify();
+        let answer = self.shared.backend.meeting(self.access.room.clone());
         self.copying = cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| match answer {
                 Ok(meeting) => {
-                    (this.outside.copy)(meeting.url, cx);
+                    (this.shared.outside.copy)(meeting.url, cx);
                     this.say(LINK_COPIED, cx);
                 }
-                Err(failure) => {
-                    this.login.update(cx, |login, cx| login.heard(&failure, cx));
-                    this.say(failure.to_string(), cx);
-                }
+                Err(failure) => this.tell(&failure, cx),
             });
         });
     }
 
-    fn ask(&mut self, request: RecordingRequest, cx: &mut Context<Self>) {
-        let answer = self.backend.record(self.access.clone(), request);
+    /// What the server has said to something that somebody has just tried.
+    fn tell(&mut self, failure: &Failure, cx: &mut Context<Self>) {
+        self.shared
+            .login
+            .update(cx, |login, cx| login.heard(failure, cx));
+        self.problem = Some(failure.to_string().into());
+        cx.notify();
+    }
+
+    fn hear_refusal(&mut self, what: Refusal, cx: &mut Context<Self>) {
+        match what {
+            Refusal::Microphone(failure) | Refusal::Camera(failure) => {
+                // It may be the same as before, and yet somebody has tried again.
+                self.closed.microphone = None;
+                self.closed.camera = false;
+                // Otherwise the notice is enough.
+                if failure == MediaFailure::Denied {
+                    self.say(REFUSED, cx);
+                }
+            }
+            Refusal::Screen(failure) => {
+                self.problem = Some(words::devices::screen(failure).into());
+            }
+            Refusal::Device(kind, failure) => {
+                self.switching = None;
+                self.problem = Some(failed(kind, failure).into());
+            }
+        }
+    }
+
+    fn set_camera(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.problem = None;
+        self.control.send(Command::SetCamera(on));
+        cx.notify();
+    }
+
+    fn set_sharing(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.problem = None;
+        self.control.send(match on {
+            true => Command::Share,
+            false => Command::StopSharing,
+        });
+        cx.notify();
+    }
+
+    fn right(&self) -> Right {
+        Right {
+            role: self.role(),
+            access: self.state.recording_access,
+        }
+    }
+
+    /// Whoever loses the right to the recordings loses the list, and it does not come back by itself.
+    fn follow_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let right = self.right();
+        if !right.is_given() {
+            if self.panel() == Some(Panel::Records) {
+                self.close_panel(window, cx);
+            }
+            for look in &mut self.looks {
+                look.panel = look.panel.filter(|panel| *panel != Panel::Records);
+            }
+        }
+        if let Some((files, _)) = &self.files {
+            files.update(cx, |files, cx| files.set_right(right, cx));
+        }
+    }
+
+    /// To be called whenever another panel may be open than before.
+    fn follow_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shows_files = self.panel() == Some(Panel::Records);
+        if shows_files == self.files.is_some() {
+            return;
+        }
+        self.files = shows_files.then(|| {
+            let of = RecordingsOf {
+                room: self.access.room.clone(),
+                session: Some(self.access.session.clone()),
+            };
+            let (right, shared) = (self.right(), self.shared.clone());
+            let files = cx.new(|cx| Files::new(of, right, FilesPlace::Panel, shared, window, cx));
+            let changes = cx.observe(&files, |_, _, cx| cx.notify());
+            (files, changes)
+        });
+    }
+
+    /// A recording that is played over the whole window.
+    fn large_player(&self, cx: &App) -> Option<Entity<PlayerView>> {
+        let (files, _) = self.files.as_ref()?;
+        files.read(cx).large_player(cx).cloned()
+    }
+
+    fn choose_access(&mut self, access: RecordingAccess, cx: &mut Context<Self>) {
+        self.problem = None;
+        let change = MeetingChange::RecordingAccess(access);
+        let answer = self.shared.backend.change(self.access.room.clone(), change);
         let answer = cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| {
-                this.request = match answer {
+                if let Err(failure) = answer {
+                    this.access_choice = None;
+                    this.tell(&failure, cx);
+                }
+            });
+        });
+        self.access_choice = Some((access, answer));
+        cx.notify();
+    }
+
+    fn ask(&mut self, request: RecordingRequest, cx: &mut Context<Self>) {
+        self.problem = None;
+        let answer = self.shared.backend.record(self.access.clone(), request);
+        let answer = cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                match answer {
                     // The new state comes through the room, and `show` ends the waiting then. Until
                     // then the button would offer once more what has just been done.
                     Ok(state) if this.state.recording.as_ref() != Some(&state) => return,
-                    Ok(_) => Request::None,
-                    Err(failure) => Request::Failed(failure),
-                };
+                    Ok(_) => {}
+                    Err(failure) => this.tell(&failure, cx),
+                }
+                this.asked = None;
                 cx.notify();
             });
         });
-        self.request = Request::Sent {
+        self.asked = Some(Asked {
             what: request,
             _answer: answer,
-        };
+        });
         cx.notify();
     }
 
     fn asked(&self) -> Option<RecordingRequest> {
-        match self.request {
-            Request::Sent { what, .. } => Some(what),
-            Request::None | Request::Failed(_) => None,
-        }
+        self.asked.as_ref().map(|asked| asked.what)
     }
 
     fn recording(&self) -> Phase {
@@ -466,7 +731,7 @@ impl RoomView {
         self.look().panel
     }
 
-    fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+    fn set_layout(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
         if self.layout == layout {
             return;
         }
@@ -475,6 +740,7 @@ impl RoomView {
             self.look_mut().panel = None;
         }
         self.scroll_panel();
+        self.follow_panel(window, cx);
         cx.notify();
     }
 
@@ -488,15 +754,34 @@ impl RoomView {
         if is_narrow {
             self.close_panel(window, cx);
         } else if has_notes && !self.is_alone() {
-            self.open_panel(Panel::Notes, cx);
+            self.show_panel(Panel::Notes, window, cx);
         }
         cx.notify();
     }
 
-    fn open_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+    fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.look_mut().panel = Some(panel);
         self.scroll_panel();
+        self.follow_panel(window, cx);
         cx.notify();
+    }
+
+    /// Whoever opens it wants to go on in it, so the keyboard goes to its head. From there Tab leads into the rest.
+    fn open_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_panel(panel, window, cx);
+        if !self.focus.panel.contains_focused(window, cx) {
+            let head = match self.has_tabs(panel) {
+                true => &self.focus.tabs[panel as usize],
+                false => &self.focus.close_panel,
+            };
+            head.focus(window, cx);
+        }
+    }
+
+    fn open_records(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.right().is_given() {
+            self.open_panel(Panel::Records, window, cx);
+        }
     }
 
     /// The transcript starts at what was said last, everything else at its beginning.
@@ -517,25 +802,48 @@ impl RoomView {
         };
         if self.focus.panel.contains_focused(window, cx) {
             let opener = match panel {
-                Panel::People => &self.focus.people,
+                Panel::People | Panel::Records => &self.focus.people,
                 Panel::Notes | Panel::Transcript => &self.focus.notes,
             };
             opener.focus(window, cx);
         }
+        self.follow_panel(window, cx);
+        cx.notify();
+    }
+
+    /// Whatever had the keyboard is gone. Without another place for it, Tab would begin at the first button again.
+    fn go_on_from(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let after_notice = self.focus.after_notice.take();
+        let next_notice = self.first_notice_button();
+        if next_notice.is_none()
+            && let Some(player) = self.large_player(cx)
+        {
+            // Nothing behind it can be used.
+            player.update(cx, |player, cx| player.take_keyboard(window, cx));
+            return cx.notify();
+        }
+        let next = match after_notice {
+            Some(control) => next_notice.unwrap_or(control),
+            None => match window.focus_lost_restore_target(cx) {
+                Some(around) => around,
+                None => self.focus.room.clone(),
+            },
+        };
+        next.focus(window, cx);
         cx.notify();
     }
 
     fn toggle_people(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.panel() {
             Some(Panel::People) => self.close_panel(window, cx),
-            _ => self.open_panel(Panel::People, cx),
+            _ => self.open_panel(Panel::People, window, cx),
         }
     }
 
     fn toggle_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.panel() {
             Some(Panel::Notes | Panel::Transcript) => self.close_panel(window, cx),
-            _ => self.open_panel(Panel::Notes, cx),
+            _ => self.open_panel(Panel::Notes, window, cx),
         }
     }
 
@@ -545,7 +853,11 @@ impl RoomView {
         cx.notify();
     }
 
-    fn pin(&mut self, person: &ParticipantId, cx: &mut Context<Self>) {
+    fn toggle_full_screen(&self, window: &mut Window) {
+        (self.shared.outside.fill_screen)(!window.is_fullscreen(), window);
+    }
+
+    fn pin(&mut self, person: &ParticipantId, window: &mut Window, cx: &mut Context<Self>) {
         let is_large = self.layout == Layout::Stage && self.pinned.as_ref() == Some(person);
         self.pinned = (!is_large).then(|| person.clone());
         self.set_layout(
@@ -554,12 +866,13 @@ impl RoomView {
             } else {
                 Layout::Stage
             },
+            window,
             cx,
         );
         cx.notify();
     }
 
-    /// Who is large on the stage.
+    /// Who is large on the stage, as long as nobody shares a screen.
     fn large(&self) -> Option<&Member> {
         let members = &self.state.members;
         let find = |id: &Option<ParticipantId>| {
@@ -567,7 +880,6 @@ impl RoomView {
             members.iter().find(|member| member.id == *id)
         };
         find(&self.pinned)
-            .or_else(|| members.iter().find(|member| member.shares_screen()))
             .or_else(|| find(&self.speaker))
             .or_else(|| members.iter().find(|member| !member.is_self))
     }
@@ -578,13 +890,17 @@ impl RoomView {
             .as_ref()
             .is_some_and(|input| input.focus_handle(cx).is_focused(window));
         // Something else already did what the key is for: Escape closes an open menu first.
-        if event.action.is_some() || event.keystroke.modifiers.modified() || self.over.is_some() {
+        if event.action.is_some()
+            || event.keystroke.modifiers.modified()
+            || self.over.is_some()
+            || self.plays_large
+        {
             return;
         }
         match event.keystroke.key.as_str() {
             "escape" => self.close_panel(window, cx),
-            "1" if !types => self.set_layout(Layout::Grid, cx),
-            "2" if !types => self.set_layout(Layout::Stage, cx),
+            "1" if !types => self.set_layout(Layout::Grid, window, cx),
+            "2" if !types => self.set_layout(Layout::Stage, window, cx),
             _ => {}
         }
     }
@@ -639,6 +955,13 @@ fn role_in(state: &CallState) -> Role {
 impl Render for RoomView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let space = Space::of(window, cx);
+        self.look_for_notice(window);
+        let large_player = self.large_player(cx);
+        self.plays_large = large_player.is_some();
+        let large_player = large_player.and_then(|player| {
+            let above = self.render_urgent_notices(space, cx);
+            player.update(cx, |player, cx| player.render_full(above, window, cx))
+        });
         let gap = match self.layout {
             _ if space.is_narrow() => px(10.),
             Layout::Grid => space.across(12., 1.2, 24.),
@@ -680,6 +1003,7 @@ impl Render for RoomView {
             )
             .children(strip)
             .child(self.render_dock(space, cx))
+            .children(large_player)
             .children(self.render_dialog(window, cx))
             .child(self.toast.clone())
     }

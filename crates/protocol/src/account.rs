@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
-    AccountId, AppLoginCode, AppLoginVerifier, LoginId, LoginToken, Password, PasswordLinkToken,
-    UnixMillis,
+    AccountId, AppLoginCode, AppLoginVerifier, DeviceMark, LoginId, LoginToken, Password,
+    PasswordLinkToken, UnixMillis,
 };
 
 /// The header in which the desktop app sends its [`LoginToken`]. If a request has it, the server does not look
@@ -206,12 +206,41 @@ pub struct AppLoginApproval {
 pub struct AppLoginTokenRequest {
     pub code: AppLoginCode,
     pub verifier: AppLoginVerifier,
+    /// The one that the app has, if it has one.
+    #[serde(default)]
+    pub mark: Option<DeviceMark>,
 }
 
-/// The answer to `POST /api/app-logins/token`: a login of the app's own.
+/// `POST /api/app-logins/password`: somebody types their password into the desktop app.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "protocol.ts")]
+pub struct AppPasswordLoginRequest {
+    pub email: String,
+    pub password: Password,
+    /// The one that the app has, if it has one.
+    #[serde(default)]
+    pub mark: Option<DeviceMark>,
+}
+
+/// `PUT /api/app-logins/password`: the same as `PUT /api/account/password`, in the desktop app.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "protocol.ts")]
+pub struct AppChangePasswordRequest {
+    pub current: Password,
+    pub new: Password,
+    /// The one that the app has, if it has one.
+    #[serde(default)]
+    pub mark: Option<DeviceMark>,
+}
+
+/// A login of the app's own. The answer to `POST /api/app-logins/token` and to both routes at
+/// `/api/app-logins/password`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
 pub struct AppLoginResponse {
+    /// Takes the place of the login that the app has had so far.
     pub login_token: LoginToken,
     pub account: Account,
+    /// The one to send from now on, also after logging out.
+    pub mark: DeviceMark,
 }

@@ -27,9 +27,17 @@ export type AccountForm = {
   onSend: () => void;
 };
 
+const questions = {
+  stop: { title: "アカウントを停止", confirm: "停止する", text: accountsText.stop },
+  link: { title: "パスワード設定用リンクを発行", confirm: "発行する", text: accountsText.newLink },
+};
+
+/** What takes the login away from somebody, and is only done after a question. */
+export type Loss = keyof typeof questions;
+
 type Props = {
   account: AccountMenu;
-  /** Nobody can stop their own account. */
+  /** Nobody can stop their own account, or make a password link for it. */
   ownId: AccountId;
   create: AccountForm;
   /** The password link that was just made. Nobody can ask for it again. */
@@ -40,21 +48,28 @@ type Props = {
   /** The account whose actions are open. */
   menu: AccountId | null;
   onMenu: (id: AccountId | null) => void;
+  /** Asks first, by `question`, if there is a password to lose. */
   onPasswordLink: (account: ManagedAccount) => void;
   /** Opens `edit`. */
   onEdit: (account: ManagedAccount) => void;
-  /** Asks first, by `stop`. */
+  /** Asks first, by `question`. */
   onStop: (account: ManagedAccount) => void;
   onResume: (account: ManagedAccount) => void;
   /** The dialog for changing an account. */
   edit: (AccountForm & { onCancel: () => void }) | null;
-  /** The question before an account is stopped. */
-  stop: { name: string; busy: boolean; problem: string | null; onConfirm: () => void; onCancel: () => void } | null;
+  question: {
+    about: Loss;
+    name: string;
+    busy: boolean;
+    problem: string | null;
+    onConfirm: () => void;
+    onCancel: () => void;
+  } | null;
 };
 
 /** Where an administrator makes accounts, and helps those who cannot get in. */
 export function AccountsView(props: Props) {
-  const { account, create, link, accounts, problem, edit, stop } = props;
+  const { account, create, link, accounts, problem, edit, question } = props;
   const heading = useFocusOnMount<HTMLHeadingElement>();
   return (
     <Outside beside={<AccountButton {...account} />}>
@@ -96,11 +111,7 @@ export function AccountsView(props: Props) {
         </section>
       </main>
       {edit && <EditDialog {...edit} />}
-      {stop && (
-        <Question title="アカウントを停止" confirm="停止する" {...stop}>
-          <p>{accountsText.stop(stop.name)}</p>
-        </Question>
-      )}
+      {question && <AccountQuestion {...question} />}
     </Outside>
   );
 }
@@ -153,6 +164,15 @@ function EditDialog({ onCancel, ...form }: NonNullable<Props["edit"]>) {
   );
 }
 
+function AccountQuestion({ about, name, ...question }: NonNullable<Props["question"]>) {
+  const { text, ...words } = questions[about];
+  return (
+    <Question {...words} {...question}>
+      <p>{text(name)}</p>
+    </Question>
+  );
+}
+
 type RowProps = { managed: ManagedAccount } & Pick<
   Props,
   "ownId" | "menu" | "onMenu" | "onPasswordLink" | "onEdit" | "onStop" | "onResume"
@@ -163,14 +183,15 @@ function Row({ managed, ownId, menu, onMenu, ...on }: RowProps) {
   const button = useRef<HTMLButtonElement>(null);
   const open = menu === id;
   const label = `${name}さんの操作`;
+  const isOwn = id === ownId;
   const items: MenuItem[] = [];
-  // Nobody could use a link to a stopped account.
-  if (!disabled) {
-    items.push({ icon: "link", label: "パスワード設定用リンクを発行", onSelect: () => on.onPasswordLink(managed) });
+  // Nobody could use a link to a stopped account, and one to the own account would end this login.
+  if (!disabled && !isOwn) {
+    items.push({ icon: "link", label: questions.link.title, onSelect: () => on.onPasswordLink(managed) });
   }
   items.push({ icon: "settings", label: "変更", onSelect: () => on.onEdit(managed) });
   if (disabled) items.push({ icon: "check", label: "再開する", onSelect: () => on.onResume(managed) });
-  else if (id !== ownId) items.push({ icon: "close", label: "停止する", onSelect: () => on.onStop(managed) });
+  else if (!isOwn) items.push({ icon: "close", label: "停止する", onSelect: () => on.onStop(managed) });
   return (
     <li className="file">
       <Avatar name={name} />

@@ -4,33 +4,38 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{OriginalUri, Path};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use clowdermeet_desktop::api::{Api, Failure};
 use clowdermeet_desktop::backend::{
-    Backend as _, LostCall, MeetingChange, NotJoined, Online, RoomAccess,
+    Backend as _, By, FileOf, FileStream, LostCall, MeetingChange, NewLogin, NotJoined, Online,
+    RecordingsOf, RoomAccess,
 };
-use clowdermeet_desktop::call::{AudioMode, CallError};
+use clowdermeet_desktop::call::{CallError, Choices, Colour, Equipment};
 use clowdermeet_protocol::{
-    Account, AccountId, ApiError, AppLoginCode, AppLoginResponse, AppLoginVerifier,
-    CreateRoomRequest, EntryAnswer, EntryDecision, EntryRequest, EntryRequestCreated,
-    EntryRequestId, EntryRequestList, ErrorCode, GuestEntry, InviteInfo, InviteToken,
-    InvitedAccount, JoinResponse, LivekitToken, LoginToken, MeetingList, ParticipantId, PeopleList,
-    RecordingAccess, RecordingAccessSetting, RecordingMode, RecordingState, RemovalRequest,
-    RequestToken, Role, RoomId, SessionToken, StartRecordingRequest, UnixMillis, WebAddress,
+    Account, AccountId, AccountList, ApiError, AppLoginCode, AppLoginResponse, AppLoginVerifier,
+    CreateAccountRequest, CreateAccountResponse, CreateRoomRequest, DeviceMark, EntryAnswer,
+    EntryDecision, EntryRequest, EntryRequestCreated, EntryRequestId, EntryRequestList, ErrorCode,
+    GuestEntry, InviteInfo, InviteToken, InvitedAccount, JoinResponse, LivekitToken, LoginId,
+    LoginKind, LoginList, LoginToken, MeetingList, ParticipantId, Password, PasswordLink,
+    PeopleList, RecordingAccess, RecordingAccessSetting, RecordingId, RecordingList, RecordingMode,
+    RecordingState, RemovalRequest, RequestToken, Role, RoomId, SessionToken,
+    StartRecordingRequest, UnixMillis, UpdateAccountRequest, WebAddress,
 };
+use futures_util::stream;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
 
 mod support;
-use support::fake::{meeting, person};
+use support::fake::{login_entry, managed, meeting, person, recorded};
 
 async fn serve(router: Router) -> (Api, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -46,7 +51,7 @@ fn refuse(status: StatusCode, code: ErrorCode) -> (StatusCode, Json<ApiError>) {
 }
 
 fn online(api: Api) -> Online {
-    Online::new(Handle::current(), api, AudioMode::Synthetic)
+    Online::new(Handle::current(), api, Equipment::Synthetic(Colour::Red))
 }
 
 /// Gives every request the same answer and keeps what arrived.
@@ -64,7 +69,21 @@ struct Arrived {
     request: String,
     login: Option<String>,
     session: Option<String>,
+    range: Option<String>,
     body: Value,
+}
+
+impl Arrived {
+    fn read(method: &Method, uri: &Uri, headers: &HeaderMap, body: &Bytes) -> Self {
+        let header = |name: &str| Some(headers.get(name)?.to_str().unwrap().to_owned());
+        Self {
+            request: format!("{method} {uri}"),
+            login: header("clowdermeet-login"),
+            session: header("authorization"),
+            range: header("range"),
+            body: serde_json::from_slice(body).unwrap_or_default(),
+        }
+    }
 }
 
 impl Recorder {
@@ -77,13 +96,8 @@ impl Recorder {
                   OriginalUri(uri): OriginalUri,
                   headers: HeaderMap,
                   body: Bytes| {
-                let header = |name: &str| Some(headers.get(name)?.to_str().unwrap().to_owned());
-                notes.lock().unwrap().push(Arrived {
-                    request: format!("{method} {uri}"),
-                    login: header("clowdermeet-login"),
-                    session: header("authorization"),
-                    body: serde_json::from_slice(&body).unwrap_or_default(),
-                });
+                let arrived = Arrived::read(&method, &uri, &headers, &body);
+                notes.lock().unwrap().push(arrived);
                 let answer = answers.lock().unwrap().clone();
                 async { answer }
             },
@@ -126,6 +140,63 @@ impl Recorder {
     }
 }
 
+/// Every request waits until the test answers it.
+struct Patient {
+    api: Api,
+    arriving: mpsc::UnboundedReceiver<(Arrived, oneshot::Sender<Response>)>,
+}
+
+impl Patient {
+    async fn start() -> Self {
+        let (arrives, arriving) = mpsc::unbounded_channel();
+        let router = Router::new().fallback(
+            move |method: Method,
+                  OriginalUri(uri): OriginalUri,
+                  headers: HeaderMap,
+                  body: Bytes| {
+                let (answer, answered) = oneshot::channel();
+                let arrived = Arrived::read(&method, &uri, &headers, &body);
+                arrives.send((arrived, answer)).unwrap();
+                async { answered.await.expect("the test answers") }
+            },
+        );
+        let (api, _) = serve(router).await;
+        Self { api, arriving }
+    }
+
+    async fn next(&mut self) -> (Arrived, oneshot::Sender<Response>) {
+        let arriving = timeout(Duration::from_secs(10), self.arriving.recv());
+        arriving.await.expect("a request arrives").unwrap()
+    }
+
+    /// Long enough for whatever wants to come.
+    async fn expect_nothing(&mut self) {
+        let arriving = timeout(Duration::from_millis(200), self.arriving.recv()).await;
+        assert!(arriving.is_err(), "{:?}", arriving.unwrap().unwrap().0);
+    }
+}
+
+/// The answer to somebody who has logged in.
+fn logged_in(token: &str, account: Account) -> AppLoginResponse {
+    AppLoginResponse {
+        login_token: LoginToken(token.into()),
+        account,
+        mark: DeviceMark(format!("mark-of-{token}")),
+    }
+}
+
+fn login_required() -> Response {
+    refuse(StatusCode::UNAUTHORIZED, ErrorCode::LoginRequired).into_response()
+}
+
+fn password() -> Password {
+    Password("four quiet otters".into())
+}
+
+fn new_password() -> Password {
+    Password("nine quiet otters".into())
+}
+
 fn room() -> RoomId {
     RoomId("room".into())
 }
@@ -148,6 +219,18 @@ fn login() -> LoginToken {
 
 fn account_b() -> AccountId {
     person("b").id
+}
+
+fn recording() -> RecordingId {
+    RecordingId("recording".into())
+}
+
+fn file_of(session: Option<SessionToken>) -> FileOf {
+    FileOf {
+        recording: recording(),
+        name: "a/b.wav".into(),
+        session,
+    }
 }
 
 fn account() -> Account {
@@ -313,18 +396,284 @@ async fn every_question_about_accounts_goes_to_its_own_route() {
     assert_eq!(api.people().await, Ok(people));
     server.expect("GET /api/people", Value::Null);
 
-    let response = AppLoginResponse {
-        login_token: login(),
-        account: account(),
+    server.answers(account());
+    assert_eq!(api.rename("参加者B".into()).await, Ok(account()));
+    server.expect("PUT /api/account", json!({"display_name": "参加者B"}));
+
+    let logins = vec![login_entry("one", LoginKind::App)];
+    server.answers(LoginList {
+        logins: logins.clone(),
+    });
+    assert_eq!(api.logins().await, Ok(logins));
+    server.expect("GET /api/account/logins", Value::Null);
+    server.answers_nothing();
+    let one = LoginId("one".into());
+    assert_eq!(api.end_other_login(&one).await, Ok(()));
+    server.expect("DELETE /api/account/logins/one", Value::Null);
+    assert_eq!(api.end_other_logins().await, Ok(()));
+    server.expect("DELETE /api/account/logins", Value::Null);
+}
+
+#[tokio::test]
+async fn every_question_of_an_administrator_goes_to_its_own_route() {
+    let server = Recorder::start().await;
+    let api = &server.api;
+    let one = managed(person("b"));
+
+    let accounts = vec![one.clone()];
+    server.answers(AccountList {
+        accounts: accounts.clone(),
+    });
+    assert_eq!(api.accounts().await, Ok(accounts));
+    server.expect("GET /api/accounts", Value::Null);
+
+    let password_link = PasswordLink {
+        url: "https://meet.example.com/password#token".into(),
     };
-    server.answers(response.clone());
+    let created = CreateAccountResponse {
+        account: one.clone(),
+        password_link: password_link.clone(),
+    };
+    server.answers(created.clone());
+    assert_eq!(api.create_account(&new_account()).await, Ok(created));
+    server.expect(
+        "POST /api/accounts",
+        json!({"email": "b@example.com", "display_name": "参加者B"}),
+    );
+    server.answers(one.clone());
+    let changed = api.change_account(&account_b(), &changed_account()).await;
+    assert_eq!(changed, Ok(one));
+    server.expect(
+        "PUT /api/accounts/account-b",
+        json!({"email": "b@example.com", "display_name": "参加者B", "disabled": true}),
+    );
+    server.answers(password_link.clone());
+    assert_eq!(api.password_link(&account_b()).await, Ok(password_link));
+    server.expect("POST /api/accounts/account-b/password-link", Value::Null);
+}
+
+/// The mark of the last login goes along with the next one, whichever way that takes.
+#[tokio::test]
+async fn every_way_to_a_login_goes_to_its_own_route() {
+    let server = Recorder::start().await;
+    let api = &server.api;
+    let mut news = api.new_logins();
+    let mut expect_news = |token: &str, by| {
+        let answer = logged_in(token, account());
+        assert_eq!(news.try_recv(), Ok(NewLogin { answer, by }));
+        assert!(news.is_empty());
+    };
+
+    server.answers(logged_in("first", account()));
+    let email = String::from("a@example.com");
+    assert_eq!(api.log_in(email, password()).await, Ok(account()));
+    server.expect(
+        "POST /api/app-logins/password",
+        json!({"email": "a@example.com", "password": "four quiet otters", "mark": null}),
+    );
+    expect_news("first", By::Password);
+
+    server.answers(logged_in("second", account()));
     let code = AppLoginCode("code".into());
     let finished = api.finish_login(code, AppLoginVerifier("verifier".into()));
-    assert_eq!(finished.await, Ok(response));
+    assert_eq!(finished.await, Ok(account()));
     server.expect(
         "POST /api/app-logins/token",
-        json!({"code": "code", "verifier": "verifier"}),
+        json!({"code": "code", "verifier": "verifier", "mark": "mark-of-first"}),
     );
+    expect_news("second", By::Browser);
+
+    server.answers(logged_in("third", account()));
+    let changed = api.change_password(password(), new_password()).await;
+    assert_eq!(changed, Ok(account()));
+    let [arrived] = &server.take()[..] else {
+        panic!("one request");
+    };
+    assert_eq!(arrived.request, "PUT /api/app-logins/password");
+    assert_eq!(arrived.login.as_deref(), Some("second"));
+    let body = json!({
+        "current": "four quiet otters",
+        "new": "nine quiet otters",
+        "mark": "mark-of-second",
+    });
+    assert_eq!(arrived.body, body);
+    expect_news("third", By::NewPassword);
+    let _ = api.people().await;
+    assert_eq!(server.take()[0].login.as_deref(), Some("third"));
+
+    // Somebody who is not logged in has no password to change. A mark from before is older than the one there is.
+    api.log_out();
+    api.resume_mark(DeviceMark("mark-of-the-last-time".into()));
+    let refused = Err(Failure::Refused(ErrorCode::LoginRequired));
+    let changed = api.change_password(password(), new_password()).await;
+    assert_eq!(changed, refused);
+    assert_eq!(server.take(), []);
+    let _ = api.log_in("a@example.com".into(), password()).await;
+    assert_eq!(server.take()[0].body["mark"], "mark-of-third");
+}
+
+#[tokio::test]
+async fn every_question_about_recordings_goes_to_its_own_route() {
+    let server = Recorder::start().await;
+    let recordings = vec![recorded("recording", UnixMillis(5))];
+    let list = RecordingList { recordings };
+    server.answers(list.clone());
+    for (login, session) in [(false, true), (true, false), (true, true)] {
+        let api = Api::new(format!("http://{}", server.address).parse().unwrap()).unwrap();
+        if login {
+            api.resume_login(&self::login()).unwrap();
+        }
+        let of = RecordingsOf {
+            room: room(),
+            session: session.then(self::session),
+        };
+        assert_eq!(api.recordings(&of).await, Ok(list.clone()));
+        let [arrived] = &server.take()[..] else {
+            panic!("one request");
+        };
+        assert_eq!(arrived.request, "GET /api/rooms/room/recordings");
+        assert_eq!(arrived.login.is_some(), login);
+        assert_eq!(arrived.session.is_some(), session);
+    }
+}
+
+fn part_of_a_file(range: &str, body: impl Into<Body>) -> Response {
+    let headers = [("content-range", range)];
+    (StatusCode::PARTIAL_CONTENT, headers, body.into()).into_response()
+}
+
+async fn read_all(mut stream: FileStream) -> Result<Vec<u8>, Failure> {
+    let mut read = Vec::new();
+    while let Some(piece) = stream.next().await {
+        read.extend(piece?);
+    }
+    Ok(read)
+}
+
+#[tokio::test]
+async fn a_part_of_a_file_comes_with_the_login_the_session_or_both() {
+    let mut server = Patient::start().await;
+    let api = server.api.clone();
+    let bytes: Vec<u8> = (0..100).collect();
+    for (has_login, has_session) in [(false, true), (true, false), (true, true)] {
+        api.log_out();
+        if has_login {
+            api.resume_login(&login()).unwrap();
+        }
+        let of = file_of(has_session.then(session));
+        let answering = async {
+            let (arrived, answer) = server.next().await;
+            let body = bytes.clone();
+            answer
+                .send(part_of_a_file("bytes 100-199/1234", body))
+                .unwrap();
+            arrived
+        };
+        let (stream, arrived) = tokio::join!(api.file(&of, 100..200), answering);
+        assert_eq!(read_all(stream.ok().unwrap()).await, Ok(bytes.clone()));
+        let expected = Arrived {
+            request: "GET /api/recordings/recording/files/a%2Fb.wav".into(),
+            login: has_login.then(|| "login".into()),
+            session: has_session.then(|| "Bearer session".into()),
+            range: Some("bytes=100-199".into()),
+            body: Value::Null,
+        };
+        assert_eq!(arrived, expected);
+    }
+    // There is nothing to ask for.
+    let nothing = api.file(&file_of(None), 7..7).await.ok().unwrap();
+    assert_eq!(read_all(nothing).await, Ok(Vec::new()));
+    server.expect_nothing().await;
+}
+
+#[tokio::test]
+async fn only_the_right_part_of_a_file_is_taken() {
+    let elsewhere = Recorder::start().await;
+    let target = format!("http://{}/file", elsewhere.address);
+    let mut server = Patient::start().await;
+    let api = server.api.clone();
+    api.resume_login(&login()).unwrap();
+    let of = file_of(Some(session()));
+    let whole = vec![0; 100];
+    let refused = |code| Err(Failure::Refused(code));
+    let forbidden = refuse(StatusCode::FORBIDDEN, ErrorCode::Forbidden).into_response();
+    for (answer, expected) in [
+        (
+            part_of_a_file("bytes 0-99/100", whole.clone()),
+            Ok(whole.clone()),
+        ),
+        // The whole file instead of the part.
+        (
+            whole.clone().into_response(),
+            Err(Failure::UnreadableAnswer),
+        ),
+        (
+            part_of_a_file("bytes 1-100/200", whole.clone()),
+            Err(Failure::UnreadableAnswer),
+        ),
+        (
+            part_of_a_file("", whole.clone()),
+            Err(Failure::UnreadableAnswer),
+        ),
+        (
+            (StatusCode::TEMPORARY_REDIRECT, [("location", target)]).into_response(),
+            Err(Failure::UnreadableAnswer),
+        ),
+        (forbidden, refused(ErrorCode::Forbidden)),
+        // It breaks off.
+        (
+            part_of_a_file("bytes 0-99/100", vec![0; 10]),
+            Err(Failure::Unreachable),
+        ),
+        (
+            part_of_a_file("bytes 0-99/100", {
+                let broken = std::io::Error::other("the disk is gone");
+                Body::from_stream(stream::iter([Ok(vec![0; 10]), Err(broken)]))
+            }),
+            Err(Failure::Unreachable),
+        ),
+    ] {
+        let answering = async {
+            let (_, asks) = server.next().await;
+            asks.send(answer).unwrap();
+        };
+        let (stream, ()) = tokio::join!(api.file(&of, 0..100), answering);
+        let read = match stream {
+            Ok(stream) => read_all(stream).await,
+            Err(failure) => Err(failure),
+        };
+        assert_eq!(read, expected);
+    }
+    assert_eq!(elsewhere.take(), []);
+}
+
+/// Everything else has to be answered within half a minute. A long file only has to go on coming.
+#[tokio::test]
+async fn a_file_takes_as_long_as_it_takes() {
+    let mut server = Patient::start().await;
+    let api = server.api.clone();
+    let of = file_of(None);
+    let (pieces, sent) = mpsc::unbounded_channel::<Result<Vec<u8>, std::io::Error>>();
+    let answering = async {
+        let (_, asks) = server.next().await;
+        let body = stream::unfold(sent, async |mut sent| Some((sent.recv().await?, sent)));
+        let answer = part_of_a_file("bytes 0-49/50", Body::from_stream(body));
+        asks.send(answer).unwrap();
+    };
+    let (stream, ()) = tokio::join!(api.file(&of, 0..50), answering);
+    let mut stream = stream.ok().unwrap();
+    // While something blocks, the clock goes on only when it is told to.
+    let (awake, sleeps) = std::sync::mpsc::channel::<()>();
+    let still = tokio::task::spawn_blocking(move || sleeps.recv());
+    tokio::time::pause();
+    for _ in 0..5 {
+        pieces.send(Ok(vec![1; 10])).unwrap();
+        assert_eq!(stream.next().await, Some(Ok(vec![1; 10])));
+        tokio::time::advance(Duration::from_secs(20)).await;
+    }
+    assert!(stream.next().await.is_none());
+    drop(awake);
+    let _ = still.await;
 }
 
 #[tokio::test]
@@ -464,6 +813,24 @@ async fn every_question_about_coming_in_goes_to_its_own_route() {
     );
 }
 
+fn new_account() -> CreateAccountRequest {
+    CreateAccountRequest {
+        email: "b@example.com".into(),
+        display_name: "参加者B".into(),
+    }
+}
+
+fn changed_account() -> UpdateAccountRequest {
+    UpdateAccountRequest {
+        email: "b@example.com".into(),
+        display_name: "参加者B".into(),
+        disabled: true,
+    }
+}
+
+/// Without the change of the password, for which there has to be a login.
+const QUESTIONS: usize = 34;
+
 /// What comes back does not matter here.
 async fn ask_everything(api: &Api) {
     let _ = api.account().await;
@@ -472,6 +839,21 @@ async fn ask_everything(api: &Api) {
     let _ = api
         .finish_login(AppLoginCode(code), AppLoginVerifier(verifier))
         .await;
+    let _ = api.log_in("a@example.com".into(), password()).await;
+    let _ = api.rename("参加者A".into()).await;
+    let _ = api.logins().await;
+    let _ = api.end_other_login(&LoginId("one".into())).await;
+    let _ = api.end_other_logins().await;
+    let _ = api.accounts().await;
+    let _ = api.create_account(&new_account()).await;
+    let _ = api.change_account(&account_b(), &changed_account()).await;
+    let _ = api.password_link(&account_b()).await;
+    let of = RecordingsOf {
+        room: room(),
+        session: None,
+    };
+    let _ = api.recordings(&of).await;
+    let _ = api.file(&file_of(None), 0..5).await;
     let _ = api.people().await;
     let _ = api.meetings(20).await;
     let _ = api.create(&new_meeting()).await;
@@ -504,15 +886,15 @@ async fn the_login_goes_along_with_every_request_and_with_none_before_and_after(
     };
     ask_everything(&server.api).await;
     let before = server.take();
-    assert_eq!(before.len(), 23);
-    assert_eq!(logins(&before), vec![None; 23]);
+    assert_eq!(before.len(), QUESTIONS);
+    assert_eq!(logins(&before), vec![None; QUESTIONS]);
 
     // A copy shares the login, as the background work of the app has one.
     let copy = server.api.clone();
-    assert!(copy.log_in(&login()).unwrap().is_none());
+    copy.resume_login(&login()).unwrap();
     ask_everything(&server.api).await;
     let with_login = server.take();
-    assert_eq!(logins(&with_login), vec![Some("login".into()); 23]);
+    assert_eq!(logins(&with_login), vec![Some("login".into()); QUESTIONS]);
     let without_login = |mut one: Arrived| {
         one.login = None;
         one
@@ -522,7 +904,7 @@ async fn the_login_goes_along_with_every_request_and_with_none_before_and_after(
 
     let ended = server.api.log_out().expect("there was a login");
     ask_everything(&copy).await;
-    assert_eq!(logins(&server.take()), vec![None; 23]);
+    assert_eq!(logins(&server.take()), vec![None; QUESTIONS]);
     assert!(copy.log_out().is_none());
 
     server.answers_nothing();
@@ -543,7 +925,7 @@ async fn a_redirect_is_not_followed() {
         let router =
             Router::new().fallback(move || async move { (status, [("location", target)]) });
         let (api, _) = serve(router).await;
-        api.log_in(&login()).unwrap();
+        api.resume_login(&login()).unwrap();
         assert_eq!(api.account().await, Err(Failure::UnreadableAnswer));
         let created = api.create(&new_meeting()).await;
         assert_eq!(created, Err(Failure::UnreadableAnswer));
@@ -573,7 +955,7 @@ async fn a_login_never_crosses_the_network_in_the_clear() {
     ] {
         assert!(!offers(open), "{open}");
         let api = Api::new(open.parse().unwrap()).unwrap();
-        assert!(matches!(api.log_in(&login()), Err(Failure::NotEncrypted)));
+        assert_eq!(api.resume_login(&login()), Err(Failure::NotEncrypted));
         assert!(api.log_out().is_none(), "the login was kept");
         let backend = online(api);
         let resumed = backend.resume_login(login()).await;
@@ -581,6 +963,150 @@ async fn a_login_never_crosses_the_network_in_the_clear() {
         let started = backend.start_login().await;
         assert!(matches!(started, Err(Failure::NotEncrypted)));
     }
+}
+
+/// This address leads to this computer too, but nothing says so.
+#[tokio::test]
+async fn no_password_is_sent_in_the_clear() {
+    let server = Recorder::start().await;
+    let open = format!("http://0.0.0.0:{}", server.address.port());
+    let backend = online(Api::new(open.parse().unwrap()).unwrap());
+    let not_encrypted = Err(Failure::NotEncrypted);
+    let logged_in = backend.log_in("a@example.com".into(), password()).await;
+    assert_eq!(logged_in, not_encrypted);
+    let changed = backend.change_password(password(), new_password()).await;
+    assert_eq!(changed, not_encrypted);
+    assert_eq!(server.take(), []);
+
+    let _ = backend.people().await;
+    assert_eq!(server.take().len(), 1, "nothing could have arrived");
+}
+
+/// Two windows, or the browser and the password. Only the first one becomes a login.
+#[tokio::test]
+async fn of_two_who_log_in_at_once_the_first_one_counts() {
+    let mut server = Patient::start().await;
+    let backend = online(server.api.clone());
+    let mut news = backend.new_logins();
+    let email = || String::from("a@example.com");
+    let first = backend.log_in(email(), password());
+    let (_, answer) = server.next().await;
+    let second = backend.log_in(email(), password());
+    server.expect_nothing().await;
+    let response = Json(logged_in("first", account())).into_response();
+    answer.send(response).unwrap();
+    assert_eq!(first.await, Ok(account()));
+    assert_eq!(second.await, Err(Failure::OtherLogin));
+    server.expect_nothing().await;
+    assert_eq!(news.recv().await.unwrap().by, By::Password);
+    assert!(news.is_empty());
+
+    // Whoever asks afterwards knows of the first one, and the server ends that.
+    let third = backend.log_in(email(), password());
+    let (arrived, answer) = server.next().await;
+    assert_eq!(arrived.login.as_deref(), Some("first"));
+    let response = Json(logged_in("third", account())).into_response();
+    answer.send(response).unwrap();
+    assert_eq!(third.await, Ok(account()));
+}
+
+/// The server may have a new login by then that nobody else knows.
+#[tokio::test]
+async fn a_login_that_is_under_way_is_put_in_place_also_if_nobody_waits_for_it() {
+    let mut server = Patient::start().await;
+    let backend = online(server.api.clone());
+    let mut news = backend.new_logins();
+    drop(backend.log_in("a@example.com".into(), password()));
+    let (_, answer) = server.next().await;
+    let response = Json(logged_in("first", account())).into_response();
+    answer.send(response).unwrap();
+    assert_eq!(news.recv().await.unwrap().answer.account, account());
+    assert!(backend.has_login());
+}
+
+#[tokio::test]
+async fn what_is_asked_while_the_login_changes_waits_and_stays_with_its_account() {
+    let mut server = Patient::start().await;
+    let backend = online(server.api.clone());
+    assert!(server.api.resume_login(&login()).is_ok());
+    let whose = backend.account();
+    let (_, answer) = server.next().await;
+    answer.send(Json(account()).into_response()).unwrap();
+    assert_eq!(whose.await, Ok(account()));
+
+    let changing = backend.change_password(password(), new_password());
+    let (_, answer) = server.next().await;
+    let asked = backend.people();
+    server.expect_nothing().await;
+    let response = Json(logged_in("second", account())).into_response();
+    answer.send(response).unwrap();
+    assert_eq!(changing.await, Ok(account()));
+    let (arrived, answer) = server.next().await;
+    assert_eq!(arrived.request, "GET /api/people");
+    assert_eq!(arrived.login.as_deref(), Some("second"));
+    let nobody = PeopleList { people: Vec::new() };
+    answer.send(Json(nobody).into_response()).unwrap();
+    assert_eq!(asked.await, Ok(Vec::new()));
+
+    // Now somebody else logs in. What the first one has asked for does not happen in their name.
+    let other = Account {
+        id: account_b(),
+        ..account()
+    };
+    let changing = backend.log_in("b@example.com".into(), password());
+    let (_, answer) = server.next().await;
+    let asked = backend.create(new_meeting());
+    let response = Json(logged_in("of-b", other.clone())).into_response();
+    answer.send(response).unwrap();
+    assert_eq!(changing.await, Ok(other));
+    assert_eq!(asked.await, Err(Failure::OtherLogin));
+    server.expect_nothing().await;
+}
+
+#[tokio::test]
+async fn an_old_refusal_ends_no_newer_login() {
+    let mut server = Patient::start().await;
+    let backend = online(server.api.clone());
+    let other = Account {
+        id: account_b(),
+        ..account()
+    };
+    for (next, goes_out_again) in [(account(), true), (other, false)] {
+        let first = backend.log_in("a@example.com".into(), password());
+        let (_, answer) = server.next().await;
+        let response = Json(logged_in("first", account())).into_response();
+        answer.send(response).unwrap();
+        first.await.unwrap();
+
+        let asked = backend.people();
+        let (_, late) = server.next().await;
+        let second = backend.log_in("next@example.com".into(), password());
+        let (_, answer) = server.next().await;
+        let response = Json(logged_in("second", next)).into_response();
+        answer.send(response).unwrap();
+        second.await.unwrap();
+        // The answer to the question of before comes only now, and is about the login that is gone.
+        late.send(login_required()).unwrap();
+        if goes_out_again {
+            let (arrived, answer) = server.next().await;
+            assert_eq!(arrived.request, "GET /api/people");
+            assert_eq!(arrived.login.as_deref(), Some("second"));
+            let nobody = PeopleList { people: Vec::new() };
+            answer.send(Json(nobody).into_response()).unwrap();
+            assert_eq!(asked.await, Ok(Vec::new()));
+        } else {
+            assert_eq!(asked.await, Err(Failure::OtherLogin));
+            server.expect_nothing().await;
+        }
+        assert!(backend.has_login());
+    }
+
+    // The refusal of the present one ends it.
+    let asked = backend.people();
+    let (_, answer) = server.next().await;
+    answer.send(login_required()).unwrap();
+    assert_eq!(asked.await, Err(Failure::Refused(ErrorCode::LoginRequired)));
+    assert!(!backend.has_login());
 }
 
 #[tokio::test]
@@ -629,7 +1155,7 @@ async fn logging_out_ends_the_login_at_the_server_and_tells_if_that_failed() {
     assert_eq!(backend.log_out().await, Ok(()));
     assert_eq!(server.take(), []);
 
-    server.api.log_in(&login()).unwrap();
+    server.api.resume_login(&login()).unwrap();
     server.answers_nothing();
     assert_eq!(backend.log_out().await, Ok(()));
     let [arrived] = &server.take()[..] else {
@@ -638,7 +1164,7 @@ async fn logging_out_ends_the_login_at_the_server_and_tells_if_that_failed() {
     assert_eq!(arrived.request, "POST /api/logout");
     assert_eq!(arrived.login.as_deref(), Some("login"));
 
-    server.api.log_in(&login()).unwrap();
+    server.api.resume_login(&login()).unwrap();
     server.refuses(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal);
     let failed = Err(Failure::Refused(ErrorCode::Internal));
     assert_eq!(backend.log_out().await, failed);
@@ -732,15 +1258,26 @@ async fn whoever_was_let_in_comes_back_with_the_session_if_the_call_fails() {
             room: room(),
             session: session(),
         },
-        muted: false,
+        choices: Choices::default(),
+        stay: None,
     };
-    let joined = backend.join(invite(), "参加者A".into(), Some(request()), false);
+    let joined = backend.join(
+        invite(),
+        "参加者A".into(),
+        Some(request()),
+        Choices::default(),
+        false,
+    );
     let failed = joined.await.err().expect("there is no media server");
     assert_eq!(failed.failure, no_call);
     assert_eq!(failed.lost, Some(lost.clone()));
 
     let muted = LostCall {
-        muted: true,
+        choices: Choices {
+            microphone: false,
+            camera: true,
+            ..Choices::default()
+        },
         ..lost
     };
     let failed = backend.rejoin(muted.clone(), false).await.err().unwrap();
@@ -763,14 +1300,15 @@ async fn whoever_was_let_in_comes_back_with_the_session_if_the_call_fails() {
         assert_eq!(failed.failure, Failure::Refused(code));
         assert_eq!(failed.lost, None, "{code:?}");
         // Whoever was not let in has nothing to come back to.
-        let joined = backend.join(invite(), "参加者A".into(), None, false).await;
-        let failed = joined.err().unwrap();
+        let choices = Choices::default();
+        let joined = backend.join(invite(), "参加者A".into(), None, choices, false);
+        let failed = joined.await.err().unwrap();
         assert_eq!(failed.failure, Failure::Refused(code));
         assert_eq!(failed.lost, None);
     }
 }
 
-/// Closing the lobby drops the answer. Before the server has let somebody in that has to be enough: they would be
+/// Closing the page before joining drops the answer. Before the server has let somebody in that has to be enough: they would be
 /// asked for the microphone afterwards, and the others would see them come and go.
 #[tokio::test(flavor = "multi_thread")]
 async fn whoever_turns_back_at_the_door_never_gets_into_the_call() {
@@ -791,7 +1329,10 @@ async fn whoever_turns_back_at_the_door_never_gets_into_the_call() {
             let (api, _) = serve(router).await;
             let backend = online(api);
             let entry = match comes_back {
-                false => backend.join(invite(), "参加者A".into(), None, false),
+                false => {
+                    let choices = Choices::default();
+                    backend.join(invite(), "参加者A".into(), None, choices, false)
+                }
                 true => {
                     let access = RoomAccess {
                         room: room(),
@@ -799,7 +1340,8 @@ async fn whoever_turns_back_at_the_door_never_gets_into_the_call() {
                     };
                     let lost = LostCall {
                         access,
-                        muted: false,
+                        choices: Choices::default(),
+                        stay: None,
                     };
                     backend.rejoin(lost, false)
                 }
@@ -827,16 +1369,21 @@ async fn nobody_is_connected_to_a_recording_that_they_do_not_know_of() {
         recording,
         ..admission()
     };
-    let lost = |muted| LostCall {
+    let choices = |microphone| Choices {
+        microphone,
+        ..Choices::default()
+    };
+    let lost = |microphone| LostCall {
         access: RoomAccess {
             room: room(),
             session: session(),
         },
-        muted,
+        choices: choices(microphone),
+        stay: None,
     };
-    let is_recorded = |muted| NotJoined {
+    let is_recorded = |microphone| NotJoined {
         failure: Failure::Recorded,
-        lost: Some(lost(muted)),
+        lost: Some(lost(microphone)),
     };
     for recording in [
         RecordingState::Starting,
@@ -848,10 +1395,16 @@ async fn nobody_is_connected_to_a_recording_that_they_do_not_know_of() {
         },
     ] {
         server.answers(recorded(recording));
-        let joining = backend.join(invite(), "参加者A".into(), Some(request()), false);
-        assert_eq!(joining.await.err(), Some(is_recorded(false)));
-        let coming_back = backend.rejoin(lost(true), false);
-        assert_eq!(coming_back.await.err(), Some(is_recorded(true)));
+        let joining = backend.join(
+            invite(),
+            "参加者A".into(),
+            Some(request()),
+            choices(true),
+            false,
+        );
+        assert_eq!(joining.await.err(), Some(is_recorded(true)));
+        let coming_back = backend.rejoin(lost(false), false);
+        assert_eq!(coming_back.await.err(), Some(is_recorded(false)));
     }
     let nobody = timeout(Duration::from_millis(300), media.accept()).await;
     assert!(nobody.is_err(), "somebody has connected");
@@ -872,7 +1425,7 @@ async fn nobody_is_connected_to_a_recording_that_they_do_not_know_of() {
 async fn asking_who_we_are_in_a_call_does_not_connect_again() {
     let server = Recorder::start().await;
     let backend = online(server.api.clone());
-    server.api.log_in(&login()).unwrap();
+    server.api.resume_login(&login()).unwrap();
     server.answers(JoinResponse {
         role: Role::CoHost,
         ..admission()

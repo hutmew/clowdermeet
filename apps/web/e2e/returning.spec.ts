@@ -22,8 +22,8 @@ test("a reload brings back the same participant with microphone, camera and devi
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎", true);
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await join(guest, link, "参加者E", true);
+  await expectPlaying(host, "参加者Eの映像");
   await openPeople(host);
   const before = await mock.participants(mock.lastRoomId);
 
@@ -43,7 +43,7 @@ test("a reload brings back the same participant with microphone, camera and devi
   await expect(guest.getByTestId("recording-notice")).toContainText("録音中");
   await expect(guest.getByRole("button", { name: "ミュートを解除" })).toBeVisible();
   await expect(guest.getByRole("button", { name: "カメラを切る" })).toBeVisible();
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await expectPlaying(host, "参加者Eの映像");
   await expect(people(host, 2)).toBeVisible();
   expect(await mock.participants(mock.lastRoomId)).toEqual(before);
 
@@ -91,13 +91,13 @@ test("leaving on purpose ends it", async ({ person }) => {
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await guest.getByRole("button", { name: "退出" }).click();
   await expect(guest.getByRole("heading", { name: "会議から退出しました" })).toBeVisible();
   await guest.reload();
   await expect(nameField(guest)).toBeVisible();
 
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await guest.getByRole("button", { name: "退出" }).click();
   await guest.getByRole("button", { name: "もう一度参加する" }).click();
   await expect(nameField(guest)).toBeVisible();
@@ -114,7 +114,7 @@ test("the microphone is silent for a moment before the connection goes", async (
       return stream;
     };
   });
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await openPeople(guest);
   await expect(voiceOf(guest, "（あなた）")).toContainText("マイクON");
   const { silent, ended } = await guest.evaluate(
@@ -145,7 +145,7 @@ test("a connection that is lost for good is taken up again by itself", async ({ 
   const link = await createRoom(host);
   await join(host, link, "司会");
   mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   const before = await mock.participants(mock.lastRoomId);
 
   mock.setSignal(false);
@@ -191,7 +191,7 @@ test("a tab that is restored later asks before it switches the microphone on", a
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await chooseRecording(host, "音声のみ");
   await expect(guest.getByTestId("recording-notice")).toContainText("録音中");
 
@@ -209,7 +209,7 @@ test("whoever is connected again after a long time is asked before the microphon
   const link = await createRoom(host);
   await join(host, link, "司会");
   mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await openPeople(host);
   await expect(people(host, 2)).toBeVisible();
 
@@ -248,7 +248,7 @@ test("a session that has expired asks the person to join again", async ({ person
   await join(host, link, "司会");
   mock.forgetSessions();
   await host.reload();
-  await expect(host.getByRole("alert").filter({ hasText: "このミーティングへの参加は終わっています。" })).toBeVisible();
+  await expect(host.getByRole("alert").filter({ hasText: "この会議への参加は終わっています。" })).toBeVisible();
   await expect(nameField(host)).toBeVisible();
 });
 

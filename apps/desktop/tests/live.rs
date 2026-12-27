@@ -1,5 +1,6 @@
 //! Desktop clients in one process against the real server and media stack, without a window and
-//! without any audio device. Here is the call itself, and in `live/accounts.rs` who may do what in it.
+//! without any audio device. Here is the call itself. `live/` has who may do what in it, cameras and
+//! screens, and the recordings.
 //!
 //!     scripts/with-stack.sh --server cargo test -p clowdermeet-desktop -- --ignored
 
@@ -13,13 +14,14 @@ use clowdermeet_desktop::backend::{
 };
 use clowdermeet_desktop::call::synthetic::Tone;
 use clowdermeet_desktop::call::{
-    self, AudioMode, Call, CallError, CallState, Command, Connection, EndReason, Microphone, Voice,
+    self, Call, CallError, CallState, Choices, Colour, Command, Connection, EndReason, Equipment,
+    Microphone, Permissions, Voice,
 };
 use clowdermeet_desktop::permission::Permission;
-use clowdermeet_desktop::ui::GOODBYE;
+use clowdermeet_desktop::ui::shared::GOODBYE;
 use clowdermeet_protocol::{
-    AudioTrack, InviteToken, InvitedAccount, LivekitToken, ParticipantId, RecordingManifest,
-    RecordingMode, RecordingState, Role, RoomId, UnixMillis,
+    AudioTrack, InviteToken, InvitedAccount, JoinResponse, LivekitToken, ParticipantId,
+    RecordingManifest, RecordingMode, RecordingState, Role, RoomId, UnixMillis,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -30,8 +32,31 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 #[path = "live/accounts.rs"]
 mod accounts;
+#[path = "live/files.rs"]
+mod files;
+#[path = "live/media.rs"]
+mod media;
 mod support;
 use support::stack::{create_meeting, log_in, server};
+
+const SYNTHETIC: Equipment = Equipment::Synthetic(Colour::Red);
+
+/// Into the call without the backend, with what people have on at first.
+async fn connect(
+    joined: &JoinResponse,
+    permissions: Permissions,
+    leave: watch::Receiver<()>,
+) -> Result<Call, CallError> {
+    let (_page, choices) = watch::channel(Choices::default());
+    call::connect(joined, SYNTHETIC, choices, permissions, leave).await
+}
+
+fn microphone_off() -> Choices {
+    Choices {
+        microphone: false,
+        ..Choices::default()
+    }
+}
 
 /// One client, and a guest until it logs in. Its own runtime stands for its own process.
 struct Client {
@@ -43,7 +68,7 @@ impl Client {
     fn new() -> Self {
         let runtime = Runtime::new().unwrap();
         let api = Api::new(server().parse().unwrap()).unwrap();
-        let backend = Online::new(runtime.handle().clone(), api, AudioMode::Synthetic);
+        let backend = Online::new(runtime.handle().clone(), api, SYNTHETIC);
         Self { runtime, backend }
     }
 
@@ -70,9 +95,10 @@ impl Client {
     }
 
     async fn join(&self, invite: &InviteToken, name: &str) -> Joined {
+        let (invite, choices) = (invite.clone(), Choices::default());
         let joined = self
             .backend
-            .join(invite.clone(), name.into(), None, true)
+            .join(invite, name.into(), None, choices, true)
             .await;
         joined.map_err(|not_joined| not_joined.failure).unwrap()
     }
@@ -315,9 +341,7 @@ fn quitting_during_a_slow_join_leaves_nobody_behind() {
             let leaving = leave.subscribe();
             let guest = Runtime::new().unwrap();
             guest.spawn(async move {
-                let granted = watch::Sender::new(Permission::Granted).subscribe();
-                let synthetic = AudioMode::Synthetic;
-                let _call = call::connect(&joined, synthetic, false, granted, leaving).await;
+                let _call = connect(&joined, Permissions::granted(), leaving).await;
                 // Dropping the call would leave the room too.
                 std::future::pending::<()>().await;
             });
@@ -407,15 +431,8 @@ fn a_lost_connection_does_not_make_somebody_another_participant() {
         let (mut joined, _) = guest.unwrap();
         let (url, way) = way_to(&joined.livekit_url).await;
         joined.livekit_url = url;
-        let granted = watch::Sender::new(Permission::Granted).subscribe();
         let leave = watch::Sender::new(());
-        let guest = call::connect(
-            &joined,
-            AudioMode::Synthetic,
-            false,
-            granted,
-            leave.subscribe(),
-        );
+        let guest = connect(&joined, Permissions::granted(), leave.subscribe());
         let mut guest = guest.await.unwrap();
         let start = RecordingRequest::Start(RecordingMode::Audio);
         client.record(&hosts_view.access, start).await;
@@ -462,7 +479,8 @@ fn a_lost_connection_does_not_make_somebody_another_participant() {
         };
         let lost = LostCall {
             access,
-            muted: true,
+            choices: microphone_off(),
+            stay: None,
         };
         let back = whoever_was_lost.backend.rejoin(lost, true).await;
         let mut back = back.map_err(|not_joined| not_joined.failure).unwrap();
@@ -544,13 +562,8 @@ fn nothing_is_sent_until_macos_allows_the_microphone() {
         let (joined, _) = guest.unwrap();
         let macos = watch::Sender::new(Permission::Undecided);
         let leave = watch::Sender::new(());
-        let guest = call::connect(
-            &joined,
-            AudioMode::Synthetic,
-            false,
-            macos.subscribe(),
-            leave.subscribe(),
-        );
+        let permissions = Permissions::for_microphone(macos.subscribe());
+        let guest = connect(&joined, permissions, leave.subscribe());
         let mut guest = guest.await.unwrap();
         let voice_is = |voice: fn(Voice) -> bool| {
             move |state: &CallState| matches!(state.members.as_slice(), [_, guest] if voice(guest.voice))
@@ -618,8 +631,8 @@ async fn guest_who_is_not_taken(
     let (url, brake) = way_with_a_brake_to(&joined.livekit_url).await;
     joined.livekit_url = url;
     let macos = watch::Sender::new(Permission::Undecided);
-    let (allowed, leaving) = (macos.subscribe(), leave.subscribe());
-    let guest = call::connect(&joined, AudioMode::Synthetic, false, allowed, leaving).await;
+    let permissions = Permissions::for_microphone(macos.subscribe());
+    let guest = connect(&joined, permissions, leave.subscribe()).await;
     let mut guest = guest.unwrap();
     brake.send_replace(true);
     macos.send_replace(Permission::Granted);
@@ -691,11 +704,8 @@ fn a_wrong_token_and_a_missing_media_server_are_told_apart() {
         let guest = api.join(&invite, "参加者D".into(), None).await;
         let (joined, _) = guest.unwrap();
         let enter = async |joined| {
-            let granted = watch::Sender::new(Permission::Granted).subscribe();
             let leave = watch::Sender::new(());
-            let leaving = leave.subscribe();
-            let synthetic = AudioMode::Synthetic;
-            let call = call::connect(&joined, synthetic, false, granted, leaving).await;
+            let call = connect(&joined, Permissions::granted(), leave.subscribe()).await;
             call.err()
         };
 

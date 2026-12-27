@@ -1,24 +1,35 @@
-//! What the pages outside a call have in common: the backdrop, the bar with the name of the product, and that they
-//! scroll.
+//! What the pages outside a call have in common: the backdrop, the bar with the name of the product, the way to the source
+//! at the end, and that they scroll.
+
+use std::rc::Rc;
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Div, Entity, FocusHandle, Pixels, Role, ScrollHandle, SharedString,
-    TestSupportExt as _, Window, div, px,
+    AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FocusHandle, Pixels, Role,
+    ScrollHandle, SharedString, TestSupportExt as _, Window, div, px,
 };
 
+use super::account::Who;
+use super::account::view::account_menu;
 use super::backdrop::{Behind, Place, backdrop, frosted};
 use super::button::{Button, Skin};
 use super::icon::{self, Icon};
-use super::parts::{Tone, brand, eyebrow, notice};
+use super::parts::{self, Tone, brand, eyebrow, notice};
+use super::shared::Shared;
+use super::space::Space;
 use super::text::spaced;
 use super::theme::{self, Type, Typed as _};
 use super::toast::Toast;
-use super::words;
+use super::{Go, words};
+
+/// Tells `AppView` where somebody wants to go.
+pub type OnGo = Rc<dyn Fn(Go, &mut App)>;
 
 /// What a page keeps between two pictures of it.
 pub struct Page {
+    shared: Shared,
+    pub go: OnGo,
     behind: Behind,
     place: Place,
     scroll: ScrollHandle,
@@ -29,18 +40,68 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn new(behind: Behind, cx: &mut App) -> Self {
+    /// `cx` is that of the screen that has the page. `AppView` hears from the screen where to go.
+    pub fn new<Screen: EventEmitter<Go>>(
+        behind: Behind,
+        shared: &Shared,
+        cx: &mut Context<Screen>,
+    ) -> Self {
+        let screen = cx.weak_entity();
         Self {
+            shared: shared.clone(),
+            go: Rc::new(move |go, cx| {
+                // Nobody presses anything on a screen that is gone.
+                let _ = screen.update(cx, |_, cx| cx.emit(go));
+            }),
             behind,
             place: Place::default(),
             scroll: ScrollHandle::new(),
-            toast: cx.new(|_| Toast::new()),
+            toast: shared.toast.clone(),
             focus: cx.focus_handle(),
         }
     }
 
     pub fn say(&self, text: impl Into<SharedString>, cx: &mut App) {
         self.toast.update(cx, |toast, cx| toast.say(text, cx));
+    }
+
+    /// Scrolls no further than it takes to see this part of the last picture. Tab does so by itself, and an input that
+    /// gets the keyboard in another way does not.
+    pub fn bring_into_view(&self, part: Bounds<Pixels>) {
+        const BESIDE: Pixels = px(12.);
+        let (seen, mut offset) = (self.scroll.bounds(), self.scroll.offset());
+        let below = (part.bottom() + BESIDE - seen.bottom()).max(px(0.));
+        let above = (seen.top() - (part.top() - BESIDE - below)).max(px(0.));
+        offset.y += above - below;
+        self.scroll.set_offset(offset);
+    }
+
+    /// Who is logged in, for the right end of the bar on a page that needs a login.
+    pub fn account(&self, space: Space, cx: &App) -> AnyElement {
+        account_menu(&self.shared, &self.go, space, cx)
+    }
+
+    /// For the right end of the bar on every other page. The app has no button of its own to go back. Leave it out where
+    /// the page itself has the same button.
+    pub fn way_back(&self, cx: &App) -> AnyElement {
+        let login = self.shared.login.read(cx);
+        let button = match login.is_logged_in() {
+            true => home_button(),
+            false if login.is_offered() && *login.who() != Who::Unread => {
+                Button::new("to-login", words::account::LOG_IN, Skin::NORMAL)
+                    .min_h(px(38.))
+                    .px(px(15.))
+                    .child(words::account::LOG_IN)
+            }
+            false => return div().into_any_element(),
+        };
+        self.leads(button, Go::Home).into_any_element()
+    }
+
+    /// The button leads there.
+    pub fn leads(&self, button: Button, go: Go) -> Button {
+        let leave = self.go.clone();
+        button.on_click(move |_, _, cx| leave(go.clone(), cx))
     }
 
     /// `beside` stands at the right end of the bar, and `content` in the middle of what is left.
@@ -66,8 +127,12 @@ impl Page {
             .h(px(if narrow { 68. } else { 86. }))
             .when(narrow, |mast| mast.mb(px(12.)))
             .px(theme::fluid(22., share(page.width, 0.04), 76.))
-            .child(brand(px(mark), words))
+            .child(self.leads(parts::home(brand(px(mark), words)), Go::Home))
             .child(beside);
+        let outside = self.shared.outside.clone();
+        let source = Button::new("source", words::SOURCE, SOURCE)
+            .child(words::SOURCE)
+            .on_click(move |_, _, cx| outside.show_source(cx));
         theme::page()
             .relative()
             .child(
@@ -87,11 +152,15 @@ impl Page {
                             .child(backdrop(&self.place, self.behind).absolute().inset_0())
                             .child(mast)
                             .child(content)
-                            .child(div().flex_none().h(theme::fluid(
-                                24.,
-                                share(page.height, 0.07),
-                                85.,
-                            ))),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(theme::fluid(24., share(page.height, 0.07), 85.))
+                                    .child(source),
+                            ),
                     ),
             )
             // Also moves what Tab leads to into view.
@@ -132,6 +201,13 @@ impl Page {
     }
 }
 
+const SOURCE: Skin = Skin {
+    face_hover: theme::CLEAR,
+    ink: theme::QUIET,
+    words: Type::new(12., 400., 1.6),
+    ..Skin::BARE
+};
+
 /// A title over one form, in the middle of the page.
 pub fn landing(intro: impl IntoElement, form: impl IntoElement, window: &Window) -> Div {
     let (margins, widest) = match theme::is_narrow(window) {
@@ -156,7 +232,7 @@ pub fn intro(
     icon: Icon,
     above: &'static str,
     title: impl Into<SharedString>,
-    text: impl IntoElement,
+    text: Option<impl IntoElement>,
     window: &Window,
 ) -> Div {
     let narrow = theme::is_narrow(window);
@@ -184,15 +260,15 @@ pub fn intro(
                 .typed(heading)
                 .child(spaced(title, px(heading.size * theme::HEADING_SPACING))),
         )
-        .child(
+        .children(text.map(|text| {
             div()
                 // A line less than the page is wide would leave two letters alone on the next one.
                 .max_w(px(words.size * 31.5))
                 .typed(words)
                 .text_center()
                 .text_color(theme::LEAD_TEXT)
-                .child(text),
-        );
+                .child(text)
+        }));
     div()
         .flex()
         .flex_col()
@@ -204,12 +280,26 @@ pub fn intro(
         .child(text)
 }
 
-/// Text that is one sentence per line, as long as each fits.
+/// A short text in the middle of a page. If it does not fit on one line, it breaks after a sentence or a comma rather
+/// than inside a word.
 pub fn sentences(text: &str) -> Div {
-    div().flex().flex_col().items_center().children(
-        text.split_inclusive('。')
-            .map(|sentence| div().child(SharedString::from(sentence.to_owned()))),
-    )
+    // The last mark of a text is drawn without its right half, also where the next clause follows in the same line. It
+    // keeps that before the thinnest of all spaces.
+    const THIN_SPACE: char = '\u{200a}';
+    let clauses = |sentence: &str| {
+        let clauses = sentence.split_inclusive('、');
+        let clauses = clauses.map(|clause| {
+            let end = clause.ends_with(['、', '。']).then_some(THIN_SPACE);
+            let clause: String = clause.chars().chain(end).collect();
+            div().child(SharedString::from(clause))
+        });
+        div().flex().flex_wrap().justify_center().children(clauses)
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .children(text.split_inclusive('。').map(clauses))
 }
 
 pub fn problem(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {

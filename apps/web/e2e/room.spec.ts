@@ -12,7 +12,7 @@ test("it starts without the side panel, and shows nothing that the app cannot do
   const link = await createRoom(host);
   await join(host, link, "司会");
   await expect(host.getByRole("heading", { name: "ほかの参加者を待っています" })).toBeVisible();
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await expect(host.getByRole("heading", { name: "ほかの参加者を待っています" })).toHaveCount(0);
 
   for (const page of [host, guest]) {
@@ -42,12 +42,12 @@ test("the keyboard goes into the side panel that it has opened, and never behind
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   const opener = host.getByRole("button", { name: "参加者 2", exact: true });
   const tab = (name: RegExp) => panel(host).getByRole("button", { name });
 
   await opener.press("Enter");
-  await expect(tab(/^参加者/)).toBeFocused();
+  await expect(tab(/^参加者\s/)).toBeFocused();
   await tab(/^録画一覧/).press("Enter");
   await expect(tab(/^録画一覧/)).toBeFocused();
   await host.keyboard.press("Escape");
@@ -65,7 +65,7 @@ test("the keyboard goes into the side panel that it has opened, and never behind
   await host.setViewportSize({ width: 390, height: 844 });
   await expect(panel(host)).toHaveCount(0);
   await opener.press("Enter");
-  await expect(tab(/^参加者/)).toBeFocused();
+  await expect(tab(/^参加者\s/)).toBeFocused();
   const stops: string[] = [];
   for (let i = 0; i < 25; i++) {
     await host.keyboard.press("Tab");
@@ -79,7 +79,7 @@ test("the keyboard goes into the side panel that it has opened, and never behind
   }
   expect(stops).toEqual([]);
   await host.keyboard.press("Escape");
-  await expect(host.getByRole("button", { name: "ゲスト太郎を大きく表示" })).toHaveCount(1);
+  await expect(host.getByRole("button", { name: "参加者Eを大きく表示" })).toHaveCount(1);
 });
 
 test("Tab leads out of a menu to what stands beside its button", async ({ person }) => {
@@ -144,7 +144,7 @@ test("everybody in the same size, or one of them large", async ({ person }) => {
   const link = await createRoom(host);
   await join(host, link, "司会");
   await join(coHost, link, "相方");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await expect(host.locator(".videos figure")).toHaveCount(3);
   await expect(layout(host, "グリッド")).toHaveAttribute("aria-pressed", "true");
 
@@ -167,13 +167,13 @@ test("everybody in the same size, or one of them large", async ({ person }) => {
   await host.waitForTimeout(3000);
   await expect(large(host)).toHaveAccessibleName("相方");
   // The button changes its place with the person, and the keyboard goes along.
-  for (const name of ["ゲスト太郎", "相方"]) {
+  for (const name of ["参加者E", "相方"]) {
     await host.getByRole("button", { name: `${name}を大きく表示` }).press("Enter");
     await expect(large(host)).toHaveAccessibleName(name);
     await expect(large(host).getByRole("button", { name: "固定を解除" })).toBeFocused();
   }
   await coHost.getByRole("button", { name: "退出" }).click();
-  await expect(large(host)).toHaveAccessibleName("ゲスト太郎");
+  await expect(large(host)).toHaveAccessibleName("参加者E");
 });
 
 test("sharing the screen shows it large to everybody, and says when it is over", async ({ person }) => {
@@ -181,11 +181,11 @@ test("sharing the screen shows it large to everybody, and says when it is over",
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会", true);
-  await join(guest, link, "ゲスト太郎", true);
+  await join(guest, link, "参加者E", true);
   await guest.getByRole("button", { name: "画面を共有" }).click();
   await expect(guest.getByText("画面を共有しています")).toBeVisible();
-  await expectPlaying(host, "ゲスト太郎の画面");
-  await expectPlaying(host, "ゲスト太郎の映像");
+  await expectPlaying(host, "参加者Eの画面");
+  await expectPlaying(host, "参加者Eの映像");
   // Stopped in the browser's own bar, not with the button here.
   await guest.evaluate(() => {
     const screen = [...document.querySelectorAll("video")].find((video) => video.getAttribute("aria-label")?.endsWith("の画面"));
@@ -195,5 +195,5 @@ test("sharing the screen shows it large to everybody, and says when it is over",
   });
   await expect(guest.getByText("画面共有を停止しました")).toBeVisible();
   await expect(guest.getByRole("button", { name: "画面を共有" })).toBeVisible();
-  await expect(host.getByLabel("ゲスト太郎の画面", { exact: true })).toHaveCount(0);
+  await expect(host.getByLabel("参加者Eの画面", { exact: true })).toHaveCount(0);
 });

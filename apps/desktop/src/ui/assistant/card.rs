@@ -17,6 +17,7 @@ use crate::ui::icon::Icon;
 use crate::ui::parts::MOTION_FPS;
 use crate::ui::space::Space;
 use crate::ui::theme::{self, Type, Typed as _, blurred, hex};
+use crate::ui::words::room::stop_speaking;
 
 /// Where the card is, which decides how much of it is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,7 +400,7 @@ fn buttons(
                 "assistant-stop",
                 Some(Icon::Stop),
                 "発言を止める".into(),
-                format!("{name}の発言を止める"),
+                stop_speaking(name),
             )
             .flex_grow_1(),
         ),

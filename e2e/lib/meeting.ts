@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type {
   AudioTrack,
   InviteInfo,
@@ -27,7 +28,7 @@ export const notices = {
   videoLost: " / 失われた映像があります。音声の録音は続いています。",
   /** What the mark in the top bar of the web client says to the two below. */
   failed: "録画失敗 / ",
-  // Whoever may see the list of recordings is told more, and the desktop client has none.
+  // Whoever may see the list of recordings is told more.
   failedVideo: "映像の一部または全部が保存できませんでした。音声はすべて保存されています。今は録画されていません。",
   failedVideoInList: "録画一覧から確認できます。",
   interrupted: "録画が途中で終了しました。今は録画されていません。",
@@ -63,8 +64,8 @@ export async function createMeeting({ page }: WebPerson, plan: Plan): Promise<st
 }
 
 /**
- * The show: a host and a co-host in browsers with cameras, who have accounts, and a guest in the desktop client, whom
- * the co-host lets in. The cable is that of the co-host. Somebody else is invited and can come later: `invitation`
+ * The show: a host and a co-host in browsers, who have accounts, and a guest in the desktop app, whom the co-host lets
+ * in, all with cameras. The cable is that of the co-host. Somebody else is invited and can come later: `invitation`
  * is the link with which they set their password.
  */
 export async function gather(stack: Stack) {
@@ -80,10 +81,11 @@ export async function gather(stack: Stack) {
   const link = await createMeeting(host, { title: "通し確認", coHosts: ["相方"], invited: ["招待"] });
   const cable = await Cable.lay(coHost.page.context(), stack);
   await Promise.all([host.join(link), coHost.join(link)]);
-  const desktop = new DesktopPerson(stack, "机上", link, true);
+  const desktop = new DesktopPerson(stack, "机上", { link, join: true });
   await until("the desktop client to wait", async () => (await desktop.label("entry-state"))?.startsWith("参加をリクエストしました"));
   await coHost.letIn("机上");
-  await until("the desktop client to be in the room", () => desktop.shows("leave"));
+  await desktop.waitFor("leave");
+  await desktop.showCamera();
   return { host, coHost, desktop, link, cable, invitation };
 }
 
@@ -96,6 +98,19 @@ export async function allAreTold(people: (WebPerson | DesktopPerson)[], notice: 
         .catch((error) => assert.fail(`${error.message}, but was told "${told}"`));
     }),
   );
+}
+
+/** Waits until each of them sees exactly these people with these roles. */
+export async function allSee(roles: Record<string, string>, people: (WebPerson | DesktopPerson)[]) {
+  for (const person of people) {
+    let seen = {};
+    const right = async () => isDeepStrictEqual((seen = await person.people()), roles);
+    await until(`${person.name} to see the roles`, right).catch(({ message }) =>
+      assert.fail(`${message}: ${JSON.stringify(seen)}`),
+    );
+    // Once the app says it, its window has to show it.
+    if (person instanceof DesktopPerson) assert.deepEqual(await person.peopleShown(), roles);
+  }
 }
 
 /** Asks as the host: somebody who might have to ask for permission is not told. */

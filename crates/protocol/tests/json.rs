@@ -222,17 +222,49 @@ fn login_of_the_app() {
         AppLoginTokenRequest {
             code: AppLoginCode("c".into()),
             verifier: AppLoginVerifier("v".into()),
+            mark: Some(DeviceMark("m".into())),
         },
-        json!({ "code": "c", "verifier": "v" }),
+        json!({ "code": "c", "verifier": "v", "mark": "m" }),
+    );
+    round_trip(
+        AppPasswordLoginRequest {
+            email: "a@example.com".into(),
+            password: Password("secret".into()),
+            mark: Some(DeviceMark("m".into())),
+        },
+        json!({ "email": "a@example.com", "password": "secret", "mark": "m" }),
+    );
+    round_trip(
+        AppChangePasswordRequest {
+            current: Password("old".into()),
+            new: Password("new".into()),
+            mark: None,
+        },
+        json!({ "current": "old", "new": "new", "mark": null }),
     );
     round_trip(
         AppLoginResponse {
             login_token: LoginToken("l".into()),
             account: account(),
+            mark: DeviceMark("m".into()),
         },
-        json!({ "login_token": "l", "account": account_json() }),
+        json!({ "login_token": "l", "account": account_json(), "mark": "m" }),
     );
     assert_eq!(LOGIN_HEADER, "Clowdermeet-Login");
+}
+
+/// An app that has never logged in does not have to say so, nor one from before there were marks.
+#[test]
+fn a_missing_mark_is_none() {
+    let fetch = json!({ "code": "c", "verifier": "v" });
+    let fetch: AppLoginTokenRequest = serde_json::from_value(fetch).unwrap();
+    assert_eq!(fetch.mark, None);
+    let log_in = json!({ "email": "a@example.com", "password": "secret" });
+    let log_in: AppPasswordLoginRequest = serde_json::from_value(log_in).unwrap();
+    assert_eq!(log_in.mark, None);
+    let change = json!({ "current": "old", "new": "new" });
+    let change: AppChangePasswordRequest = serde_json::from_value(change).unwrap();
+    assert_eq!(change.mark, None);
 }
 
 #[test]
@@ -816,6 +848,7 @@ fn secrets_stay_out_of_debug_output() {
         format!("{:?}", SessionToken(secret())),
         format!("{:?}", LivekitToken(secret())),
         format!("{:?}", LoginToken(secret())),
+        format!("{:?}", DeviceMark(secret())),
         format!("{:?}", Password(secret())),
         format!("{:?}", PasswordLinkToken(secret())),
         format!("{:?}", RequestToken(secret())),

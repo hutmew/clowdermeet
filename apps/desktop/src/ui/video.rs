@@ -75,10 +75,17 @@ impl Render for VideoTile {
                     .child(
                         canvas(
                             |_, _, _| {},
-                            move |_, _, _, cx| tile.update(cx, |tile, _| tile.painted(number)),
+                            move |place, _, window, cx| {
+                                let scale = window.scale_factor();
+                                let size = place.size.map(|side| (f32::from(side) * scale) as u32);
+                                tile.update(cx, |tile, _| {
+                                    tile.painted(number);
+                                    tile.feed.meter.seen(size.width, size.height);
+                                });
+                            },
                         )
                         .absolute()
-                        .size_0(),
+                        .inset_0(),
                     )
             }))
     }

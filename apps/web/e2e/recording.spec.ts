@@ -17,7 +17,7 @@ test("keyboard: audio recording, upgrade to video, stop, list and playback", asy
   const link = await createRoom(host);
   mock.videoFile = await recordCanvas(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   // So that the guest may see the list later on.
   await openRecords(host);
   await host.getByRole("radio", { name: "参加者全員" }).check();
@@ -95,7 +95,7 @@ test("an open list gets the video as soon as a stop that was answered early is f
   mock.videoFile = await recordCanvas(host);
   mock.holdVideo = true;
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await openRecords(host);
   await host.getByRole("radio", { name: "参加者全員" }).check();
   await chooseRecording(host, "映像あり");
@@ -130,7 +130,7 @@ test("lost video is announced while audio goes on, and explained after the stop"
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await chooseRecording(host, "映像あり");
   await expect(guest.getByTestId("recording-notice")).toHaveText("映像と音声を録画中");
 
@@ -189,7 +189,7 @@ test("the elapsed time does not depend on this computer's clock", async ({ perso
   }
   const link = await createRoom(host);
   await join(behind, link, "相方");
-  await join(ahead, link, "ゲスト太郎");
+  await join(ahead, link, "参加者E");
 
   await chooseRecording(behind, "音声のみ");
   for (const page of [behind, ahead]) {
@@ -204,7 +204,7 @@ test("a state that nobody understands does not look like no recording", async ({
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await mock.garble();
   for (const page of [host, guest]) {
     await expect(page.getByTestId("recording-notice")).toHaveText("録画状態不明");

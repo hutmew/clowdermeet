@@ -28,6 +28,7 @@ export type RoomViewProps = {
   micOn: boolean;
   /** Whether the others can hear it. */
   micSent: boolean;
+  /** It may still be opening. Then `me` has none yet. */
   cameraOn: boolean;
   screenOn: boolean;
   devices: { microphone: DeviceField; camera: DeviceField; speaker: DeviceField | false; level: number };

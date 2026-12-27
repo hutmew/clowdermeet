@@ -252,14 +252,12 @@ fn line(
 ) -> impl Styled + ParentElement + IntoElement {
     let co_host = *co_host;
     let Person { id, display_name } = person;
-    let what = match co_host {
-        true => format!("{display_name}　共同ホスト"),
-        false => display_name.clone(),
-    };
+    let mark = co_host.then_some("共同ホスト");
+    let what: Vec<&str> = [display_name.as_str()].into_iter().chain(mark).collect();
     let line = div()
         .id(SharedString::from(format!("invited-{id}")))
         .role(Role::ListItem)
-        .aria_label(what)
+        .aria_label(what.join("　"))
         .test_support()
         .flex()
         .items_center()
@@ -287,14 +285,14 @@ fn line(
                 step(Step::CoHost(id.clone(), on), window, cx);
             },
         )
-        .name(format!("{display_name}さん：共同ホスト"))
+        .name(words::co_host_mark(display_name))
         .enabled(co_host || has_room)
     };
     let remove = {
         let (step, person, picker) = (step.clone(), id.clone(), keep.picker.clone());
         Button::new(
             SharedString::from(format!("uninvite-{id}")),
-            format!("{display_name}さんを外す"),
+            words::take_off_the_list(display_name),
             Skin::QUIET,
         )
         .tip()
@@ -330,7 +328,7 @@ fn full(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
 }
 
 /// It looks like an input, because it takes something in.
-const SELECT: Skin = Skin {
+pub const SELECT: Skin = Skin {
     face: theme::TINT,
     face_hover: theme::OVER,
     line: theme::LINE,

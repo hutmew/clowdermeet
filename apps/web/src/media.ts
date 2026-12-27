@@ -67,6 +67,7 @@ export type CallSnapshot = {
   micRefusals: number;
   /** The opened microphone, to show how loud it is. */
   micTrack: MediaStreamTrack | null;
+  /** What the person wants. The others see it as soon as `people` has a camera of ours. */
   cameraOn: boolean;
   screenOn: boolean;
   /** The browser refuses to play sound until the user presses something. */
@@ -359,6 +360,8 @@ export class CallSession {
   private readonly room: Room;
   private readonly microphone: Microphone;
   private openingCamera: Promise<void> | null = null;
+  /** Whether the person still wants the camera that is opening. */
+  private wantsCamera = false;
   private readonly listeners = new Set<() => void>();
   private readonly videos = new WeakMap<Track, VideoHandle>();
   private readonly audioElements = new Map<Track, HTMLMediaElement>();
@@ -424,23 +427,34 @@ export class CallSession {
     this.update();
   }
 
-  setCamera(on: boolean): Promise<MediaFailure | null> {
+  /** While the camera opens, the person can take that back, and change their mind again. */
+  async setCamera(on: boolean): Promise<MediaFailure | null> {
     const us = this.room.localParticipant;
-    return this.attempt(() => {
-      if (!on || us.getTrackPublication(Track.Source.Camera)) return us.setCameraEnabled(on);
-      return (this.openingCamera ??= this.openCamera().finally(() => (this.openingCamera = null)));
+    this.wantsCamera = on;
+    const failure = await this.attempt(async () => {
+      if (!this.openingCamera) {
+        if (!on || us.getTrackPublication(Track.Source.Camera)) return us.setCameraEnabled(on);
+        this.openingCamera = this.openCamera().finally(() => (this.openingCamera = null));
+      }
+      this.update();
+      if (on) await this.openingCamera;
     });
+    // Nobody misses a camera that they did not want any more.
+    return on && !this.wantsCamera ? null : failure;
   }
 
   /** LiveKit would leave it on for a while if the person has left before the browser opens it. */
   private async openCamera() {
     const us = this.room.localParticipant;
     const [camera] = await us.createTracks({ video: true });
-    if (this.status.kind === "ended") return camera!.stop();
+    if (this.status.kind === "ended" || !this.wantsCamera) return camera!.stop();
     await us.publishTrack(camera!).catch((error: unknown) => {
       camera!.stop();
       throw error;
     });
+    this.openingCamera = null;
+    // Taken back while the media server was taking it.
+    if (!this.wantsCamera) await us.setCameraEnabled(false);
   }
 
   setScreenShare(on: boolean): Promise<MediaFailure | null> {
@@ -581,7 +595,7 @@ export class CallSession {
       micProblem: this.status.kind === "connected" ? this.microphone.problem : null,
       micRefusals: this.microphone.refusals,
       micTrack: this.microphone.mediaTrack,
-      cameraOn: local.isCameraEnabled,
+      cameraOn: this.openingCamera ? this.wantsCamera : local.isCameraEnabled,
       screenOn: local.isScreenShareEnabled,
       audioBlocked: !this.room.canPlaybackAudio,
       roomMetadata: this.room.metadata ?? "",

@@ -8,4 +8,6 @@ pub mod dock;
 pub mod login;
 pub mod options;
 pub mod permission;
+pub mod playback;
+pub mod saving;
 pub mod ui;

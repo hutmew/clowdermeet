@@ -188,9 +188,11 @@ export class Accounts {
     for (const [token, other] of this.passwordLinks) if (other === account) this.passwordLinks.delete(token);
   }
 
-  /** The token of a new one, which ends the one before. */
+  /** The token of a new one. It ends the one before, the password and all logins of the account. */
   passwordLink(account: StoredAccount): string {
     if (account.disabled) throw new Refusal("conflict");
+    account.password = null;
+    this.end((login) => login.account === account);
     this.endPasswordLinks(account);
     const token = secret();
     this.passwordLinks.set(token, account);
@@ -234,7 +236,7 @@ export class Accounts {
     const isRight = approved?.challenge === createHash("sha256").update(verifier).digest("hex");
     if (!approved || !isRight || approved.login.ended) throw new Refusal("not_found");
     const login = this.enter(approved.login.account, "app", { label: "clowdermeet アプリ", login: null });
-    return { login_token: login.token, account: account(login.account) };
+    return { login_token: login.token, account: account(login.account), mark: secret() };
   }
 }
 

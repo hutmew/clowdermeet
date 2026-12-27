@@ -6,14 +6,15 @@ use std::path::Path;
 use ts_rs::{Config, ExportError, TS};
 
 use crate::{
-    Account, AccountList, ApiError, AppLoginApproval, AppLoginRequest, AppLoginResponse,
-    AppLoginTokenRequest, ChangePasswordRequest, CreateAccountRequest, CreateAccountResponse,
-    CreateRoomRequest, EntryAnswer, EntryDecision, EntryRequestCreated, EntryRequestForm,
-    EntryRequestList, EntryRequestProof, GuestEntrySetting, InviteInfo, InvitedSetting,
-    JoinRequest, JoinResponse, LoginList, LoginRequest, MeetingList, ParticipantAttributes,
-    PasswordLinkInfo, PasswordLinkRequest, PeopleList, RecordingAccessSetting, RecordingClock,
-    RecordingList, RecordingManifest, RemovalRequest, RoomMetadata, SetPasswordRequest,
-    StartRecordingRequest, UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
+    Account, AccountList, ApiError, AppChangePasswordRequest, AppLoginApproval, AppLoginRequest,
+    AppLoginResponse, AppLoginTokenRequest, AppPasswordLoginRequest, ChangePasswordRequest,
+    CreateAccountRequest, CreateAccountResponse, CreateRoomRequest, EntryAnswer, EntryDecision,
+    EntryRequestCreated, EntryRequestForm, EntryRequestList, EntryRequestProof, GuestEntrySetting,
+    InviteInfo, InvitedSetting, JoinRequest, JoinResponse, LoginList, LoginRequest, MeetingList,
+    ParticipantAttributes, PasswordLinkInfo, PasswordLinkRequest, PeopleList,
+    RecordingAccessSetting, RecordingClock, RecordingList, RecordingManifest, RemovalRequest,
+    RoomMetadata, SetPasswordRequest, StartRecordingRequest, UpdateAccountRequest,
+    UpdateOwnAccountRequest, WebAddress,
 };
 
 /// Creates `protocol.ts` in `directory` with the types below and all types they use.
@@ -40,6 +41,8 @@ pub fn export(directory: &Path) -> Result<(), ExportError> {
     AppLoginRequest::export_all(&config)?;
     AppLoginApproval::export_all(&config)?;
     AppLoginTokenRequest::export_all(&config)?;
+    AppPasswordLoginRequest::export_all(&config)?;
+    AppChangePasswordRequest::export_all(&config)?;
     AppLoginResponse::export_all(&config)?;
     CreateRoomRequest::export_all(&config)?;
     MeetingList::export_all(&config)?;

@@ -12,7 +12,6 @@ use gpui_kit::{
     AnyElement, Context, Entity, EventEmitter, FocusHandle, SharedString, Task, Window, div, px,
 };
 
-use super::account::Login;
 use super::button::{Button, Skin};
 use super::choice::{RECORDING_ACCESS, guest_entry, helper, part, recording_access};
 use super::dates::date_and_time;
@@ -21,18 +20,18 @@ use super::field::link_field;
 use super::icon::{self, Icon};
 use super::page::{hint, problem};
 use super::people_picker::{Keep, OnStep, People, Step, invited_people};
+use super::shared::Shared;
 use super::theme::{self, Typed as _};
 use super::toast::Toast;
 use super::words::{self, LINK_COPIED};
 use crate::api::Failure;
-use crate::backend::{Backend, MeetingChange};
+use crate::backend::MeetingChange;
 
 /// After the server has not said how the meeting is.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
 
 pub struct MeetingSettings {
-    backend: Rc<dyn Backend>,
-    login: Entity<Login>,
+    shared: Shared,
     toast: Entity<Toast>,
     /// As the server had it last.
     meeting: Meeting,
@@ -76,16 +75,14 @@ impl EventEmitter<SettingsEvent> for MeetingSettings {}
 impl MeetingSettings {
     pub fn new(
         meeting: Meeting,
-        backend: Rc<dyn Backend>,
-        login: Entity<Login>,
+        shared: Shared,
         toast: Entity<Toast>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let link = cx.new(|cx| InputState::new(window, cx).default_value(meeting.url.clone()));
         let mut settings = Self {
-            backend,
-            login,
+            shared,
             toast,
             meeting,
             changes: VecDeque::new(),
@@ -122,7 +119,7 @@ impl MeetingSettings {
 
     fn ask_for_people(&mut self, cx: &mut Context<Self>) {
         self.people = People::Loading;
-        let answer = self.backend.people();
+        let answer = self.shared.backend.people();
         self.asking = cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| {
@@ -140,7 +137,9 @@ impl MeetingSettings {
     }
 
     fn hear(&self, failure: &Failure, cx: &mut Context<Self>) {
-        self.login.update(cx, |login, cx| login.heard(failure, cx));
+        self.shared
+            .login
+            .update(cx, |login, cx| login.heard(failure, cx));
     }
 
     /// Asks the server how the meeting is now, until it says so. Somebody else may have changed it.
@@ -153,7 +152,7 @@ impl MeetingSettings {
         self.looking = cx.spawn_in(window, async move |this, cx| {
             loop {
                 let Ok(answer) = this.update(cx, |this, _| {
-                    this.backend.meeting(this.meeting.room_id.clone())
+                    this.shared.backend.meeting(this.meeting.room_id.clone())
                 }) else {
                     return;
                 };
@@ -241,7 +240,8 @@ impl MeetingSettings {
             }
             return;
         };
-        let answer = self.backend.change(self.meeting.room_id.clone(), change);
+        let room = self.meeting.room_id.clone();
+        let answer = self.shared.backend.change(room, change);
         self.saving = cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -284,8 +284,7 @@ impl MeetingSettings {
     }
 
     fn copy(&self, cx: &mut Context<Self>) {
-        let copy = self.login.read(cx).outside().copy.clone();
-        copy(self.meeting.url.clone(), cx);
+        (self.shared.outside.copy)(self.meeting.url.clone(), cx);
         self.toast
             .update(cx, |toast, cx| toast.say(LINK_COPIED, cx));
     }

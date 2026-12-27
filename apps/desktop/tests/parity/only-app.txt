@@ -1,0 +1,47 @@
+# Logging in through the browser, and the page that the browser shows at the end of it.
+ブラウザでログイン
+ブラウザでログインを続けてください。
+アドレスをコピー
+時間切れです。もう一度「ブラウザでログイン」を押してください。
+ログインしました。アプリに戻ってください。このページは閉じてかまいません。
+ログインできませんでした。アプリからもう一度お試しください。
+
+# A browser gets its login as a cookie. The app gets one of its own, by a password or from the browser, and has to know
+# where the pages for the browser are.
+GET /web-address
+POST /app-logins/token
+POST /app-logins/password
+PUT /app-logins/password
+
+# The app sends no login over a connection that everybody can read. A browser says that at its address.
+このサーバーとの通信は暗号化されていないため、ログインできません。ゲストとして参加できます。
+
+# The menu of the app.
+clowdermeet を終了
+
+# The app has one set of devices for all its windows, so it is in one call.
+ほかの通話に参加しています。参加するには、先にその通話から退出してください。
+
+# Where people allow and choose their devices is in macOS, so the app says this in its own words.
+マイクの使用がまだ許可されていません。macOS の確認画面で許可するまで、あなたの声は届きません。
+{}の使用が許可されていません。システム設定の「プライバシーとセキュリティ」で許可してから、もう一度オンにしてください。
+システムの既定
+
+# Only the app can be without any device for sound in a call.
+マイクとスピーカーを使えません
+マイクとスピーカーを使えません。声を届けることも、聞くこともできません。
+
+# For saving and for a video in full screen a browser has its own ways.
+保存しています… {}%
+{}の保存をやめる
+保存しました
+ファイルを保存できませんでした。もう一度お試しください。
+全画面表示を終了
+
+# The web client leaves writing a date to the browser.
+{}年
+{}{}月{}日　{}:{}
+
+# The AI participant stands in no meeting yet. On the web these stand only in the pictures of the design.
+{}の発言を止めました
+今回は発言を見送りました

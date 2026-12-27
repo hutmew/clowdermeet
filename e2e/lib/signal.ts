@@ -137,11 +137,28 @@ export function pretendDevices(look: Look) {
     return track!;
   }
 
+  function screen(): MediaStreamTrack {
+    const canvas = Object.assign(document.createElement("canvas"), { width: 1600, height: 1000 });
+    const draw = canvas.getContext("2d", { alpha: false })!;
+    const [track] = canvas.captureStream(0).getVideoTracks() as CanvasCaptureMediaStreamTrack[];
+    const show = () => {
+      if (track!.readyState === "ended") return;
+      drawScreen(draw, look.colour, Date.now());
+      track!.requestFrame();
+      setTimeout(show, 100);
+    };
+    show();
+    shared = track!;
+    return track!;
+  }
+
+  let shared: MediaStreamTrack | undefined;
   let sender: RTCRtpSender;
   const { addTransceiver } = RTCPeerConnection.prototype;
   RTCPeerConnection.prototype.addTransceiver = function (...options) {
     const transceiver = addTransceiver.apply(this, options);
-    if (options[0] instanceof MediaStreamTrack && options[0].kind === "video") sender = transceiver.sender;
+    const [track] = options;
+    if (track instanceof MediaStreamTrack && track.kind === "video" && track !== shared) sender = transceiver.sender;
     return transceiver;
   };
   /** The camera never sends its next pictures. Those that are lost on the way are sent again. */
@@ -168,6 +185,7 @@ export function pretendDevices(look: Look) {
     if (wanted?.video) tracks.push(camera());
     return new MediaStream(tracks);
   };
+  navigator.mediaDevices.getDisplayMedia = async () => new MediaStream([screen()]);
 }
 
 /** So that it shows when a picture has been cut. */
@@ -187,6 +205,16 @@ export function drawClock(draw: CanvasRenderingContext2D, colour: Colour, time: 
     draw.fillStyle = (code >> n) & 1 ? "#f0f0f0" : "#101010";
     draw.fillRect(380 + (n % 5) * 104, 190 + Math.floor(n / 5) * 85, 104, 85);
   }
+}
+
+/** A page with the clock further to the left than that of a camera. The desktop app shares the same. */
+export function drawScreen(draw: CanvasRenderingContext2D, colour: Colour, time: number) {
+  draw.fillStyle = "#e8e8e8";
+  draw.fillRect(0, 0, 1600, 1000);
+  draw.save();
+  draw.translate(80 - 340, 60 - 150);
+  drawClock(draw, colour, time);
+  draw.restore();
 }
 
 /**

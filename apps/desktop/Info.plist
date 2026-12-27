@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Without CFBundleIdentifier. With one, gpui takes the program for a bundle and asks macOS for its notifications,
+	     and macOS ends the program because there is no bundle. -->
+	<key>CFBundleName</key>
+	<string>clowdermeet</string>
+	<key>NSCameraUsageDescription</key>
+	<string>会議でカメラを使います。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>会議でマイクを使います。</string>
+</dict>
+</plist>

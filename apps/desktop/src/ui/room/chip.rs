@@ -81,7 +81,7 @@ pub(super) fn chip(
             "start-menu",
             button("record", parts),
             false,
-            Some(Phase::Idle.name().into()),
+            Some(phase.menu().into()),
             vec![
                 line(
                     "record-audio",
@@ -100,11 +100,6 @@ pub(super) fn chip(
         )
         .into_any_element(),
         Some(Control::Stop { can_add_video }) => {
-            let title = match phase {
-                Phase::Audio => "音声のみ",
-                Phase::Video => "映像と音声",
-                _ => phase.shown(),
-            };
             let add_video = can_add_video.then(|| {
                 line(
                     "record-video",
@@ -123,7 +118,7 @@ pub(super) fn chip(
                 "stop-menu",
                 button("recording", parts),
                 false,
-                Some(title.into()),
+                Some(phase.menu().into()),
                 add_video.into_iter().chain([stop]).collect(),
                 space,
             )

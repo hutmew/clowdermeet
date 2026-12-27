@@ -6,7 +6,7 @@ import type { Login } from "../login/LoginGate";
 import { PageState } from "../parts/PageState";
 import { useCopyLink } from "../useCopyLink";
 import { useLoaded } from "../useLoaded";
-import { AccountsView, type AccountForm } from "./AccountsView";
+import { AccountsView, type AccountForm, type Loss } from "./AccountsView";
 
 /** Where administrators make accounts. Everybody else is told that this is not for them. */
 export function AccountsPage({ login }: { login: Login }) {
@@ -14,6 +14,8 @@ export function AccountsPage({ login }: { login: Login }) {
 }
 
 type Typed = { email: string; name: string; busy: boolean; problem: string | null };
+
+type Asked = { about: Loss; account: ManagedAccount; busy: boolean; problem: string | null };
 
 const empty: Typed = { email: "", name: "", busy: false, problem: null };
 
@@ -31,7 +33,7 @@ function Accounts({ login }: { login: Login }) {
   const [menu, setMenu] = useState<AccountId | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [edited, setEdited] = useState<(Typed & { account: ManagedAccount }) | null>(null);
-  const [stopped, setStopped] = useState<{ account: ManagedAccount; busy: boolean; problem: string | null } | null>(null);
+  const [question, setQuestion] = useState<Asked | null>(null);
   const copy = useCopyLink();
 
   if (state.kind !== "loaded") return <PageState {...state} />;
@@ -57,10 +59,23 @@ function Accounts({ login }: { login: Login }) {
     }
   }
 
+  /** The password of the account and its logins end with it. */
   async function makeLink({ id, display_name }: ManagedAccount) {
+    const { url } = await createPasswordLink(id);
+    setLink({ name: display_name, url });
+    change((accounts) => accounts.map((one) => (one.id === id ? { ...one, has_password: false } : one)));
+  }
+
+  async function askForLink(account: ManagedAccount) {
+    if (account.has_password) return ask("link", account);
     setProblem(null);
     try {
-      setLink({ name: display_name, url: (await createPasswordLink(id)).url });
+      // They may have used their first link since the list was loaded.
+      const { accounts } = await listAccounts();
+      change(() => accounts);
+      const now = accounts.find(({ id }) => id === account.id) ?? account;
+      if (now.has_password) ask("link", now);
+      else await makeLink(now);
     } catch (error) {
       setProblem(apiMessage(login.toFailure(error)));
     }
@@ -88,15 +103,21 @@ function Accounts({ login }: { login: Login }) {
     showChanged(await updateAccount(id, { email, display_name, disabled }));
   }
 
-  async function stop() {
-    if (!stopped) return;
-    setStopped({ ...stopped, busy: true, problem: null });
+  function ask(about: Loss, account: ManagedAccount) {
+    setProblem(null);
+    setQuestion({ about, account, busy: false, problem: null });
+  }
+
+  async function confirm() {
+    if (!question) return;
+    const { about, account } = question;
+    setQuestion({ ...question, busy: true, problem: null });
     try {
-      await setDisabled(stopped.account, true);
-      setStopped(null);
+      await (about === "stop" ? setDisabled(account, true) : makeLink(account));
+      setQuestion(null);
     } catch (error) {
       const text = apiMessage(login.toFailure(error));
-      setStopped((open) => open && { ...open, busy: false, problem: text });
+      setQuestion((open) => open && { ...open, busy: false, problem: text });
     }
   }
 
@@ -119,15 +140,12 @@ function Accounts({ login }: { login: Login }) {
       problem={problem}
       menu={menu}
       onMenu={setMenu}
-      onPasswordLink={(account) => void makeLink(account)}
+      onPasswordLink={(account) => void askForLink(account)}
       onEdit={(account) => {
         setProblem(null);
         setEdited({ ...empty, account, email: account.email, name: account.display_name });
       }}
-      onStop={(account) => {
-        setProblem(null);
-        setStopped({ account, busy: false, problem: null });
-      }}
+      onStop={(account) => ask("stop", account)}
       onResume={(account) => void resume(account)}
       edit={
         edited && {
@@ -135,13 +153,14 @@ function Accounts({ login }: { login: Login }) {
           onCancel: () => setEdited(null),
         }
       }
-      stop={
-        stopped && {
-          name: stopped.account.display_name,
-          busy: stopped.busy,
-          problem: stopped.problem,
-          onConfirm: () => void stop(),
-          onCancel: () => setStopped(null),
+      question={
+        question && {
+          about: question.about,
+          name: question.account.display_name,
+          busy: question.busy,
+          problem: question.problem,
+          onConfirm: () => void confirm(),
+          onCancel: () => setQuestion(null),
         }
       }
     />

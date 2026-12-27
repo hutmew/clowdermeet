@@ -3,15 +3,13 @@
 use std::rc::Rc;
 
 use clowdermeet_protocol::{
-    CreateRoomRequest, ErrorCode, GuestEntry, InvitedAccount, InvitedPerson, Meeting,
-    RecordingAccess,
+    CreateRoomRequest, ErrorCode, GuestEntry, InvitedAccount, InvitedPerson, RecordingAccess,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, EventEmitter, SharedString, Subscription, Task, Window, div, px};
 
-use super::account::Login;
-use super::account::view::account_menu;
+use super::Go;
 use super::backdrop::Behind;
 use super::button::{Button, Skin};
 use super::choice::{guest_entry, recording_access};
@@ -19,14 +17,13 @@ use super::field::{State, field};
 use super::icon::{self, Icon};
 use super::page::{Page, home_button, intro, landing, problem, sentences};
 use super::people_picker::{Keep, OnStep, People, Step, invited_people};
+use super::shared::Shared;
 use super::space::Space;
 use super::words::meeting as words;
 use crate::api::Failure;
-use crate::backend::Backend;
 
 pub struct Create {
-    backend: Rc<dyn Backend>,
-    login: Entity<Login>,
+    shared: Shared,
     title: Entity<InputState>,
     /// Somebody wanted to make a meeting without a name.
     missing: bool,
@@ -42,21 +39,11 @@ pub struct Create {
     _subscriptions: [Subscription; 2],
 }
 
-pub enum CreateEvent {
-    Created(Box<Meeting>),
-    /// Back to the dashboard.
-    Home,
-}
-
-impl EventEmitter<CreateEvent> for Create {}
+impl EventEmitter<Go> for Create {}
 
 impl Create {
-    pub fn new(
-        backend: Rc<dyn Backend>,
-        login: Entity<Login>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(shared: Shared, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let login = &shared.login;
         let first_title = login.read(cx).name().map(words::first_title);
         let title = cx.new(|cx| {
             InputState::new(window, cx)
@@ -77,11 +64,11 @@ impl Create {
                 InputEvent::PressEnter { .. } => this.create(window, cx),
                 _ => {}
             }),
-            cx.observe(&login, |_, _, cx| cx.notify()),
+            cx.observe(login, |_, _, cx| cx.notify()),
         ];
+        let page = Page::new(Behind::Lines, &shared, cx);
         let mut create = Self {
-            backend,
-            login,
+            shared,
             title,
             missing: false,
             invited: Vec::new(),
@@ -93,7 +80,7 @@ impl Create {
             creating: None,
             failed: None,
             keep: Keep::new(cx),
-            page: Page::new(Behind::Lines, cx),
+            page,
             _subscriptions: subscriptions,
         };
         create.ask_for_people(cx);
@@ -107,14 +94,16 @@ impl Create {
     /// Creating works without them.
     fn ask_for_people(&mut self, cx: &mut Context<Self>) {
         self.people = People::Loading;
-        let answer = self.backend.people();
+        let answer = self.shared.backend.people();
         self.asking = cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| {
                 this.people = match answer {
                     Ok(people) => People::Here(people),
                     Err(failure) => {
-                        this.login.update(cx, |login, cx| login.heard(&failure, cx));
+                        this.shared
+                            .login
+                            .update(cx, |login, cx| login.heard(&failure, cx));
                         People::Failed
                     }
                 };
@@ -154,7 +143,7 @@ impl Create {
             cx.notify();
             return;
         }
-        let answer = self.backend.create(CreateRoomRequest {
+        let answer = self.shared.backend.create(CreateRoomRequest {
             title,
             invited: self.invited.iter().map(as_account).collect(),
             guest_entry: self.guest_entry,
@@ -166,16 +155,19 @@ impl Create {
             let _ = this.update(cx, |this, cx| {
                 this.creating = None;
                 match answer {
-                    Ok(meeting) => cx.emit(CreateEvent::Created(Box::new(meeting))),
+                    Ok(meeting) => cx.emit(Go::Meeting {
+                        meeting: Box::new(meeting),
+                        is_new: true,
+                    }),
                     Err(failure) => {
                         this.failed = Some(match failure {
-                            // Trying again would not help: the name is too long.
-                            Failure::Refused(ErrorCode::InvalidRequest) => {
-                                failure.to_string().into()
-                            }
-                            _ => words::CREATE_FAILED.into(),
+                            // The server itself does not know why.
+                            Failure::Refused(ErrorCode::Internal) => words::CREATE_FAILED.into(),
+                            _ => failure.to_string().into(),
                         });
-                        this.login.update(cx, |login, cx| login.heard(&failure, cx));
+                        this.shared
+                            .login
+                            .update(cx, |login, cx| login.heard(&failure, cx));
                     }
                 }
                 cx.notify();
@@ -273,15 +265,15 @@ impl Render for Create {
             Icon::Camera,
             "新しいミーティング",
             "ミーティングを作成",
-            sentences(words::ABOUT_CREATING),
+            Some(sentences(words::ABOUT_CREATING)),
             window,
         );
         let beside = div()
             .flex()
             .items_center()
             .gap(px(if space.is_small() { 10. } else { 18. }))
-            .child(home_button().on_click(cx.listener(|_, _, _, cx| cx.emit(CreateEvent::Home))))
-            .child(account_menu(&self.login, &self.page.toast, space, cx));
+            .child(self.page.leads(home_button(), Go::Home))
+            .child(self.page.account(space, cx));
         let content = landing(intro, form, window);
         self.page.render("create-page", beside, content, window, cx)
     }

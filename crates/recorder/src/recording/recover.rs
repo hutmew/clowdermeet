@@ -213,14 +213,17 @@ mod tests {
     fn whoever_was_there_at_the_start_has_a_name_even_if_nothing_was_written() {
         let dir = tempfile::tempdir().unwrap();
         let ids = (RecordingId("rec1".into()), RoomId("r1".into()));
-        let people = ["Hana", "Ken"].map(|name| (ParticipantId(name.into()), name.into()));
+        let people = ["参加者A", "参加者B"].map(|name| (ParticipantId(name.into()), name.into()));
         Recording::create(dir.path().into(), ids.0, ids.1, people).unwrap();
         let manifest = recover_again(dir.path());
         assert_eq!(manifest.recording_id.0, "rec1");
         assert_eq!(manifest.duration_samples, 0);
         let tracks = manifest.participants.iter();
         let names = tracks.map(|track| (&*track.file, &*track.display_name));
-        assert_eq!(names.collect::<Vec<_>>(), [(HOST, "Hana"), (GUEST, "Ken")]);
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            [(HOST, "参加者A"), (GUEST, "参加者B")]
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ export function UnusableView({ problem, onRetry }: { problem: string | null; onR
     <Message
       icon={problem ? "info" : "link"}
       title={problem ? "招待を確認できませんでした" : "この招待リンクは使えません"}
-      text={problem ?? <Sentences>{entryText.linkUnusable}</Sentences>}
+      text={<Sentences>{problem ?? entryText.linkUnusable}</Sentences>}
       role="alert"
     >
       <Button icon="left" onClick={onRetry}>

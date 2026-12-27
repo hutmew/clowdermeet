@@ -1,0 +1,50 @@
+# The page that a password link opens. It is an address that somebody has received, so it stays with the browser.
+パスワードの設定
+{}さん（{}）
+設定しています…
+設定してログイン
+このリンクは使えません
+使用済みか、期限が切れています。管理者に新しいリンクを頼んでください。
+POST /password-links/read
+POST /password-links/use
+
+# The page in the browser that lets the app in to an account. The app is the other end of it.
+アプリへのログイン
+この Mac の clowdermeet アプリに、{}さんとしてログインすることを許可しますか？
+自分でアプリの「ブラウザでログイン」を押していないときは、許可しないでください。
+アプリに戻らないときは、アプリの「ブラウザでログイン」からやり直してください。
+アプリの「ブラウザでログイン」から開き直してください。
+許可する
+許可しない
+許可しませんでした。このページは閉じてかまいません。
+POST /app-logins
+
+# These give the browser its login as a cookie. The app has routes of its own, which answer with the login.
+POST /login
+PUT /account/password
+
+# The app has no addresses.
+ページが見つかりません
+URL が正しいか確認してください。
+
+# Only browsers hold sound back until somebody presses something.
+音声を再生する
+ブラウザが音声の再生を止めています。
+
+# The title of a tab. In the app the number of requests stands at its icon in the Dock.
+({}) 参加のリクエスト - clowdermeet
+
+# Only a browser can refuse to copy. Then it shows the link, to be copied by hand.
+選択したリンクを手動でコピーしてください。
+{}の招待リンク
+
+# Where people allow and choose their devices is in macOS, so the app says this in its own words.
+{}の使用が許可されていません。アドレスバー付近の権限設定で許可してから、もう一度オンにしてください。
+マイクの使用がまだ許可されていません。ブラウザの確認画面で許可するまで、あなたの声は届きません。
+ブラウザの既定
+
+# Browsers may keep the name of a device to themselves. macOS has one for each.
+機器 {}
+
+# The AI participant stands in no meeting yet, only in the pictures of the design.
+音声で参加します。挙手したら、発言を許可できます。

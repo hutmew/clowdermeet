@@ -9,9 +9,11 @@
 
 use std::time::Duration;
 
-use clowdermeet_desktop::ui::account::Login;
-use clowdermeet_desktop::ui::lobby::{Lobby, Prefill};
+use clowdermeet_desktop::call::{Colour, Equipment};
+use clowdermeet_desktop::ui::Prefill;
 use clowdermeet_desktop::ui::outside::Outside;
+use clowdermeet_desktop::ui::prejoin::Prejoin;
+use clowdermeet_desktop::ui::shared::Shared;
 use clowdermeet_desktop::ui::theme;
 use clowdermeet_protocol::Role;
 use gpui_kit::prelude::*;
@@ -38,7 +40,8 @@ fn main() {
         theme::apply(cx);
         let backend = FakeServer::new(Role::Host);
         backend.never_answers(Question::Join);
-        let lobby_backend = backend.clone();
+        let outside = Outside::in_background(Equipment::Synthetic(Colour::Red), None);
+        let shared = Shared::new(backend.clone(), outside, cx);
         let hidden = WindowOptions {
             show: false,
             focus: false,
@@ -46,16 +49,14 @@ fn main() {
         };
         let opening = gpui_kit::open_window(hidden, cx, |window, cx| {
             let prefill = Prefill {
-                link: Some(link("room")),
+                link: link("room"),
                 ..Default::default()
             };
-            let calls = lobby_backend.clone();
-            let login = cx.new(|cx| Login::new(calls, Outside::in_background(), cx));
-            cx.new(|cx| Lobby::new(lobby_backend, prefill, login, window, cx))
+            cx.new(|cx| Prejoin::new(prefill, shared, window, cx))
         });
         cx.spawn(async move |cx| {
-            let (window, lobby) = opening.await.expect("the window opens");
-            check(window, lobby, &backend, &picture, cx).await;
+            let (window, prejoin) = opening.await.expect("the window opens");
+            check(window, prejoin, &backend, &picture, cx).await;
             println!("all checks passed");
             cx.update(|cx| cx.quit());
         })
@@ -66,12 +67,12 @@ fn main() {
 /// Nothing here runs inside a gpui update, just as when AppKit calls.
 async fn check(
     window: AnyWindowHandle,
-    lobby: Entity<Lobby>,
+    prejoin: Entity<Prejoin>,
     backend: &FakeServer,
     picture: &str,
     cx: &mut AsyncApp,
 ) {
-    let name = lobby.read_with(cx, |lobby, _| lobby.name_input().clone());
+    let name = prejoin.read_with(cx, |prejoin, _| prejoin.name_input().clone());
     window
         .update(cx, |_, window, cx| {
             name.update(cx, |name, cx| name.focus(window, cx));

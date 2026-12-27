@@ -38,9 +38,9 @@ test("a shared screen and the camera tiles never cover each other", async ({ per
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会", true);
-  await join(guest, link, "ゲスト太郎", true);
+  await join(guest, link, "参加者E", true);
   await guest.getByRole("button", { name: "画面を共有" }).click();
-  await expectPlaying(host, "ゲスト太郎の画面");
+  await expectPlaying(host, "参加者Eの画面");
 
   for (const [width, height] of [[1280, 720], [1440, 900], [1920, 1080], [1000, 600]] as const) {
     await host.setViewportSize({ width, height });
@@ -165,7 +165,7 @@ test("the side panel stands beside the pictures, or lies over them in a narrow w
   const guest = await person();
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   const panel = host.getByRole("complementary", { name: "サイドパネル" });
   await expect(host.locator(".videos figure")).toHaveCount(2);
 

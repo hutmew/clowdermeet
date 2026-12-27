@@ -3,7 +3,19 @@
 
 use clowdermeet_protocol::{GuestEntry, MAX_CO_HOSTS, MAX_INVITED, RecordingAccess, Role};
 
-use super::role_name;
+pub mod account;
+pub mod entry;
+pub mod records;
+pub mod room;
+
+pub fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Host => "ホスト",
+        Role::CoHost => "共同ホスト",
+        Role::Invited => "招待メンバー",
+        Role::Guest => "ゲスト",
+    }
+}
 
 /// For a moment, whenever the own role in a call becomes another one.
 pub fn role_changed(role: Role) -> String {
@@ -11,13 +23,28 @@ pub fn role_changed(role: Role) -> String {
 }
 
 pub const LINK_COPIED: &str = "リンクをコピーしました";
+/// A button beside what it copies.
+pub fn copy(what: &str) -> String {
+    format!("{what}をコピー")
+}
 /// Whatever was typed there cannot be a link to a meeting.
 pub const NO_LINK: &str = "招待リンクが無効です。送信者に確認してください。";
 pub const GO_HOME: &str = "ホームに戻る";
 pub const COPY_LINK: &str = "招待リンクをコピー";
 pub const SETTINGS: &str = "ミーティングの設定";
-/// Somebody has been taken off the list of the meeting.
-pub const NOT_YOURS: &str = "このページは表示できません";
+pub const RECORDINGS: &str = "録画一覧";
+pub const DEVICES: &str = "機器の設定";
+/// With the name of the product, for those who do not see that it is a button.
+pub const TO_HOME: &str = "clowdermeet  ホーム";
+pub const SOURCE: &str = "ソースコード";
+
+/// A page that has nothing to show, or not for this account.
+pub mod page {
+    pub const LOADING: &str = "読み込んでいます";
+    pub const FAILED: &str = "読み込めませんでした";
+    pub const FORBIDDEN: &str = "このページは表示できません";
+    pub const FORBIDDEN_TEXT: &str = "このアカウントでは開けないページです。";
+}
 
 pub fn guest_entry_name(entry: GuestEntry) -> &'static str {
     match entry {
@@ -46,31 +73,10 @@ pub fn access_name(access: RecordingAccess) -> &'static str {
 pub const ACCESS_HINT: &str =
     "参加した人は、このミーティングのすべての録画を見たり保存したりできます。";
 
-pub mod login {
-    pub fn logged_in_as(name: &str) -> String {
-        format!("{name}さんでログイン中")
-    }
-
-    pub const DURING_CALL: &str = "通話はつながったままです。";
-
-    /// Somebody has logged in during a call and stays a guest.
-    pub fn not_invited(name: &str) -> String {
-        format!(
-            "{name}さんは、このミーティングに招待されていません。ホストに招待してもらってください。"
-        )
-    }
-
-    // The web client has no place for the rest.
-    pub const LOG_IN: &str = "ログイン";
-    pub const OTHER_ACCOUNT: &str = "別のアカウントでログイン";
-    pub const LOG_OUT: &str = "ログアウト";
-    pub const WHAT_FOR: &str =
-        "ログインすると、ミーティングを作成したり、一覧から参加したりできます。";
-    pub const GO_ON: &str = "ブラウザでログインを続けてください。";
-}
-
 /// The dashboard.
 pub mod home {
+    use super::{Role, role_name};
+
     pub const LOADING: &str = "ミーティングを読み込んでいます…";
     pub const FAILED: &str = "ミーティングを取得できませんでした。";
     pub const STALE: &str =
@@ -84,6 +90,32 @@ pub mod home {
 
     pub fn requests(count: u32) -> String {
         format!("リクエスト {count}件")
+    }
+
+    /// The small line below the title of a meeting. The host does not have to be told who that is.
+    pub fn about(role: Role, host: &str, when: &str) -> String {
+        match role {
+            Role::Host => format!("ホスト・{when}"),
+            role => format!("ホスト：{host}・{}・{when}", role_name(role)),
+        }
+    }
+
+    // The buttons of a meeting. For those who do not see which one they stand beside, they say its title.
+
+    pub fn join(title: &str) -> String {
+        format!("{title}に参加する")
+    }
+
+    pub fn recordings_of(title: &str) -> String {
+        format!("{title}の録画一覧")
+    }
+
+    pub fn copy_link_of(title: &str) -> String {
+        format!("{title}の招待リンクをコピー")
+    }
+
+    pub fn settings_of(title: &str) -> String {
+        format!("{title}の設定")
     }
 }
 
@@ -114,6 +146,15 @@ pub mod meeting {
         format!("共同ホストは{MAX_CO_HOSTS}人までです。")
     }
 
+    /// Beside somebody on the list of invited people.
+    pub fn co_host_mark(name: &str) -> String {
+        format!("{name}さん：共同ホスト")
+    }
+
+    pub fn take_off_the_list(name: &str) -> String {
+        format!("{name}さんを外す")
+    }
+
     pub const SAME_LINK: &str =
         "全員に同じリンクを送ってください。ホストと招待した人は、ログインで見分けます。";
 
@@ -125,73 +166,4 @@ pub mod meeting {
     pub const NEW_LINK_TEXT: &str = "今のリンクは使えなくなります。今参加している人はそのまま続けられます。すでに抜けたゲスト、接続が切れているゲスト、許可を待っている人は、新しいリンクがないと参加できません。招待した人は、一覧からいつでも参加できます。";
     pub const HOST_ONLY: &str = "変更できるのはホストだけです。";
     pub const CHANGE_FAILED: &str = "変更できませんでした。もう一度お試しください。";
-}
-
-/// The lobby: who may come in, and asking for it.
-pub mod entry {
-    pub const LOG_IN: &str = "ホストと招待された人は、ログインしてください。";
-    pub const MUST_ASK: &str = "参加にはホストの許可が必要です。";
-    pub const WAITING: &str = "参加をリクエストしました。ホストか共同ホストが許可すると、そのまま通話に入ります。このままお待ちください。";
-    pub const LATE: &str = "まだ返事がありません。急ぐときは、招待してくれた人に連絡してください。";
-    pub const OFFLINE: &str =
-        "サーバーに接続できません。自動でもう一度試します。リクエストは2分ほど残ります。";
-    pub const LET_IN: &str = "参加が許可されました。";
-    pub const REFUSED: &str = "参加は許可されませんでした。";
-    pub const ENDED: &str = "リクエストの期限が切れました。もう一度リクエストしてください。";
-    pub const FULL: &str = "参加のリクエストが多いため、今は受け付けられません。少し待ってから、もう一度お試しください。";
-    pub const CLOSED: &str = "招待された人だけが参加できます";
-    pub const CLOSED_TEXT: &str =
-        "ホストが、ゲストの参加を受け付けていません。招待された人は、ログインしてください。";
-
-    pub fn not_invited(name: &str) -> String {
-        format!("{name}さんは、このミーティングに招待されていません。ホストに確認してください。")
-    }
-
-    pub const LINK_UNUSABLE: &str = "リンクが新しくなったか、途中で切れている可能性があります。送ってくれた人に確認してください。";
-}
-
-/// Requests to come in, as the host and the co-hosts see them in the call.
-pub mod requests {
-    /// Without a name, because that is whatever a stranger has typed.
-    pub fn line(count: usize) -> String {
-        format!("参加のリクエストが{count}件あります。")
-    }
-
-    pub const TYPED: &str = "ゲスト（名前は本人が入力）";
-    /// The name of the account comes behind it.
-    pub const LOGGED_IN: &str = "ログイン中のアカウント：";
-    pub const ANSWER_FAILED: &str = "返事を送れませんでした。もう一度お試しください。";
-}
-
-/// Taking somebody out of the call.
-pub mod removal {
-    use clowdermeet_protocol::GuestEntry;
-
-    pub fn question(name: &str) -> String {
-        format!("{name}さんを退出させますか？")
-    }
-
-    /// What it means for somebody who has the link.
-    pub fn effect(entry: GuestEntry) -> &'static str {
-        match entry {
-            GuestEntry::Open => {
-                "今はゲストの参加が「許可」のため、同じリンクからまたすぐに参加できます。"
-            }
-            GuestEntry::Ask => "もう一度参加するには、ホストか共同ホストの許可が必要です。",
-            GuestEntry::Closed => "同じリンクからは、もう参加できません。",
-        }
-    }
-
-    pub const ASK_FROM_NOW_ON: &str = "ゲストの参加を「リクエスト」に変える";
-    pub const ASK_FROM_NOW_ON_HINT: &str = "次からは、ホストか共同ホストが許可した人だけが参加できます。今参加しているほかの人は、そのまま続けられます。";
-    pub const ALSO_OFF_THE_LIST: &str =
-        "招待する人からも外れます。ほかの端末で参加している場合は、その端末も退出します。";
-
-    pub fn done(name: &str) -> String {
-        format!("{name}さんを退出させました。")
-    }
-
-    pub fn done_and_asking(name: &str) -> String {
-        format!("{name}さんを退出させ、ゲストの参加を「リクエスト」に変えました。")
-    }
 }

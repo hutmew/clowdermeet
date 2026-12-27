@@ -48,12 +48,12 @@ test("who asks to come in is told without a name, and is let in or refused in th
   await join(host, link, "司会");
   await expect(host).toHaveTitle("clowdermeet");
   await expect(dot(host)).toHaveCount(0);
-  await ask(first, link, "ゲスト太郎");
+  await ask(first, link, "参加者E");
   await expect(line(host)).toContainText("参加のリクエストが1件あります。");
-  await ask(second, link, "ゲスト花子");
+  await ask(second, link, "参加者F");
   await expect(line(host)).toContainText("参加のリクエストが2件あります。");
   // It is read aloud, and it stands in a shared or recorded picture of this screen.
-  await expect(line(host)).not.toContainText("ゲスト");
+  await expect(line(host)).not.toContainText("参加者");
   await expect(line(host)).toHaveRole("status");
   await expect(dot(host)).toHaveCount(1);
   await expect(button(host, "参加者 1")).toBeVisible();
@@ -61,15 +61,15 @@ test("who asks to come in is told without a name, and is let in or refused in th
 
   await line(host).getByRole("button", { name: "確認する" }).click();
   await expect(requests(host)).toHaveCount(2);
-  await expect(requests(host).first()).toContainText("ゲスト太郎");
+  await expect(requests(host).first()).toContainText("参加者E");
   await expect(requests(host).first()).toContainText("ゲスト（名前は本人が入力）");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await answerRequest(host, "参加者E", "許可");
   await isIn(first);
   await expect(line(host)).toContainText("参加のリクエストが1件あります。");
   await expect(host).toHaveTitle("(1) 参加のリクエスト - clowdermeet");
   // The keyboard goes on with the next one.
-  await expect(button(host, "ゲスト花子さんの参加を許可")).toBeFocused();
-  await answerRequest(host, "ゲスト花子", "拒否");
+  await expect(button(host, "参加者Fさんの参加を許可")).toBeFocused();
+  await answerRequest(host, "参加者F", "拒否");
   await expect(second.getByText("参加は許可されませんでした。")).toBeVisible();
   await expect(heading(host, "参加のリクエスト")).toHaveCount(0);
   await expect(line(host)).toHaveCount(0);
@@ -190,7 +190,7 @@ test("the title of a hidden tab follows during a call, whatever the browser does
     };
     await expect.poll(() => turns(idle), { timeout: 30_000 }).toBe(0);
     expect(await turns(call)).toBeGreaterThan(0);
-    await ask(await person(), link, "ゲスト太郎");
+    await ask(await person(), link, "参加者E");
     await expect.poll(() => call.run("document.title")).toBe("(1) 参加のリクエスト - clowdermeet");
     expect(await call.run("document.visibilityState")).toBe("hidden");
   } finally {
@@ -203,15 +203,15 @@ test("an answer that does not get through says so, and the request stays", async
   const guest = await person();
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
-  await ask(guest, link, "ゲスト太郎");
+  await ask(guest, link, "参加者E");
   await openPeople(host);
   await host.route("**/requests/answer", (route) => route.abort());
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await answerRequest(host, "参加者E", "許可");
   const problem = host.getByRole("alert").filter({ hasText: "返事を送れませんでした。もう一度お試しください。" });
   await expect(problem).toBeVisible();
   await expect(requests(host)).toHaveCount(1);
   await host.unroute("**/requests/answer");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await answerRequest(host, "参加者E", "許可");
   await expect(problem).toHaveCount(0);
   await isIn(guest);
 });
@@ -225,7 +225,7 @@ test("a name is only text, whatever it is", async ({ person }) => {
     "長".repeat(64),
     "מנחה הפגישה (מארח)",
     "<img src=x onerror=document.title='broken'>",
-    "葵（ホスト）",
+    "参加者E（ホスト）",
   ];
   const guests = await Promise.all(names.map(() => person()));
   for (const [i, guest] of guests.entries()) {
@@ -256,11 +256,11 @@ test("a name is only text, whatever it is", async ({ person }) => {
   await expect(host).toHaveTitle("(4) 参加のリクエスト - clowdermeet");
 
   // In the call the role stands below the name too.
-  await answerRequest(host, "葵（ホスト）", "許可");
+  await answerRequest(host, "参加者E（ホスト）", "許可");
   await isIn(guests[3]!);
-  const row = people(host, 2).getByRole("listitem").filter({ hasText: "葵（ホスト）" });
+  const row = people(host, 2).getByRole("listitem").filter({ hasText: "参加者E（ホスト）" });
   await expect(row.locator("small")).toHaveText("ゲスト");
-  await expect(host.locator("figure").filter({ hasText: "葵（ホスト）" })).not.toContainText(/ゲスト|さん/);
+  await expect(host.locator("figure").filter({ hasText: "参加者E（ホスト）" })).not.toContainText(/ゲスト|さん/);
 });
 
 test("guests and invited people have none of it, and never ask who waits", async ({ person, mock }) => {
@@ -270,8 +270,8 @@ test("guests and invited people have none of it, and never ask who waits", async
   const link = await createRoom(host, { guestEntry: "ask", invited: ["C"] });
   await join(host, link, "司会");
   await join(invited, link, "出演者");
-  await ask(guest, link, "ゲスト太郎");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await ask(guest, link, "参加者E");
+  await answerRequest(host, "参加者E", "許可");
   await isIn(guest);
   await ask(await person(), link, "待つ人");
   await expect(line(host)).toBeVisible();
@@ -428,25 +428,25 @@ for (const { entry, text, after } of ways) {
     const guest = await person();
     const link = await createRoom(host, { access: "everyone" });
     await join(host, link, "司会");
-    await join(guest, link, "ゲスト太郎");
+    await join(guest, link, "参加者E");
     await setGuestEntry(host, mock.lastRoomId, entry);
     await openPeople(host);
-    await removeButton(host, "ゲスト太郎").click();
-    const dialog = host.getByRole("dialog", { name: "ゲスト太郎さんを退出させますか？" });
+    await removeButton(host, "参加者E").click();
+    const dialog = host.getByRole("dialog", { name: "参加者Eさんを退出させますか？" });
     await expect(dialog).toContainText(text);
     await expect(dialog.getByRole("checkbox")).toHaveCount(0);
     await expect(dialog).not.toContainText("招待する人からも外れます。");
 
     await dialog.getByRole("button", { name: "やめる" }).click();
     await expect(dialog).toHaveCount(0);
-    await expect(removeButton(host, "ゲスト太郎")).toBeFocused();
+    await expect(removeButton(host, "参加者E")).toBeFocused();
     await expect(people(host, 2)).toBeVisible();
 
     const asked: string[] = [];
-    await removeButton(host, "ゲスト太郎").press("Enter");
+    await removeButton(host, "参加者E").press("Enter");
     guest.on("request", (request) => asked.push(new URL(request.url()).pathname));
     await dialog.getByRole("button", { name: "退出させる" }).press("Enter");
-    await toast(host, "ゲスト太郎さんを退出させました。");
+    await toast(host, "参加者Eさんを退出させました。");
     await expect(removed(guest)).toBeFocused();
     await expect(guest.getByText("ホストか共同ホストの操作によるか、参加してから24時間が過ぎたためです。もう一度参加したいときは、招待してくれた人に確認してください。")).toBeVisible();
     await expect(people(host, 1)).toBeVisible();
@@ -470,13 +470,13 @@ test("where guests come in freely, taking one out offers to let them ask from no
   const [guest, other] = [await person(), await person()];
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
-  await join(other, link, "ゲスト花子");
+  await join(guest, link, "参加者E");
+  await join(other, link, "参加者F");
   await openPeople(host);
-  const dialog = host.getByRole("dialog", { name: "ゲスト太郎さんを退出させますか？" });
+  const dialog = host.getByRole("dialog", { name: "参加者Eさんを退出させますか？" });
   const box = dialog.getByRole("checkbox", { name: "ゲストの参加を「リクエスト」に変える" });
 
-  await removeButton(host, "ゲスト太郎").click();
+  await removeButton(host, "参加者E").click();
   await expect(dialog).toContainText("今はゲストの参加が「許可」のため、同じリンクからまたすぐに参加できます。");
   await expect(box).toBeChecked();
   await box.uncheck();
@@ -484,13 +484,13 @@ test("where guests come in freely, taking one out offers to let them ask from no
   await expect(removed(guest)).toBeVisible();
   await expect(people(host, 2)).toBeVisible();
   await button(guest, "もう一度参加する").click();
-  await guest.getByLabel("表示名").fill("ゲスト太郎");
+  await guest.getByLabel("表示名").fill("参加者E");
   await button(guest, "参加する").click();
   await isIn(guest);
 
-  await removeButton(host, "ゲスト太郎").click();
+  await removeButton(host, "参加者E").click();
   await dialog.getByRole("button", { name: "退出させる" }).click();
-  await toast(host, "ゲスト太郎さんを退出させ、ゲストの参加を「リクエスト」に変えました。");
+  await toast(host, "参加者Eさんを退出させ、ゲストの参加を「リクエスト」に変えました。");
   await expect(removed(guest)).toBeVisible();
   await button(guest, "もう一度参加する").click();
   await expect(button(guest, "参加をリクエスト")).toBeVisible();
@@ -510,14 +510,14 @@ test("an invited person is taken out with every device and comes off the list, a
   await join(coHost, link, "相方");
   await join(member, link, "出演者");
   await join(second, link, "出演者のスマホ");
-  await ask(guest, link, "ゲスト太郎");
-  await answerRequest(host, "ゲスト太郎", "許可");
+  await ask(guest, link, "参加者E");
+  await answerRequest(host, "参加者E", "許可");
   await isIn(guest);
 
   await openPeople(coHost);
   await expect(people(coHost, 5)).toBeVisible();
   await expect(button(coHost, /退出させる$/)).toHaveCount(1);
-  await expect(removeButton(coHost, "ゲスト太郎")).toBeVisible();
+  await expect(removeButton(coHost, "参加者E")).toBeVisible();
   // Neither the host nor oneself.
   await expect(button(host, /退出させる$/)).toHaveCount(4);
 
@@ -539,9 +539,9 @@ test("whoever leaves by themselves while the question is open does not take the 
   const [host, guest] = [await person("A"), await person()];
   const link = await createRoom(host);
   await join(host, link, "司会");
-  await join(guest, link, "ゲスト太郎");
+  await join(guest, link, "参加者E");
   await openPeople(host);
-  await removeButton(host, "ゲスト太郎").press("Enter");
+  await removeButton(host, "参加者E").press("Enter");
   await button(guest, "退出").click();
   await expect(people(host, 1)).toHaveCount(1);
   await host.keyboard.press("Escape");
@@ -574,7 +574,7 @@ test("whoever is taken out while their connection is gone finds the page before 
   const link = await createRoom(host, { guestEntry: "ask" });
   await join(host, link, "司会");
   mock.livekitUrl = `ws://127.0.0.1:${SIGNAL_PROXY_PORT}`;
-  for (const [page, name] of [[guest, "ゲスト太郎"], [late, "聞く人"]] as const) {
+  for (const [page, name] of [[guest, "参加者E"], [late, "聞く人"]] as const) {
     await ask(page, link, name);
     await answerRequest(host, name, "許可");
     await isIn(page);
@@ -583,7 +583,7 @@ test("whoever is taken out while their connection is gone finds the page before 
   for (const page of [guest, late]) {
     await expect(page.getByText("接続が不安定です。再接続しています。")).toBeVisible();
   }
-  for (const [name, left] of [["ゲスト太郎", 2], ["聞く人", 1]] as const) {
+  for (const [name, left] of [["参加者E", 2], ["聞く人", 1]] as const) {
     await removeButton(host, name).click();
     await host.getByRole("dialog").getByRole("button", { name: "退出させる" }).click();
     await expect(people(host, left)).toBeVisible();
@@ -591,7 +591,7 @@ test("whoever is taken out while their connection is gone finds the page before 
   mock.setSignal(true);
 
   await guest.reload();
-  await expect(guest.getByRole("alert")).toHaveText(/^このミーティングへの参加は終わっています。.*ホストか共同ホストが退出させたためです。/);
+  await expect(guest.getByRole("alert")).toHaveText(/^この会議への参加は終わっています。.*ホストか共同ホストが退出させたためです。/);
   await expect(button(guest, "参加をリクエスト")).toBeVisible();
   // With a new link there is nothing left to come back to.
   await openSettings(host);

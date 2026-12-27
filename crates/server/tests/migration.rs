@@ -4,7 +4,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use clowdermeet_protocol::*;
-use clowdermeet_server::{OpenError, Store};
+use clowdermeet_server::{Device, OpenError, Store};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
 use sqlx::PgPool;
@@ -19,6 +19,8 @@ static MIGRATIONS: Migrator = sqlx::migrate!();
 
 /// The last one without accounts.
 const BEFORE_ACCOUNTS: i64 = 20261223110000;
+/// The last one in which a login does not say which device has it.
+const BEFORE_DEVICES: i64 = 20261227090000;
 
 /// A database as the server had it then: a room with a recording, one with two of them, and an empty one.
 async fn old_database() -> (String, PgPool) {
@@ -127,6 +129,40 @@ async fn recordings_from_before_there_were_accounts_go_to_the_first_administrato
     next.unwrap();
     let meetings: MeetingList = server.ask(Method::GET, "/api/rooms", &admin, None).await;
     assert_eq!(meetings.meetings.len(), 2);
+}
+
+#[tokio::test]
+async fn logins_and_marks_from_before_go_on() {
+    let url = new_database().await;
+    let pool = PgPool::connect(&url).await.unwrap();
+    MIGRATIONS.run_to(BEFORE_DEVICES, &pool).await.unwrap();
+    let old = "
+        insert into accounts (id, email, display_name, name_key, password_hash)
+            values ('a1', 'sanka.a@example.com', '参加者A', '参加者a', 'of no password');
+        insert into logins (token_hash, id, account_id, kind, label, expires_at) values
+            (sha256('first'), 'l1', 'a1', 'app', 'test', now() + interval '1 day'),
+            (sha256('second'), 'l2', 'a1', 'app', 'test', now() + interval '1 day');
+        insert into known_browsers (token_hash, account_id) values (sha256('mark'), 'a1')";
+    sqlx::raw_sql(old).execute(&pool).await.unwrap();
+    let server = start(|_| {}, url).await;
+    let mark = DeviceMark("mark".into());
+    let check = server
+        .store
+        .password_check("sanka.a@example.com", Some(&mark));
+    assert!(check.await.unwrap().unwrap().is_known_device);
+    // The next login in the same app ends none of them, because nobody knows whose they are.
+    let device = Device {
+        browser: Some(mark.clone()),
+        ..device()
+    };
+    let id = AccountId("a1".into());
+    let entered = server.store.log_in(&id, "of no password", &device, HOUR);
+    assert_eq!(entered.await.unwrap().unwrap().browser, mark);
+    for login in ["first", "second"] {
+        let login = Caller::login(login);
+        let (status, _) = server.call(Method::GET, "/api/account", login, None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
 }
 
 #[tokio::test]

@@ -1,11 +1,15 @@
 //! What the server refuses, and to whom. The fake server has to give the same answers as the real one, so both get the
-//! same questions: the fake one in `tests/ui.rs`, the real one in `tests/live/accounts.rs`.
+//! same questions: the fake one in `tests/ui/pages.rs`, the real one in `tests/live/accounts.rs`.
 
 use clowdermeet_desktop::api::Failure;
-use clowdermeet_desktop::backend::{Backend, MeetingChange, RecordingRequest, RoomAccess};
+use clowdermeet_desktop::backend::{
+    Backend, FileOf, MeetingChange, RecordingRequest, RecordingsOf, RoomAccess,
+};
+use clowdermeet_desktop::call::Choices;
 use clowdermeet_protocol::{
-    AccountId, EntryAnswer, EntryDecision, ErrorCode, GuestEntry, InviteToken, ParticipantId,
-    RecordingAccess, RemovalRequest, RequestToken, Role, RoomId,
+    AccountId, CreateAccountRequest, EntryAnswer, EntryDecision, ErrorCode, GuestEntry,
+    InviteToken, LoginId, ParticipantId, Password, RecordingAccess, RecordingId, RemovalRequest,
+    RequestToken, Role, RoomId, SessionToken, UpdateAccountRequest,
 };
 
 /// Somebody in the call of a meeting whose guest entry is `ask`. It is not being recorded.
@@ -22,6 +26,9 @@ impl Seat<'_> {
     /// Changes nothing but the link, if the role is enough for that.
     pub async fn follows_the_rules(self) {
         self.about_the_meeting().await;
+        self.about_the_account().await;
+        self.about_the_accounts().await;
+        self.about_recordings().await;
         self.about_coming_in().await;
         self.about_the_link().await;
     }
@@ -90,6 +97,100 @@ impl Seat<'_> {
         assert_eq!(role, Ok(self.role));
     }
 
+    async fn about_the_account(&self) {
+        let is_logged_in = self.backend.account().await.is_ok();
+        assert_eq!(self.backend.has_login(), is_logged_in);
+        let for_account = |otherwise| match is_logged_in {
+            true => otherwise,
+            false => Some(ErrorCode::LoginRequired),
+        };
+        let empty = self.backend.rename(" ".into()).await;
+        self.expect(
+            "a name of nothing",
+            empty,
+            for_account(Some(ErrorCode::InvalidRequest)),
+        );
+        let logins = self.backend.logins().await;
+        if let Ok(logins) = &logins {
+            let current = logins.iter().filter(|login| login.current);
+            assert_eq!(current.count(), 1, "{logins:?}");
+        }
+        self.expect("the logins", logins, for_account(None));
+        let ending = self.backend.end_login(LoginId("nobody".into())).await;
+        let gone = for_account(Some(ErrorCode::NotFound));
+        self.expect("a login that has ended", ending, gone);
+        let [wrong, new] = ["not the password of anybody", "nine quiet otters swim"]
+            .map(|text| Password(text.into()));
+        let changing = self.backend.change_password(wrong, new).await;
+        let refused = for_account(Some(ErrorCode::LoginFailed));
+        self.expect("a password that is wrong", changing, refused);
+    }
+
+    /// Only an administrator gets further than this.
+    async fn about_the_accounts(&self) {
+        let account = self.backend.account().await;
+        let own = account.as_ref().map(|account| account.id.clone());
+        let own = own.unwrap_or(AccountId("nobody".into()));
+        let for_admin = |otherwise| match &account {
+            Err(_) => Some(ErrorCode::LoginRequired),
+            Ok(account) if !account.is_admin => Some(ErrorCode::Forbidden),
+            Ok(_) => otherwise,
+        };
+        let conflict = for_admin(Some(ErrorCode::Conflict));
+        let accounts = self.backend.accounts().await;
+        self.expect("the accounts", accounts, for_admin(None));
+        let nobody = CreateAccountRequest {
+            email: "nobody".into(),
+            display_name: "参加者F".into(),
+        };
+        let invalid = for_admin(Some(ErrorCode::InvalidRequest));
+        let creating = self.backend.create_account(nobody).await;
+        self.expect("an account without an address", creating, invalid);
+        // Nobody can lock themselves out, or give themselves another password without the present one.
+        let stopping = UpdateAccountRequest {
+            email: "a@example.com".into(),
+            display_name: "参加者A".into(),
+            disabled: true,
+        };
+        let changing = self.backend.change_account(own.clone(), stopping).await;
+        self.expect("stopping the own account", changing, conflict);
+        let link = self.backend.password_link(own).await;
+        self.expect("a password link for the own account", link, conflict);
+        let unknown = for_admin(Some(ErrorCode::NotFound));
+        let link = self.backend.password_link(AccountId("nobody".into())).await;
+        self.expect("a password link for nobody", link, unknown);
+    }
+
+    /// Only the hosts may see them.
+    async fn about_recordings(&self) {
+        let is_logged_in = self.backend.account().await.is_ok();
+        let may_see = self.role.can_see_recordings(RecordingAccess::Hosts);
+        let refusal = (!may_see).then_some(ErrorCode::Forbidden);
+        let of = |room, session| self.backend.recordings(RecordingsOf { room, session });
+        let session = Some(self.access.session.clone());
+        let list = of(self.room(), session.clone()).await;
+        self.expect("the recordings", list, refusal);
+        // Somebody who is not in the call. Then only the login counts.
+        for nobody in [None, Some(SessionToken("made-up".into()))] {
+            let refusal = match is_logged_in {
+                true => refusal,
+                false => Some(ErrorCode::Unauthorized),
+            };
+            let list = of(self.room(), nobody).await;
+            self.expect("the recordings from outside", list, refusal);
+        }
+        let elsewhere = of(RoomId("elsewhere".into()), session.clone()).await;
+        let forbidden = Some(ErrorCode::Forbidden);
+        self.expect("the recordings of another meeting", elsewhere, forbidden);
+        let of = FileOf {
+            recording: RecordingId("nothing".into()),
+            name: "mixed.wav".into(),
+            session,
+        };
+        let file = self.backend.file(of, 0..1).await;
+        self.expect("a file of no recording", file, Some(ErrorCode::NotFound));
+    }
+
     async fn about_coming_in(&self) {
         let is_guest = self.role == Role::Guest;
         let longest = "あ".repeat(64);
@@ -155,7 +256,8 @@ impl Seat<'_> {
     /// Why it does not work.
     async fn join(&self, request: &RequestToken) -> ErrorCode {
         let (invite, request) = (self.invite.clone(), Some(request.clone()));
-        let joining = self.backend.join(invite, "参加者F".into(), request, false);
+        let (name, choices) = ("参加者F".into(), Choices::default());
+        let joining = self.backend.join(invite, name, request, choices, false);
         match joining.await.map_err(|not_joined| not_joined.failure) {
             Err(Failure::Refused(code)) => code,
             Err(failure) => panic!("{failure}"),

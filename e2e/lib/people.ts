@@ -1,8 +1,14 @@
 // People who use the real clients: the web client in a headless Chromium of their own, and the desktop
-// client with its synthetic tone and a window that is never shown.
+// app with synthetic devices and a window that is never shown.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createInterface, type Interface } from "node:readline";
 import type { ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -10,11 +16,14 @@ import { once } from "node:events";
 import { join } from "node:path";
 import type * as Playwright from "@playwright/test";
 import type { JoinResponse } from "../../apps/web/src/generated/protocol.ts";
+import type { Line } from "./line.ts";
+import { readPeople, readText, type Box, type Picture, type Read } from "./reading.ts";
 import {
   chordHertz,
   countCorners,
   drawClock,
   drawCorners,
+  drawScreen,
   fullTime,
   phrase,
   pretendDevices,
@@ -24,7 +33,7 @@ import {
   type Look,
   type Signal,
 } from "./signal.ts";
-import { desktopProgram, root, run, sleep, until, type Stack } from "./stack.ts";
+import { desktopProgram, sleep, until, type Stack } from "./stack.ts";
 
 const web = createRequire(new URL("../../apps/web/package.json", import.meta.url));
 export const { chromium } = web("@playwright/test") as typeof Playwright;
@@ -35,10 +44,14 @@ export const quiet = [
   "--mute-audio",
 ];
 
-/** What the desktop client sends. It has no camera. */
+/** What the desktop app says, without ever stopping. */
 export const desktopHertz = 440;
 
-export const roleNames = { host: "ホスト", co_host: "共同ホスト", invited: "招待メンバー", guest: "ゲスト" };
+/** What a picture shows of somebody: their camera or their screen. Its name ends with this in both clients. */
+export type Shows = "映像" | "画面";
+
+/** A clock that was read: when its picture was made, and how old that was. */
+export type Seen = { colour: Colour; made: number; ageMs: number };
 
 /** What somebody types to log in. */
 export type Login = { email: string; password: string };
@@ -89,7 +102,7 @@ export class WebPerson implements Signal {
       await browser.close();
     });
     const context = await browser.newContext({ baseURL: stack.origin, locale: "ja-JP" });
-    const inPage = { chordHertz, phrase, drawClock, drawCorners, readClocks, countCorners, loudnessOf, wordsOf };
+    const inPage = { chordHertz, phrase, drawClock, drawCorners, drawScreen, readClocks, countCorners, loudnessOf, wordsOf };
     const shared = Object.entries(inPage)
       .map(([name, body]) => `globalThis.${name} = ${body};`)
       .join("\n");
@@ -416,9 +429,15 @@ export class WebPerson implements Signal {
     }, tones);
   }
 
+  /** From the button in the dock. The browser asks nobody which screen that is. */
+  async share() {
+    await this.press("画面を共有");
+    await this.page.getByRole("button", { name: "共有を停止", exact: true }).waitFor();
+  }
+
   /** The clock in the video of somebody as it is shown now, and how old it is. Null without a video. */
-  async sees(name: string): Promise<{ colour: Colour; ageMs: number } | null> {
-    const video = this.page.getByLabel(`${name}の映像`, { exact: true });
+  async sees(name: string, what: Shows = "映像"): Promise<Seen | null> {
+    const video = this.page.getByLabel(`${name}の${what}`, { exact: true });
     if ((await video.count()) === 0) return null;
     const { clocks, now } = await video.evaluate((element) => {
       const video = element as HTMLVideoElement;
@@ -429,7 +448,9 @@ export class WebPerson implements Signal {
       return { clocks: readClocks(draw.getImageData(0, 0, width, height)), now: Date.now() };
     });
     const [[colour, value] = []] = Object.entries(clocks) as [Colour, number | null][];
-    return colour && value != null ? { colour, ageMs: now - fullTime(value, now) } : null;
+    if (!colour || value == null) return null;
+    const made = fullTime(value, now);
+    return { colour, made, ageMs: now - made };
   }
 
   perform(act: Act) {
@@ -449,7 +470,7 @@ export class WebPerson implements Signal {
    * clocks in it are if second 0 is `zeroMs` of the clock, how many corners of cameras there are, and the text.
    */
   async still(player: Playwright.Locator, second: number, zeroMs: number) {
-    const { png, clocks, ...seen } = await player.evaluate(async (video: HTMLVideoElement, second) => {
+    const { png, clocks, width, height, ...seen } = await player.evaluate(async (video: HTMLVideoElement, second) => {
       video.pause();
       const asked = performance.now();
       const shown = new Promise<number>((resolve) =>
@@ -463,7 +484,8 @@ export class WebPerson implements Signal {
       const draw = canvas.getContext("2d")!;
       draw.drawImage(video, 0, 0);
       const picture = draw.getImageData(0, 0, width, height);
-      return { at, tookMs, clocks: readClocks(picture), corners: countCorners(picture), png: canvas.toDataURL() };
+      const png = canvas.toDataURL();
+      return { at, tookMs, clocks: readClocks(picture), corners: countCorners(picture), png, width, height };
     }, second);
     const now = zeroMs + seen.at * 1000;
     const late: Partial<Record<Colour, number>> = {};
@@ -472,40 +494,68 @@ export class WebPerson implements Signal {
     }
     const path = join(this.folder, `${this.name}-${Math.round(second * 1000)}.png`);
     writeFileSync(path, png.slice(png.indexOf(",") + 1), "base64");
-    return { ...seen, late, text: (await readText(path)).map(({ text }) => text) };
+    const picture: Picture = { path, width, height };
+    const read: Read = { ...picture, words: await readText(picture) };
+    return { ...seen, late, read };
   }
 }
 
-/** From the left and from the top. */
-type Box = { x: number; y: number; width: number; height: number };
+/** Something in the window with an id. */
+type Part = {
+  label: string | null;
+  value: string | null;
+  bounds: Box;
+  visible: boolean;
+  disabled: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  /** The ids of what it stands in, and its own at the end. */
+  path: string[];
+};
 
 type DriverReply = {
   ok: boolean;
   error?: string;
-  elements?: { label: string | null; bounds: Box; disabled: boolean }[];
+  elements?: Part[];
+  windows?: { id: number; title: string }[];
   /** Of a screenshot, in pixels, and how many of them the window has for each of its own points. */
   width?: number;
   height?: number;
   scale?: number;
 };
 
+type Start = {
+  /** Without a link the app starts where somebody can log in. */
+  link?: string;
+  /** It enters at once, or asks and waits where a guest has to. Otherwise it stays on the page that asks for the name. */
+  join?: boolean;
+  colour?: Colour;
+  /** Its network, if that is to be cut. */
+  line?: Line;
+};
+
 export class DesktopPerson {
   readonly name: string;
+  readonly look: Look;
   readonly process: ChildProcess;
+  /** Where the app saves files without asking. */
+  readonly saved: string;
   private readonly stack: Stack;
   private readonly replies: Interface;
   private last: Promise<unknown> = Promise.resolve();
   private pictures = 0;
   private readonly log: string[] = [];
+  /** Reads the clocks. */
+  private eyes: Promise<Playwright.Page> | null = null;
 
-  /**
-   * With `join` it enters at once, or asks and waits where a guest has to. Otherwise it stays on the page that asks
-   * for the name.
-   */
-  constructor(stack: Stack, name: string, link: string, join: boolean) {
-    [this.stack, this.name] = [stack, name];
-    const options = ["--server", stack.api, "--name", name, "--audio", "synthetic", "--background"];
-    this.process = stack.spawn("desktop", desktopProgram, [link, ...options, ...(join ? ["--join"] : [])], {
+  constructor(stack: Stack, name: string, { link, join: enters, colour = "yellow", line }: Start = {}) {
+    [this.stack, this.name, this.look] = [stack, name, { hertz: desktopHertz, colour }];
+    this.saved = mkdtempSync(join(stack.folder, "saved-"));
+    const options = ["--server", line?.api ?? stack.api, "--background", "--save-to", this.saved];
+    options.push("--devices", "synthetic", "--colour", colour);
+    if (link) options.push(link, "--name", name);
+    if (enters) options.push("--join");
+    this.process = stack.spawn("desktop", desktopProgram, options, {
       env: { GPUI_KIT_DRIVER: "stdin", RUST_LOG: "warn,libwebrtc=off,clowdermeet_desktop=debug" },
     });
     stack.beforeStop(() => this.quit());
@@ -524,9 +574,21 @@ export class DesktopPerson {
     return answer;
   }
 
-  private async find(id: string) {
+  /** The same for a command that has to work. */
+  private async do(command: string): Promise<DriverReply> {
+    const reply = await this.ask(command);
+    if (!reply.ok) throw new Error(`${this.name}, ${command}: ${reply.error}`);
+    return reply;
+  }
+
+  async find(id: string): Promise<Part | null> {
     const { elements } = await this.ask(`find id:${id}`);
     return elements?.[0] ?? null;
+  }
+
+  /** Those with this name, whatever they are. */
+  async named(label: string): Promise<Part[]> {
+    return (await this.ask(`find label:"${label}"`)).elements ?? [];
   }
 
   /** What the element with this id says. Null if there is none. */
@@ -539,6 +601,22 @@ export class DesktopPerson {
     return (await this.label(id)) !== null;
   }
 
+  async waitFor(id: string, seconds?: number): Promise<Part> {
+    return until(`${this.name} to have ${id}`, () => this.find(id), seconds);
+  }
+
+  async waitUntilGone(id: string, seconds?: number) {
+    await until(`${this.name} to have no ${id} any more`, async () => !(await this.shows(id)), seconds);
+  }
+
+  /** Waits until the element with this id says this. */
+  async waitForWords(id: string, words: string, seconds?: number) {
+    let said: string | null = null;
+    await until(`${id} to say "${words}"`, async () => (said = await this.label(id)) === words, seconds).catch(
+      ({ message }) => assert.fail(`${this.name}: ${message}, but it says "${said}"`),
+    );
+  }
+
   /** What everybody in the room is told about the recording. Empty if there is none. */
   async notice(): Promise<string> {
     return [await this.label("recording-notice"), await this.label("video-lost")].filter(Boolean).join(" / ");
@@ -546,100 +624,115 @@ export class DesktopPerson {
 
   /** What there is to see of the recording without pointing at it. */
   async seesOfRecording(): Promise<string> {
-    return (await this.readIn("recording-notice")).map(({ text }) => text).join(" ");
+    return (await this.text("recording-notice")).join(" ");
   }
 
   /** What the person is told about the connection. Empty if all is well. */
   async connection(): Promise<string> {
-    return (await this.text()).find((line) => line.includes("接続")) ?? "";
+    if (await this.shows("returning-page")) return `${await this.label("title")} ${await this.label("page-text")}`;
+    return (await this.label("connection-notice")) ?? "";
   }
 
-  /** Writes what the window shows to a new file. The size is that of the window. */
-  private async picture(): Promise<{ path: string; width: number; height: number }> {
+  /** Writes what the window shows to a new file. `scale` is how many pixels it has for each point of the window. */
+  private async picture(): Promise<Picture & { scale: number }> {
     const path = join(this.stack.folder, `desktop-${this.process.pid}-${this.pictures++}.png`);
-    const { ok, error, width, height, scale } = await this.ask(`screenshot ${path}`);
-    if (!ok) throw new Error(error);
-    return { path, width: width! / scale!, height: height! / scale! };
+    const { width, height, scale } = await this.do(`screenshot ${path}`);
+    return { path, scale: scale!, width: width! / scale!, height: height! / scale! };
   }
 
-  /** All text in the window, as Apple's text recognition reads it, and where it is. */
-  private async read(): Promise<Line[]> {
-    const { path, width, height } = await this.picture();
-    const lines = await readText(path);
-    rmSync(path);
-    return lines.map((line) => ({
-      text: line.text,
-      x: line.x * width,
-      y: line.y * height,
-      width: line.width * width,
-      height: line.height * height,
-    }));
+  /** The text in the element with this id, or all text in the window, of which small words can be missing. */
+  async text(id?: string): Promise<string[]> {
+    if (id && !(await this.shows(id))) return [];
+    const piece = id ? (await this.inSight(id)).bounds : undefined;
+    const picture = await this.picture();
+    const words = await readText(picture, piece);
+    rmSync(picture.path);
+    return words.map(({ text }) => text);
   }
 
-  /** The text in the element with this id. */
-  private async readIn(id: string): Promise<Line[]> {
-    const element = await this.find(id);
-    if (!element) return [];
-    const { x, y, width, height } = element.bounds;
-    return (await this.read()).filter((line) => {
-      const [across, down] = [line.x + line.width / 2, line.y + line.height / 2];
-      return across > x && across < x + width && down > y && down < y + height;
-    });
-  }
-
-  /** All text in the window. */
-  async text(): Promise<string[]> {
-    return (await this.read()).map(({ text }) => text);
-  }
-
-  /** Name and role of everybody in the list of participants. */
-  async people(): Promise<Record<string, string>> {
-    // It is closed whenever somebody comes in.
+  private async peopleListed(): Promise<Part[]> {
+    // The panel is closed whenever somebody comes in, and it can have the recordings.
     if (!(await this.shows("panel"))) await this.press("people");
-    const lines = await this.readIn("panel");
-    const roles = lines.filter(({ text }) => Object.values(roleNames).includes(text));
+    else if (!(await this.shows("people-list"))) await this.press("people-tab");
+    return (await this.do("find role:ListItem within=people-list")).elements ?? [];
+  }
+
+  /** Name and role of everybody in the list of participants, as the app says them to those who do not see it. */
+  async people(): Promise<Record<string, string>> {
     return Object.fromEntries(
-      roles.map((role) => {
-        // Right above the role. The first letter of the name stands in a circle to the left.
-        const above = lines.filter((line) => line.y < role.y && Math.abs(line.x - role.x) < 10);
-        const name = above.toSorted((a, b) => b.y - a.y)[0]?.text ?? "";
-        return [name.replace(/[（(]あなた[）)]$/, ""), role.text];
+      (await this.peopleListed()).map(({ label }) => {
+        const [name, role] = label!.split("　") as [string, string];
+        return [name.replace("（あなた）", ""), role];
       }),
     );
   }
 
-  /** The clocks that can be read in the window: when the pictures were made, and how old they are. */
-  async clocks(): Promise<Partial<Record<Colour, { made: number; ageMs: number }>>> {
-    // Before the screenshot, which can take a second itself on a busy Mac.
-    const now = Date.now();
-    const { path, height } = await this.picture();
-    const png = `data:image/png;base64,${readFileSync(path).toString("base64")}`;
-    // Below the pictures is a button that is as red as one of the clocks.
-    const share = (await this.find("controls"))!.bounds.y / height;
-    const browser = await chromium.launch({ channel: "chromium", args: quiet });
-    try {
-      const page = await browser.newPage();
-      await page.addInitScript({ content: `globalThis.readClocks = ${readClocks};` });
-      await page.goto("data:text/html,");
-      const clocks = await page.evaluate(async ({ png, share }) => {
-        const picture = await createImageBitmap(await (await fetch(png)).blob());
-        const draw = new OffscreenCanvas(picture.width, picture.height).getContext("2d")!;
-        draw.drawImage(picture, 0, 0);
-        return readClocks(draw.getImageData(0, 0, picture.width, Math.floor(picture.height * share)));
-      }, { png, share });
-      return Object.fromEntries(
-        Object.entries(clocks).flatMap(([colour, value]) => {
-          if (value == null) return [];
-          const made = fullTime(value, now);
-          return [[colour, { made, ageMs: now - made }]];
-        }),
-      );
-    } finally {
-      await browser.close();
-    }
+  /** The same as it can be read in one picture of the window, which stays for whoever wants to compare. */
+  async peopleShown(): Promise<Record<string, string>> {
+    const lines = await this.peopleListed();
+    const panel = await this.inSight("panel");
+    return readPeople(await this.picture(), panel.bounds, lines.map(({ bounds }) => bounds));
   }
 
-  /** The tones heard from each person since `mark`, one entry a second. */
+  /** The clocks in a piece of the window. We see ourselves as in a mirror. */
+  private async clocksIn(piece: Box, isMirrored = false): Promise<Seen[]> {
+    // Before the screenshot, which can take a second itself on a busy Mac.
+    const now = Date.now();
+    const { path, scale } = await this.picture();
+    const png = `data:image/png;base64,${readFileSync(path).toString("base64")}`;
+    rmSync(path);
+    this.eyes ??= this.openEyes();
+    const clocks = await (await this.eyes).evaluate(async ({ png, scale, piece, isMirrored }) => {
+      const picture = await createImageBitmap(await (await fetch(png)).blob());
+      const [w, h] = [piece.width, piece.height].map((length) => Math.round(length * scale)) as [number, number];
+      const draw = new OffscreenCanvas(w, h).getContext("2d")!;
+      if (isMirrored) draw.setTransform(-1, 0, 0, 1, w, 0);
+      draw.drawImage(picture, -Math.round(piece.x * scale), -Math.round(piece.y * scale));
+      return readClocks(draw.getImageData(0, 0, w, h));
+    }, { png, scale, piece, isMirrored });
+    return Object.entries(clocks).flatMap(([colour, value]) => {
+      if (value == null) return [];
+      const made = fullTime(value, now);
+      return [{ colour: colour as Colour, made, ageMs: now - made }];
+    });
+  }
+
+  private async openEyes(): Promise<Playwright.Page> {
+    const browser = await chromium.launch({ channel: "chromium", args: quiet });
+    this.stack.beforeStop(() => browser.close());
+    const page = await browser.newPage();
+    await page.addInitScript({ content: `globalThis.readClocks = ${readClocks};` });
+    await page.goto("data:text/html,");
+    return page;
+  }
+
+  /** The clock in the picture of somebody, as the window shows it now. Null without a picture. */
+  async sees(name: string, what: Shows = "映像"): Promise<Seen | null> {
+    const ids = { 映像: "camera-", 画面: "screen-" };
+    // The small round pictures in the lists have the same name.
+    const picture = (await this.named(`${name}の${what}`)).find(({ path }) => path.at(-1)!.startsWith(ids[what]));
+    return picture ? this.clockIn(picture) : null;
+  }
+
+  /** The clock of the own camera, before the call and during it. */
+  async seesItself(): Promise<Seen | null> {
+    const names = ["preview", ...(await this.named(`${this.name}（あなた）の映像`)).map(({ path }) => path.at(-1)!)];
+    const id = names.find((id) => id === "preview" || id.startsWith("camera-"));
+    const picture = (await this.find("preview")) ?? (id ? await this.find(id) : null);
+    return picture ? this.clockIn(picture, true) : null;
+  }
+
+  /** The clocks of everybody whom the video shows that the player has now. */
+  async seesInPlayer(): Promise<Seen[]> {
+    return this.clocksIn((await this.inSight("player-picture")).bounds);
+  }
+
+  private async clockIn({ bounds }: Part, isMirrored?: boolean): Promise<Seen | null> {
+    const [seen] = await this.clocksIn(bounds, isMirrored);
+    return seen ?? null;
+  }
+
+  /** The tones heard from each person since `mark`, one entry a second. What a recording says is from "recording". */
   heard(mark = 0): Record<string, number[]> {
     const found: Record<string, number[]> = {};
     for (const line of this.log.slice(mark)) {
@@ -659,33 +752,84 @@ export class DesktopPerson {
     return this.log.slice(mark).filter((line) => pattern.test(line));
   }
 
-  /** Presses the button with this id. Returns when that was done. */
+  /** Presses what has this id, as soon as it is there and can be pressed. Returns when that was done. */
   async press(id: string): Promise<number> {
-    const { ok, error } = await this.ask(`click id:${id}`);
-    if (!ok) throw new Error(`${id}: ${error}`);
+    await until(`${this.name} to be able to press ${id}`, async () => !(await this.inSight(id)).disabled);
+    await this.do(`click id:${id}`);
     return Date.now();
   }
 
-  /** The same for a button that is not there yet, or cannot be pressed yet. */
-  async pressOnce(id: string) {
-    await until(`${this.name} to have the button ${id}`, async () => {
-      const { elements } = await this.ask(`find id:${id}`);
-      return elements?.[0] && !elements[0].disabled;
+  /** Scrolls the page until the middle of the element can be seen. */
+  private inSight(id: string): Promise<Part> {
+    return until(`${this.name} to have ${id} in sight`, async () => {
+      const element = await this.find(id);
+      return element && (await this.isInSight(element)) && element;
     });
-    await this.press(id);
+  }
+
+  /** Scrolls towards it if it is not. */
+  private async isInSight({ visible, path, bounds: { x, y, width, height } }: Part): Promise<boolean> {
+    const window = await this.size();
+    const [across, down] = [x + width / 2, y + height / 2];
+    if (visible && across > 0 && across < window.width && down > 0 && down < window.height) return true;
+    // The panel beside the call scrolls by itself, and otherwise the whole page does.
+    const around = path.includes("panel") ? (await this.find("panel"))!.bounds : { x: 0, y: 0, ...window };
+    const [middle, half] = [around.x + around.width / 2, around.y + around.height / 2];
+    await this.do(`scroll ${middle} ${half} 0 ${Math.round(half - down)} pixel`);
+    return false;
+  }
+
+  /** Of the window. */
+  private async size(): Promise<{ width: number; height: number }> {
+    const { windows } = (await this.do("windows")) as unknown as {
+      windows: { width: number; height: number; target?: boolean }[];
+    };
+    return windows.find(({ target }) => target) ?? windows[0]!;
+  }
+
+  /** Moves the pointer there. */
+  async pointAt(id: string) {
+    await this.do(`move id:${id}`);
+  }
+
+  /** All windows of the app, the first one first. */
+  async windows(): Promise<{ id: number; title: string }[]> {
+    return (await this.do("windows")).windows!;
+  }
+
+  /** From now on everything is done in this window. */
+  async goTo({ id }: { id: number }) {
+    await this.do(`target ${id}`);
+  }
+
+  async key(...keys: string[]) {
+    await this.do(`key ${keys.join(" ")}`);
   }
 
   /** Puts this into the field that has the focus, in place of what is there. */
   async type(text: string) {
-    for (const command of ["key secondary-a", `type ${text}`]) {
-      const { ok, error } = await this.ask(command);
-      if (!ok) throw new Error(`${command}: ${error}`);
-    }
+    await this.key("secondary-a");
+    await this.do(`type "${text}"`);
+  }
+
+  /** The same for the field with this id. */
+  async fill(id: string, text: string) {
+    await this.press(id);
+    await this.type(text);
   }
 
   /** What the app has written about this since `mark`. With --background it opens no browser and copies nothing. */
-  private told(what: "login page" | "copied", mark: number): Promise<string> {
-    return until(`${this.name} to tell the ${what}`, () => this.lines(new RegExp(`^${what}: `), mark)[0]?.split(": ")[1]);
+  private told(what: "login page" | "copied" | "saved", mark: number, seconds?: number): Promise<string> {
+    const told = () => this.lines(new RegExp(`^${what}: `), mark)[0]?.split(": ")[1];
+    return until(`${this.name} to tell the ${what}`, told, seconds);
+  }
+
+  /** On the page or in the dialog for it. */
+  async logInWith({ email, password }: Login) {
+    await this.fill("email", email);
+    // These fields are called what stands above them.
+    await this.fill("パスワード", password);
+    await this.press("log-in");
   }
 
   /** With the account of whoever is logged in in this browser, before the call or during it. */
@@ -694,9 +838,10 @@ export class DesktopPerson {
     if (await this.shows("leave")) {
       await this.press("more");
       await this.press("more-login");
-    } else {
+    } else if (!(await this.shows("login-browser"))) {
       await this.press("login");
     }
+    await this.press("login-browser");
     const tab = await page.context().newPage();
     await tab.goto(await this.told("login page", mark));
     await tab.getByRole("button", { name: "許可する", exact: true }).click();
@@ -705,11 +850,48 @@ export class DesktopPerson {
     await tab.close();
   }
 
+  /** From the menu of the account, which every page has. */
+  async chooseInAccount(what: "settings" | "accounts" | "logout") {
+    await this.press("account");
+    await this.press(what);
+  }
+
   /** The link that a button copies. */
   async copy(id: string): Promise<string> {
     const mark = this.mark();
-    await this.pressOnce(id);
+    await this.press(id);
     return this.told("copied", mark);
+  }
+
+  /** Switches the camera on during a call. */
+  async showCamera() {
+    await this.press("camera-on");
+    await this.waitFor("camera-off");
+  }
+
+  /** The file is in `saved` then. Returns where. */
+  async save(recording: string, file: string, seconds = 60): Promise<string> {
+    const mark = this.mark();
+    await this.press(`save-${recording}-${file}`);
+    return this.told("saved", mark, seconds);
+  }
+
+  /** The second at which the player is, and how long the file is. */
+  async playsAt(): Promise<{ at: number; end: number }> {
+    const { value } = await this.waitFor("player-line");
+    const [at, end] = value!.split("/").map((time) =>
+      time.trim().split(":").reduce((sum, part) => 60 * sum + Number(part), 0),
+    );
+    return { at: at!, end: end! };
+  }
+
+  /** Presses the line of the player at this second. */
+  async goToSecond(second: number) {
+    const { x, y, width, height } = (await this.inSight("player-line")).bounds;
+    const { end } = await this.playsAt();
+    // It is 15 points wide and never leaves the line.
+    await this.do(`click ${x + 7.5 + ((width - 15) * second) / end} ${y + height / 2}`);
+    await until(`the player to be at ${second} s`, async () => Math.abs((await this.playsAt()).at - second) <= 1, 5);
   }
 
   async quit() {
@@ -718,30 +900,4 @@ export class DesktopPerson {
     this.process.stdin!.end();
     await Promise.race([gone, sleep(5000)]);
   }
-}
-
-type Line = Box & { text: string };
-
-/** The places are shares of the picture. */
-async function readText(picture: string): Promise<Line[]> {
-  const { stdout } = await run(await textReader(), [picture]);
-  return stdout
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => {
-      const [x, y, width, height, text] = line.split("\t") as [string, string, string, string, string];
-      return { x: Number(x), y: Number(y), width: Number(width), height: Number(height), text };
-    });
-}
-
-/** Builds the small text recognition program once. */
-async function textReader(): Promise<string> {
-  const source = join(root, "e2e/lib/read-text.swift");
-  const program = join(root, "target/e2e/read-text");
-  if (!existsSync(program) || statSync(program).mtimeMs < statSync(source).mtimeMs) {
-    mkdirSync(join(root, "target/e2e"), { recursive: true });
-    const env = { ...process.env, DEVELOPER_DIR: "/Library/Developer/CommandLineTools" };
-    await run("swiftc", ["-O", source, "-o", program], { env });
-  }
-  return program;
 }

@@ -1,14 +1,18 @@
 //! Another participant made of test signals, to try the desktop client or the web client without
-//! a second person. Sends a tone and moving colour bars, and reports which tone it hears.
+//! a second person. Sends a tone, a camera and a screen with a clock in each, and reports which tone it hears.
 //!
 //!     cargo run -p clowdermeet-desktop --example synthetic_peer -- INVITE_LINK \
-//!         [--server URL] [--codec h264|vp8] [--hertz 1000] [--seconds 30]
+//!         [--server URL] [--codec h264|vp8] [--colour red|blue|green|yellow] [--screen on|off] \
+//!         [--hertz 1000] [--seconds 30]
 
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clowdermeet_desktop::api::Api;
-use clowdermeet_desktop::call::synthetic::{SAMPLE_RATE, STEP, Tone, strongest_tone};
+use clowdermeet_desktop::call::synthetic::{
+    SAMPLE_RATE, STEP, SyntheticScreen, Tone, strongest_tone,
+};
+use clowdermeet_desktop::call::{Colour, DeviceId, Equipment, camera, screen};
 use clowdermeet_protocol::InviteToken;
 use futures_util::StreamExt as _;
 use livekit::options::{TrackPublishOptions, VideoCodec, VideoEncoding};
@@ -16,19 +20,18 @@ use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
+use livekit::webrtc::rtp_parameters::DegradationPreference;
 use livekit::webrtc::stats::RtcStats;
-use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+use livekit::webrtc::video_frame::{VideoFrame, VideoRotation};
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
-
-const WIDTH: usize = 1280;
-const HEIGHT: usize = 720;
-const FRAMES_PER_SECOND: u32 = 30;
 
 struct Options {
     invite: InviteToken,
     server: String,
     codec: VideoCodec,
+    colour: Colour,
+    screen: bool,
     hertz: u32,
     seconds: u64,
 }
@@ -41,6 +44,8 @@ impl Options {
             invite: InviteToken::from_link(&link).context("not an invite link")?,
             server: "http://127.0.0.1:8787".into(),
             codec: VideoCodec::H264,
+            colour: Colour::Blue,
+            screen: true,
             hertz: 1000,
             seconds: 30,
         };
@@ -52,6 +57,12 @@ impl Options {
                 ("--server", _) => options.server = value,
                 ("--codec", "h264") => options.codec = VideoCodec::H264,
                 ("--codec", "vp8") => options.codec = VideoCodec::VP8,
+                ("--colour", "red") => options.colour = Colour::Red,
+                ("--colour", "blue") => options.colour = Colour::Blue,
+                ("--colour", "green") => options.colour = Colour::Green,
+                ("--colour", "yellow") => options.colour = Colour::Yellow,
+                ("--screen", "on") => options.screen = true,
+                ("--screen", "off") => options.screen = false,
                 ("--hertz", _) => options.hertz = value.parse()?,
                 ("--seconds", _) => options.seconds = value.parse()?,
                 _ => bail!("unknown option {name} {value}"),
@@ -86,27 +97,26 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     tokio::spawn(speak(voice, options.hertz));
 
-    let resolution = VideoResolution {
-        width: WIDTH as u32,
-        height: HEIGHT as u32,
-    };
-    let camera = NativeVideoSource::new(resolution, false);
-    let video = LocalVideoTrack::create_video_track("bars", RtcVideoSource::Native(camera.clone()));
-    let settings = TrackPublishOptions {
-        source: TrackSource::Camera,
-        video_codec: options.codec,
-        // One layer, so that the other side always gets the full size.
-        simulcast: false,
-        video_encoding: Some(VideoEncoding {
-            max_bitrate: 4_000_000,
-            max_framerate: FRAMES_PER_SECOND.into(),
-        }),
-        ..Default::default()
-    };
-    room.local_participant()
-        .publish_track(LocalTrack::Video(video.clone()), settings)
-        .await?;
-    tokio::spawn(film(camera));
+    let equipment = Equipment::Synthetic(options.colour);
+    let mut shown = Vec::new();
+    let (track, pictures) = show(&room, &options, TrackSource::Camera, camera::SIZE).await?;
+    shown.push(("camera", track));
+    let take = Box::new(move |picture| {
+        pictures.capture_frame(&camera::for_the_others(&picture));
+    });
+    // Both draw their pictures until they are dropped.
+    let _camera = camera::open(equipment, &DeviceId::OfTheSystem, take);
+    let mut _screen = None;
+    if options.screen {
+        let (width, height) = SyntheticScreen::SIZE;
+        let size = (width as u32, height as u32);
+        let (track, pictures) = show(&room, &options, TrackSource::Screenshare, size).await?;
+        shown.push(("screen", track));
+        let take = Box::new(move |picture| {
+            pictures.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, picture));
+        });
+        _screen = Some(screen::open(equipment, take));
+    }
 
     let mut report = tokio::time::interval(Duration::from_secs(5));
     let end = tokio::time::sleep(Duration::from_secs(options.seconds));
@@ -114,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
     loop {
         tokio::select! {
             () = &mut end => break,
-            _ = report.tick() => print_sent(&video).await,
+            _ = report.tick() => print_sent(&shown).await,
             event = events.recv() => match event {
                 Some(RoomEvent::TrackSubscribed {
                     track: RemoteTrack::Audio(track),
@@ -148,16 +158,51 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn print_sent(video: &LocalVideoTrack) {
-    for stat in video.get_stats().await.unwrap_or_default() {
-        if let RtcStats::OutboundRtp(stat) = stat {
-            println!(
-                "sent {} pictures of {}x{} in total, encoder {}",
-                stat.outbound.frames_sent,
-                stat.outbound.frame_width,
-                stat.outbound.frame_height,
-                stat.outbound.encoder_implementation,
-            );
+/// Sends pictures in one size, so that the other side always gets the full one.
+async fn show(
+    room: &Room,
+    options: &Options,
+    source: TrackSource,
+    (width, height): (u32, u32),
+) -> anyhow::Result<(LocalVideoTrack, NativeVideoSource)> {
+    let is_screen = source == TrackSource::Screenshare;
+    let pictures = NativeVideoSource::new(VideoResolution { width, height }, is_screen);
+    let native = RtcVideoSource::Native(pictures.clone());
+    let track = LocalVideoTrack::create_video_track("clock", native);
+    let a_second = match is_screen {
+        true => screen::PICTURES_A_SECOND,
+        false => camera::PICTURES_A_SECOND,
+    };
+    let settings = TrackPublishOptions {
+        source,
+        video_codec: options.codec,
+        simulcast: false,
+        // On a slow way there are fewer pictures instead of smaller ones.
+        degradation_preference: Some(DegradationPreference::MaintainResolution),
+        video_encoding: Some(VideoEncoding {
+            max_bitrate: 4_000_000,
+            max_framerate: a_second.into(),
+        }),
+        ..Default::default()
+    };
+    room.local_participant()
+        .publish_track(LocalTrack::Video(track.clone()), settings)
+        .await?;
+    Ok((track, pictures))
+}
+
+async fn print_sent(shown: &[(&str, LocalVideoTrack)]) {
+    for (what, track) in shown {
+        for stat in track.get_stats().await.unwrap_or_default() {
+            if let RtcStats::OutboundRtp(stat) = stat {
+                println!(
+                    "sent {} pictures of the {what} with {}x{} in total, encoder {}",
+                    stat.outbound.frames_sent,
+                    stat.outbound.frame_width,
+                    stat.outbound.frame_height,
+                    stat.outbound.encoder_implementation,
+                );
+            }
         }
     }
 }
@@ -189,58 +234,6 @@ async fn listen(name: String, track: RemoteAudioTrack) {
                 heard.hertz, heard.amplitude
             );
             second.clear();
-        }
-    }
-}
-
-/// Eight colour bars that stand still, so that colours can be checked, and below them a pattern
-/// that moves in every picture, so that a repeated or missing picture can be seen.
-async fn film(camera: NativeVideoSource) {
-    let mut clock = tokio::time::interval(Duration::from_secs(1) / FRAMES_PER_SECOND);
-    let mut number = 0;
-    loop {
-        clock.tick().await;
-        let mut buffer = I420Buffer::new(WIDTH as u32, HEIGHT as u32);
-        paint(&mut buffer, number);
-        camera.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
-        number += 1;
-    }
-}
-
-/// White, yellow, cyan, green, magenta, red, blue and black in limited range BT.601.
-const BARS: [(u8, u8, u8); 8] = [
-    (235, 128, 128),
-    (210, 16, 146),
-    (170, 166, 16),
-    (145, 54, 34),
-    (106, 202, 222),
-    (81, 90, 240),
-    (41, 240, 110),
-    (16, 128, 128),
-];
-
-fn paint(buffer: &mut I420Buffer, number: usize) {
-    let (y_stride, u_stride, v_stride) = buffer.strides();
-    let (y, u, v) = buffer.data_mut();
-    let bar = |x: usize, width: usize| BARS[x * BARS.len() / width];
-    for (row, line) in y.chunks_mut(y_stride as usize).enumerate() {
-        for (x, luma) in line.iter_mut().take(WIDTH).enumerate() {
-            *luma = match row < HEIGHT / 2 {
-                true => bar(x, WIDTH).0,
-                false => 16 + ((x + row + number * 8) % 220) as u8,
-            };
-        }
-    }
-    for (plane, stride, channel) in [(u, u_stride, 1), (v, v_stride, 2)] {
-        for (row, line) in plane.chunks_mut(stride as usize).enumerate() {
-            for (x, chroma) in line.iter_mut().take(WIDTH / 2).enumerate() {
-                let (_, u, v) = bar(x, WIDTH / 2);
-                *chroma = match row < HEIGHT / 4 {
-                    true if channel == 1 => u,
-                    true => v,
-                    false => 128,
-                };
-            }
         }
     }
 }

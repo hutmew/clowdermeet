@@ -3,6 +3,7 @@
 //!
 //! There is one look, and it is dark. Whatever is drawn takes its values from here.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Background, BoxShadow, Div, Font, FontFallbacks, FontWeight, Global, Pixels, Rgba, Size,
-    Window, div, linear_color_stop, linear_gradient, px,
+    Window, WindowId, div, linear_color_stop, linear_gradient, px,
 };
 
 use super::backdrop;
@@ -227,17 +228,19 @@ pub fn quick() -> Transition {
 /// How long the toast stays.
 pub const TOAST_TIME: Duration = Duration::from_millis(2400);
 
-/// The strip that the window's own buttons stand on. It is not part of the page.
-#[derive(Clone, Copy, Default)]
-pub struct TitleStrip(pub Pixels);
+/// How high the strip is that the buttons of a window stand on. It is not part of the page. A window that fills the screen
+/// has none.
+#[derive(Default)]
+pub struct TitleStrips(pub HashMap<WindowId, Pixels>);
 
-impl Global for TitleStrip {}
+impl Global for TitleStrips {}
 
 /// What the breakpoints and shares of the design refer to.
 pub fn page_size(window: &Window, cx: &App) -> Size<Pixels> {
-    let strip = cx.try_global::<TitleStrip>().copied().unwrap_or_default();
+    let strips = cx.try_global::<TitleStrips>();
+    let strip = strips.and_then(|strips| strips.0.get(&window.window_handle().window_id()));
     let mut size = window.viewport_size();
-    size.height -= strip.0;
+    size.height -= strip.copied().unwrap_or_default();
     size
 }
 

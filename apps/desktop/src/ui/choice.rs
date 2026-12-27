@@ -233,7 +233,7 @@ impl RenderOnce for Tick {
             .border_color(line)
             .bg(face)
             .when(self.on, |square| {
-                square.child(Icon::Check.view(px(13.), theme::INK))
+                square.child(Icon::Ticked.view(px(13.), theme::INK))
             })
             .when(has_ring, |square| square.child(focus_ring(px(4.))));
         let change = self.change;

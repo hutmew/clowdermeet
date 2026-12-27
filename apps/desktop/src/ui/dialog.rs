@@ -39,6 +39,11 @@ impl Opened {
         self
     }
 
+    /// Takes the keyboard again, after something in the dialog that had it has gone away.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
+    }
+
     /// Gives the keyboard back. Call it when the dialog goes away.
     pub fn close(self, window: &mut Window, cx: &mut App) {
         if let Some(before) = self.before {
@@ -227,7 +232,11 @@ pub fn problem_in(text: SharedString) -> impl IntoElement {
 
 /// A button at the foot, which shares the width with the others there.
 pub fn wide(button: Button) -> Button {
-    button.flex_1().min_h(px(46.)).px(px(12.))
+    button
+        .flex_1()
+        .min_h(px(46.))
+        .px(px(12.))
+        .text_size(px(14.))
 }
 
 const HEADING: Type = Type::new(18., 700., 1.45);

@@ -47,7 +47,8 @@ export function Dock({ room, moreButton, peopleButton, microphoneButton, cameraB
           button={cameraButton}
           icon={cameraOn ? "cam" : "nocam"}
           label={cameraOn ? "カメラを切る" : "カメラを入れる"}
-          off={!cameraOn}
+          // The same for somebody whose camera is still opening, and whom nobody sees.
+          off={!me.camera}
           onPress={() => actions.setCamera(!cameraOn)}
           menu={{ name: "camera", icon: "cam", title: "カメラ", field: devices.camera }}
           onPick={(id) => actions.pickDevice("videoinput", id)}

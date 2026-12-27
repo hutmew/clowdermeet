@@ -9,9 +9,22 @@ use gpui_kit::{
     Rgba, SharedString, div, ease_in_out, px,
 };
 
+use super::button::{Button, Skin};
 use super::icon::{self, Icon};
 use super::text::spaced;
 use super::theme::{self, Type, Typed as _};
+use super::words;
+
+/// The way to the first page, on every page. `shown` is `brand`, or its mark alone.
+pub fn home(shown: impl IntoElement) -> Button {
+    Button::new("brand", words::TO_HOME, PLAIN).child(shown)
+}
+
+/// Looks as if it were no button.
+const PLAIN: Skin = Skin {
+    face_hover: theme::CLEAR,
+    ..Skin::BARE
+};
 
 /// The mark and the name. `mark` is the size of the one, `words` of the other.
 pub fn brand(mark: Pixels, words: f32) -> Div {

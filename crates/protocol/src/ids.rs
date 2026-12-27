@@ -74,6 +74,12 @@ secret!(
     LoginToken
 );
 secret!(
+    /// By this the server knows that an account has logged in on this computer before, so that wrong passwords
+    /// from elsewhere do not hold it up. It gives no right. The desktop app has it from its first login on and
+    /// keeps it when it logs out, as a browser keeps its cookie for this.
+    DeviceMark
+);
+secret!(
     /// As it was typed. The server brings different spellings of the same characters into one form.
     Password
 );
@@ -95,6 +101,16 @@ secret!(
     /// Made by the desktop app for one attempt to log in. Until the end only its hash leaves the app.
     AppLoginVerifier
 );
+
+impl Drop for Password {
+    /// Memory that is free again is not cleared by itself. This reaches only this copy.
+    fn drop(&mut self) {
+        let mut text = std::mem::take(&mut self.0).into_bytes();
+        text.fill(0);
+        // Nobody reads the zeros, so the compiler could leave them out otherwise.
+        std::hint::black_box(&text);
+    }
+}
 
 impl InviteToken {
     /// Accepts what people paste: a whole invite link or only the token. Everything that cannot be a token is

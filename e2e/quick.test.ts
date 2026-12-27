@@ -2,12 +2,12 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { isDeepStrictEqual } from "node:util";
 import type { EntryRequestList, MeetingList, RecordedVideo } from "../apps/web/src/generated/protocol.ts";
 import type { Cable } from "./lib/cable.ts";
 import { round, say, talkIsRight, videoIsRight } from "./lib/finished.ts";
 import {
   allAreTold,
+  allSee,
   askServer,
   createMeeting,
   Files,
@@ -21,7 +21,8 @@ import {
   recordings,
   tones,
 } from "./lib/meeting.ts";
-import { DesktopPerson, desktopHertz, newLogin, roleNames, WebPerson } from "./lib/people.ts";
+import { DesktopPerson, desktopHertz, newLogin, WebPerson } from "./lib/people.ts";
+import { roleNames, showsName } from "./lib/reading.ts";
 import { chordHertz, type Colour } from "./lib/signal.ts";
 import { stepMs, type Sound } from "./lib/sound.ts";
 import { sleep, Stack, until } from "./lib/stack.ts";
@@ -74,14 +75,20 @@ describe("a meeting with the real clients", () => {
   });
 
   it("everybody sees the video of the others", async () => {
-    for (const [person, other, colour] of [[host, "相方", "blue"], [coHost, "司会", "red"]] as const) {
+    for (const [person, other, colour] of [
+      [host, "相方", "blue"],
+      [host, "机上", "yellow"],
+      [coHost, "司会", "red"],
+      [coHost, "机上", "yellow"],
+      [desktop, "司会", "red"],
+      [desktop, "相方", "blue"],
+    ] as const) {
       const first = await until(`${person.name} to see ${other}`, () => person.sees(other));
       await sleep(1000);
       const second = await until(`${person.name} to go on seeing ${other}`, () => person.sees(other));
       assert.deepEqual([first.colour, second.colour], [colour, colour]);
       say(`${person.name} sees ${other} ${second.ageMs} ms late`);
       assert.ok(second.ageMs < 1000, "the video moves on");
-      assert.equal(await person.page.getByLabel("机上の映像").count(), 0, "the desktop has no camera");
     }
     // Decoded pictures of each video in 5 s.
     const mark = desktop.mark();
@@ -90,18 +97,11 @@ describe("a meeting with the real clients", () => {
       return new Set(lines.map((line) => /track=(\S+)/.exec(line)?.[1])).size === 2 && lines;
     });
     for (const line of reports) assert.ok(Number(/decoded: (\d+)/.exec(line)?.[1]) > 50, line);
-    const [early, late] = [await desktop.clocks(), await desktop.clocks()];
-    for (const clocks of [early, late]) assert.deepEqual(Object.keys(clocks).toSorted(), ["blue", "red"]);
-    for (const colour of ["blue", "red"] as const) {
-      const [first, second] = [early[colour]!, late[colour]!];
-      say(`the desktop shows ${colour} ${second.ageMs} ms late, ${second.made - first.made} ms after the first time`);
-      assert.ok(second.made > first.made && second.ageMs < 1000, "the video moves on");
-    }
   });
 
   it("everybody sees the right roles, though all have come through the same link", async () => {
-    for (const person of [host, coHost]) assert.deepEqual(await person.people(), roles);
-    assert.deepEqual(await desktop.people(), roles);
+    for (const person of [host, coHost, desktop]) assert.deepEqual(await person.people(), roles);
+    assert.deepEqual(await desktop.peopleShown(), roles);
   });
 
   it("the address bar does not show the link, with which strangers could come in or ask to", () => {
@@ -121,7 +121,7 @@ describe("a meeting with the real clients", () => {
   const first = {} as Times;
 
   it("the co-host records audio, and everybody is told, also who has not joined yet", async () => {
-    const outside = new DesktopPerson(stack, "廊下", link, false);
+    const outside = new DesktopPerson(stack, "廊下", { link });
     await until("the desktop client to know the link", async () => {
       const text = (await outside.text()).join(" ");
       return text.includes("通し確認") && text.includes("ゲスト");
@@ -131,7 +131,9 @@ describe("a meeting with the real clients", () => {
 
     await coHost.record("音声のみ");
     await allAreTold([host, coHost, desktop], notices.audio);
-    for (const person of [host, coHost, desktop]) assert.match(await person.seesOfRecording(), /録音中/, person.name);
+    for (const person of [host, coHost, desktop]) {
+      await until(`${person.name} to see it`, async () => /録音中/.test(await person.seesOfRecording()));
+    }
     await until("a warning for who has not joined yet", async () =>
       (await late.warning()).startsWith("この会議は録画中です。"),
     );
@@ -177,7 +179,9 @@ describe("a meeting with the real clients", () => {
     await coHost.record("映像も録画する");
     await allAreTold([host, coHost, late, desktop], notices.video);
     first.videoTold = Date.now();
-    for (const person of [host, late, desktop]) assert.match(await person.seesOfRecording(), /録画中/, person.name);
+    for (const person of [host, late, desktop]) {
+      await until(`${person.name} to see it`, async () => /録画中/.test(await person.seesOfRecording()));
+    }
     await sleep(9000);
     // Without a pause, so that the last moment can be heard.
     await late.perform("music");
@@ -306,6 +310,7 @@ describe("a meeting with the real clients", () => {
       { person: coHost, to: files.at(times.reloaded) },
       { person: coHost, from: reload[1] + 2, to: files.at(times.cut) },
       { person: coHost, from: cut[1] + 2, to: files.at(times.closed) },
+      { person: desktop, to: files.at(times.desktopLeft) },
     ]);
   });
 
@@ -328,15 +333,18 @@ describe("a meeting with the real clients", () => {
     const zero = (await filesOf(1)).manifest.videos[0]!.started_at;
     const length = await player.evaluate((video: HTMLVideoElement) => video.duration);
     for (const target of [length - 1, 3, length / 2]) {
-      const { at, late, corners, text } = await host.still(player, target, zero);
-      say(`at ${round(target)} s the player shows ${round(at)} s, ${JSON.stringify(late)} ms late, and reads: ${text.join(" ")}`);
-      assert.deepEqual(Object.keys(late).toSorted(), ["blue", "red"]);
+      const { at, late, corners, read } = await host.still(player, target, zero);
+      const text = read.words.map(({ text }) => text).join(" ");
+      say(`at ${round(target)} s the player shows ${round(at)} s, ${JSON.stringify(late)} ms late, and reads: ${text}`);
+      assert.deepEqual(Object.keys(late).toSorted(), ["blue", "red", "yellow"]);
       assert.ok(Math.abs(at - target) < 0.1 && Object.values(late).every((ms) => Math.abs(ms) < 150), "the right picture");
-      assert.equal(corners, 8, "both cameras are shown whole");
-      // The desktop client has no camera.
-      // Text recognition sometimes finds a comma beside a name.
-      const missing = ["司会", "相方", "机上"].filter((name) => !text.some((line) => line.includes(name)));
-      assert.deepEqual(missing, [], "names that are not shown");
+      assert.equal(corners, 12, "all three cameras are shown whole");
+      const before = async function* () {
+        for (const earlier of [0.5, 1, 1.5]) yield (await host.still(player, target - earlier, zero)).read;
+      };
+      for (const name of ["司会", "相方", "机上"]) {
+        assert.ok(await showsName(name, read, before), `${name} is not shown at ${round(target)} s: ${text}`);
+      }
       await player.evaluate((video: HTMLVideoElement) => video.play());
       await until("the video to go on", async () => (await position()) > Math.min(target + 0.5, length - 0.1));
     }
@@ -346,7 +354,7 @@ describe("a meeting with the real clients", () => {
   it("the desktop client is told too when it comes in during a recording", async () => {
     await host.record("音声のみ");
     await allAreTold([host], notices.audio);
-    const latecomer = new DesktopPerson(stack, "廊下", link, true);
+    const latecomer = new DesktopPerson(stack, "廊下", { link, join: true });
     await until("the desktop client to be in the room", () => latecomer.shows("leave"));
     await allAreTold([latecomer], notices.audio);
     await latecomer.quit();
@@ -434,8 +442,9 @@ describe("who comes in, and who may do what, during a recording", () => {
 
   before(async () => {
     await stranger.leave();
-    desktop = new DesktopPerson(stack, "机上", link, true);
-    await until("the desktop client to be in the room", () => desktop.shows("leave"));
+    desktop = new DesktopPerson(stack, "机上", { link, join: true });
+    await desktop.waitFor("leave");
+    await desktop.showCamera();
     await host.record("音声のみ");
     await allAreTold([host, coHost, late, desktop], notices.audio);
     await sleep(4000);
@@ -444,11 +453,14 @@ describe("who comes in, and who may do what, during a recording", () => {
   it("the co-host takes the desktop out: it stays outside, and has to ask to come back", async () => {
     // The question also offers that guests have to ask from now on, and that is ticked.
     times.removed = await coHost.takeOut("机上");
-    const why = await until("the desktop to be told", () => desktop.label("ending"), 5);
-    assert.match(why, /^会議から退出させられました。ホストか共同ホストの操作によるか/);
+    await until("the desktop to be told", () => desktop.shows("ended-page"), 5);
+    assert.equal(await desktop.label("title"), "会議から退出させられました");
+    assert.match((await desktop.label("page-text"))!, /^ホストか共同ホストの操作によるか/);
     await until("the others to see it", async () => !("机上" in (await host.people())), 5);
-    await until("the desktop to know that it has to ask", () => desktop.shows("ask"));
     await sleep(3000);
+    assert.equal(await desktop.shows("ended-page"), true, "it does not come back by itself");
+    await desktop.press("join-again");
+    await until("the desktop to know that it has to ask", () => desktop.shows("ask"));
     assert.deepEqual([await desktop.shows("leave"), await desktop.shows("join")], [false, false]);
 
     await desktop.press("ask");
@@ -456,7 +468,7 @@ describe("who comes in, and who may do what, during a recording", () => {
     // Whoever has asked did not know that it is recorded.
     await until("the desktop to be warned", () => desktop.shows("recording-warning"));
     assert.equal("机上" in (await host.people()), false);
-    await desktop.pressOnce("join");
+    await desktop.press("join");
     await until("the desktop client to be in the room", () => desktop.shows("leave"));
     times.back = Date.now();
     await allAreTold([desktop], notices.audio);
@@ -561,15 +573,17 @@ describe("a meeting that somebody makes in the app", () => {
     await invited.page.context().close();
     await Promise.all([host, coHost, late].map((person) => person.leave()));
     await desktop.press("leave");
+    // The page after the call.
+    await desktop.press("home");
   });
 
   it("the app shows the dashboard, makes the meeting and copies its link", async () => {
     // They have logged in during the call.
     await until("the dashboard", () => desktop.shows("home-page"));
-    await desktop.pressOnce("new-meeting");
+    await desktop.press("new-meeting");
     await until("the page for creating", () => desktop.shows("meeting-title"));
     await desktop.type("アプリから");
-    await desktop.pressOnce("create");
+    await desktop.press("create");
     await until("the page of the meeting", () => desktop.shows("meeting-page"));
     ownLink = await desktop.copy("copy-link");
     // The browser of the same person has it in the list too.
@@ -577,8 +591,8 @@ describe("a meeting that somebody makes in the app", () => {
     const [newest] = list.meetings;
     assert.deepEqual([newest!.title, newest!.url, newest!.role], ["アプリから", ownLink, "host"]);
     ownRoom = newest!.room_id;
-    await desktop.pressOnce(`join-${ownRoom}`);
-    await desktop.pressOnce("join");
+    await desktop.press(`join-${ownRoom}`);
+    await desktop.press("join");
     await until("the desktop client to be in the room", () => desktop.shows("leave"));
     assert.equal(await desktop.label("own-role"), roleNames.host);
   });
@@ -590,7 +604,7 @@ describe("a meeting that somebody makes in the app", () => {
     const { requests } = (await answer.json()) as EntryRequestList;
     assert.deepEqual(requests.map(({ display_name, account_name }) => [display_name, account_name]), [["遅刻", null]]);
     await desktop.press("show-requests");
-    await desktop.pressOnce(`let-in-${requests[0]!.id}`);
+    await desktop.press(`let-in-${requests[0]!.id}`);
     await late.isInside();
     // The app has filled in the name of the account.
     await allSee({ 相方: roleNames.host, 遅刻: roleNames.guest }, [late, desktop]);
@@ -601,6 +615,7 @@ describe("a meeting that somebody makes in the app", () => {
 
     await late.leave();
     await desktop.press("leave");
+    await desktop.press("home");
     await until("the dashboard", () => desktop.shows("home-page"));
   });
 });
@@ -684,17 +699,6 @@ describe("somebody uses it for the first time", () => {
   });
 });
 
-/** Waits until each of them sees exactly these people with these roles. */
-async function allSee(roles: Record<string, string>, people: (WebPerson | DesktopPerson)[]) {
-  for (const person of people) {
-    let seen = {};
-    const right = async () => isDeepStrictEqual((seen = await person.people()), roles);
-    await until(`${person.name} to see the roles`, right).catch(({ message }) =>
-      assert.fail(`${message}: ${JSON.stringify(seen)}`),
-    );
-  }
-}
-
 async function filesOf(n: number, video: RecordedVideo = "complete"): Promise<Files> {
   const recording = (await recordings(host))[n];
   assert.ok(recording, `recording ${n + 1} is listed`);
@@ -777,6 +781,7 @@ function filesAreRight(title: string, n: number, times?: Times) {
       const pictures = await videoIsRight(files, 0, [
         { person: host },
         { person: coHost },
+        { person: desktop },
         ...(times ? [{ person: late, to: files.at(times.left) }] : []),
       ]);
       const { begins } = files.video();
@@ -787,7 +792,7 @@ function filesAreRight(title: string, n: number, times?: Times) {
       const later = pictures.filter(({ time }) => times && begins + time > files.at(times.left) + 5);
       assert.equal(later.filter(({ clocks }) => "green" in clocks).length, 0, "who has left is no longer shown");
       const colours = new Set(pictures.flatMap(({ clocks }) => Object.keys(clocks) as Colour[]));
-      assert.deepEqual([...colours].toSorted(), times ? ["blue", "green", "red"] : ["blue", "red"]);
+      assert.deepEqual([...colours].toSorted(), times ? ["blue", "green", "red", "yellow"] : ["blue", "red", "yellow"]);
     });
   });
 }

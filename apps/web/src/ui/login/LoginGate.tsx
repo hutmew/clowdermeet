@@ -1,14 +1,13 @@
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { currentAccount, logOut, onLoginElsewhere } from "../../account";
 import { toApiFailure, type ApiFailure } from "../../api";
-import type { Account, AccountId } from "../../generated/protocol";
+import type { Account } from "../../generated/protocol";
 import { apiMessage } from "../../logic/messages";
 import type { AccountMenu } from "../parts/AccountButton";
 import { PageState } from "../parts/PageState";
 import { useSay } from "../parts/Toast";
 import { useLoaded } from "../useLoaded";
 import { LoginForm } from "./LoginForm";
-import { OtherAccountView } from "./OtherAccountView";
 
 /** What a page knows about whoever is logged in. */
 export type Login = {
@@ -23,18 +22,11 @@ export type Login = {
   toFailure: (error: unknown) => ApiFailure;
 };
 
-type Props = {
-  /** The account of the app that has opened this page. */
-  expected?: AccountId;
-  children: (login: Login) => ReactNode;
-};
-
 /** Stands around every page that needs a login, and shows the login form at the same address until there is one. */
-export function LoginGate({ expected, children }: Props) {
+export function LoginGate({ children }: { children: (login: Login) => ReactNode }) {
   const say = useSay();
   const { state, refresh, change } = useLoaded(currentAccount);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [anyway, setAnyway] = useState(false);
   useEffect(() => onLoginElsewhere(() => void refresh()), [refresh]);
 
   if (state.kind !== "loaded") return <PageState {...state} />;
@@ -43,19 +35,6 @@ export function LoginGate({ expected, children }: Props) {
   if (!account) return <LoginForm onLoggedIn={onChange} />;
 
   const onLogInAgain = () => change(() => null);
-  if (expected && expected !== account.id && !anyway) {
-    return (
-      <OtherAccountView
-        name={account.display_name}
-        onOtherAccount={onLogInAgain}
-        onShowAnyway={() => {
-          // Not asked again after a reload.
-          window.history.replaceState({ ...window.history.state, account: undefined }, "");
-          setAnyway(true);
-        }}
-      />
-    );
-  }
 
   async function leave() {
     try {

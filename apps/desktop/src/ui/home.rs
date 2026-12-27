@@ -1,9 +1,8 @@
 //! The dashboard: the first page of somebody who is logged in.
 
-use std::rc::Rc;
 use std::time::Duration;
 
-use clowdermeet_protocol::{InviteToken, Meeting, RoomId};
+use clowdermeet_protocol::Meeting;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -11,8 +10,7 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px,
 };
 
-use super::account::view::account_menu;
-use super::account::{Login, Page as BrowserPage, Who};
+use super::account::Who;
 use super::backdrop::Behind;
 use super::button::{Button, Skin};
 use super::dates::date_and_time;
@@ -20,13 +18,14 @@ use super::field::{self, field};
 use super::icon::{self, Icon};
 use super::page::{Page, column, problem};
 use super::parts::{live_tag, tag};
-use super::role_name;
+use super::shared::Shared;
 use super::space::Space;
 use super::text::spaced;
 use super::theme::{self, Type, Typed as _};
-use super::words::{LINK_COPIED, NO_LINK, home as words};
+use super::words::{LINK_COPIED, home as words};
+use super::{Go, Prefill, pasted};
 use crate::api::Failure;
-use crate::backend::{Backend, MOST_MEETINGS};
+use crate::backend::MOST_MEETINGS;
 
 /// How often it asks for the meetings again.
 pub const ASK_AGAIN: Duration = Duration::from_secs(10);
@@ -34,11 +33,11 @@ pub const ASK_AGAIN: Duration = Duration::from_secs(10);
 const STEP: usize = 20;
 
 pub struct Home {
-    backend: Rc<dyn Backend>,
-    login: Entity<Login>,
+    shared: Shared,
     link: Entity<InputState>,
     /// What is wrong with it, since somebody wanted to join with it.
     link_problem: Option<LinkProblem>,
+    joining: Task<()>,
     list: List,
     /// How many meetings to ask for.
     count: usize,
@@ -47,10 +46,9 @@ pub struct Home {
     _subscriptions: [Subscription; 3],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkProblem {
     Missing,
-    NoLink,
+    Unusable(SharedString),
 }
 
 enum List {
@@ -65,50 +63,39 @@ enum List {
     },
 }
 
-pub enum HomeEvent {
-    /// Somebody wants to make a meeting.
-    New,
-    /// Somebody wants to join with this link.
-    Join(String),
-    Settings(Box<Meeting>),
-}
-
-impl EventEmitter<HomeEvent> for Home {}
+impl EventEmitter<Go> for Home {}
 
 impl Home {
-    pub fn new(
-        backend: Rc<dyn Backend>,
-        login: Entity<Login>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(shared: Shared, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let link =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://meet.example/join/…"));
         let subscriptions = [
             cx.subscribe_in(&link, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => {
-                    this.link_problem = None;
+                    (this.link_problem, this.joining) = (None, Task::ready(()));
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.join_by_link(window, cx),
                 _ => {}
             }),
-            cx.observe(&login, |_, _, cx| cx.notify()),
+            cx.observe(&shared.login, |_, _, cx| cx.notify()),
             // Whoever comes back to the window wants to see how it is now.
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    this.login.update(cx, |login, cx| login.look_again(cx));
+                    this.shared
+                        .login
+                        .update(cx, |login, cx| login.look_again(cx));
                     this.ask(cx);
                 }
             }),
         ];
-        let page = Page::new(Behind::Glow, cx);
+        let page = Page::new(Behind::Glow, &shared, cx);
         page.focus.focus(window, cx);
         let mut home = Self {
-            backend,
-            login,
+            shared,
             link,
             link_problem: None,
+            joining: Task::ready(()),
             list: List::Loading,
             count: STEP,
             asking: Task::ready(()),
@@ -119,23 +106,20 @@ impl Home {
         home
     }
 
-    /// For what happened before somebody came here.
-    pub fn say(&self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.page.say(text, cx);
-    }
-
     /// Asks for the meetings now, and from then on again and again.
     fn ask(&mut self, cx: &mut Context<Self>) {
         self.asking = cx.spawn(async move |this, cx| {
             loop {
                 let Ok(answer) = this.update(cx, |this, cx| {
                     // The server was away at the start. It may know now whose login this is.
-                    if let Who::Named(_) = this.login.read(cx).who()
+                    if let Who::Named(_) = this.shared.login.read(cx).who()
                         && !matches!(this.list, List::Loading)
                     {
-                        this.login.update(cx, |login, cx| login.look_again(cx));
+                        this.shared
+                            .login
+                            .update(cx, |login, cx| login.look_again(cx));
                     }
-                    this.backend.meetings(this.count)
+                    this.shared.backend.meetings(this.count)
                 }) else {
                     return;
                 };
@@ -165,7 +149,9 @@ impl Home {
             List::Here { stale, .. } => *stale = true,
             list => *list = List::Away,
         }
-        self.login.update(cx, |login, cx| login.heard(failure, cx));
+        self.shared
+            .login
+            .update(cx, |login, cx| login.heard(failure, cx));
     }
 
     fn join_by_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -173,21 +159,27 @@ impl Home {
             return;
         }
         let link = self.link.read(cx).value().trim().to_owned();
-        self.link_problem = match () {
-            () if link.is_empty() => Some(LinkProblem::Missing),
-            () if !can_be_link(&link) => Some(LinkProblem::NoLink),
-            () => None,
-        };
-        match self.link_problem {
-            Some(_) => self.link.update(cx, |input, cx| input.focus(window, cx)),
-            None => cx.emit(HomeEvent::Join(link)),
+        if link.is_empty() {
+            return self.refuse_link(LinkProblem::Missing, window, cx);
         }
+        let checked = pasted::check(&link, &*self.shared.backend);
+        self.joining = cx.spawn_in(window, async move |this, cx| {
+            let checked = checked.await;
+            let _ = this.update_in(cx, |this, window, cx| match checked {
+                Ok(()) => cx.emit(join(link)),
+                Err(why) => this.refuse_link(LinkProblem::Unusable(why), window, cx),
+            });
+        });
+    }
+
+    fn refuse_link(&mut self, why: LinkProblem, window: &mut Window, cx: &mut Context<Self>) {
+        self.link_problem = Some(why);
+        self.link.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
     fn copy(&self, link: String, cx: &mut Context<Self>) {
-        let copy = self.login.read(cx).outside().copy.clone();
-        copy(link, cx);
+        (self.shared.outside.copy)(link, cx);
         self.page.say(LINK_COPIED, cx);
     }
 
@@ -215,7 +207,7 @@ impl Home {
         match &self.list {
             List::Loading => empty("home-loading", Icon::Camera, words::LOADING),
             List::Away => empty("home-problem", Icon::Info, words::FAILED).child(
-                Button::new("reload", "再読み込み", Skin::NORMAL)
+                Button::new("reload", "再読み込み", Skin::BELOW_QUIET)
                     .min_h(px(38.))
                     .px(px(15.))
                     .child("再読み込み")
@@ -277,11 +269,7 @@ impl Home {
             .as_ref()
             .map_or(0, |control| control.waiting);
         let when = date_and_time(meeting.last_used_at);
-        let host = &meeting.host.display_name;
-        let about = match role_name(meeting.role) {
-            host if meeting.role == clowdermeet_protocol::Role::Host => format!("{host}・{when}"),
-            role => format!("ホスト：{host}・{role}・{when}"),
-        };
+        let about = words::about(meeting.role, &meeting.host.display_name, &when);
         let in_call = (meeting.people_inside > 0).then(|| words::in_call(meeting.people_inside));
         let requests = (waiting > 0).then(|| words::requests(waiting));
         // All that the line shows, for those who do not see it.
@@ -364,7 +352,7 @@ impl Home {
                 .py(px(10.))
                 .child(line.flex_1().min_w_0())
                 // Joining is in the same place in every line, however many of the others there are.
-                .child(actions.flex_none().w(px(196.))),
+                .child(actions.flex_none().w(px(188.))),
         }
     }
 
@@ -384,41 +372,30 @@ impl Home {
         };
         let join = {
             let url = meeting.url.clone();
-            Button::new(id("join"), format!("{title}に参加する"), Skin::NORMAL)
+            Button::new(id("join"), words::join(title), Skin::NORMAL)
                 .min_h(px(38.))
                 .px(px(15.))
                 .child("参加する")
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(HomeEvent::Join(url.clone()))))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(join(url.clone()))))
         };
-        // The browser is told which account it has to have, so that has to be known.
-        let may_see = meeting.role.can_see_recordings(meeting.recording_access)
-            && self.login.read(cx).account().is_some();
+        let may_see = meeting.role.can_see_recordings(meeting.recording_access);
         let recordings = may_see.then(|| {
-            let room: RoomId = meeting.room_id.clone();
-            let name = format!("{title}の録画一覧");
-            // Beside the folder is the sign for a link that leaves the app.
-            Button::new(id("recordings"), name, Skin::BARE)
-                .tip()
-                .h(px(if small { 38. } else { 31. }))
-                .w(px(if small { 46. } else { 39. }))
-                .gap(px(3.))
-                .icon(Icon::Folder, icon::SMALL)
-                .icon(Icon::Link, px(10.))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let page = BrowserPage::Recordings(room.clone());
-                    let toast = this.page.toast.clone();
-                    this.login
-                        .update(cx, |login, cx| login.open(page, &toast, cx));
-                }))
+            let recordings = action("recordings", Icon::Folder, words::recordings_of(title));
+            self.page
+                .leads(recordings, Go::Records(meeting.room_id.clone()))
         });
         let managing = meeting.control.is_some().then(|| {
             let (url, meeting) = (meeting.url.clone(), meeting.clone());
             [
-                action("copy", Icon::Copy, format!("{title}の招待リンクをコピー"))
+                action("copy", Icon::Copy, words::copy_link_of(title))
                     .on_click(cx.listener(move |this, _, _, cx| this.copy(url.clone(), cx))),
-                action("settings", Icon::Settings, format!("{title}の設定")).on_click(cx.listener(
-                    move |_, _, _, cx| cx.emit(HomeEvent::Settings(Box::new(meeting.clone()))),
-                )),
+                self.page.leads(
+                    action("settings", Icon::Settings, words::settings_of(title)),
+                    Go::Meeting {
+                        meeting: Box::new(meeting),
+                        is_new: false,
+                    },
+                ),
             ]
         });
         div()
@@ -431,9 +408,11 @@ impl Home {
     }
 }
 
-/// Only the server knows whether there is a meeting behind it. That is for the lobby to find out.
-fn can_be_link(text: &str) -> bool {
-    InviteToken::from_link(text).is_some()
+fn join(link: String) -> Go {
+    Go::prejoin(Prefill {
+        link,
+        ..Prefill::default()
+    })
 }
 
 const LIST: &str = "ミーティング";
@@ -464,9 +443,9 @@ impl Render for Home {
                     .px(px(17.))
                     .icon(Icon::Plus, px(18.))
                     .child(NEW)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::New))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Go::Create))),
             );
-        let state = field::State::missing(self.link_problem == Some(LinkProblem::Missing));
+        let state = field::State::missing(matches!(self.link_problem, Some(LinkProblem::Missing)));
         let join = div()
             .flex()
             .flex_col()
@@ -491,8 +470,9 @@ impl Render for Home {
                             })),
                     ),
             )
-            .when(self.link_problem == Some(LinkProblem::NoLink), |join| {
-                join.child(problem("link-problem", NO_LINK))
+            .children(match &self.link_problem {
+                Some(LinkProblem::Unusable(why)) => Some(problem("link-problem", why.clone())),
+                Some(LinkProblem::Missing) | None => None,
             });
         let padding = theme::fluid(18., window.viewport_size().width * 0.02, 32.);
         let list: AnyElement = div()
@@ -519,7 +499,7 @@ impl Render for Home {
             .child(top)
             .child(join)
             .child(list);
-        let account = account_menu(&self.login, &self.page.toast, space, cx);
+        let account = self.page.account(space, cx);
         self.page
             .render("home-page", account, content, window, cx)
             .track_focus(&self.page.focus)
