@@ -8,10 +8,12 @@ type Props = {
   autoComplete: "current-password" | "new-password";
   /** What to know about it, below the field. */
   hints?: string[];
+  /** The problem that stands below the form is about this one. */
+  invalid?: boolean;
 };
 
 /** While it is shown it also takes Japanese input, which a browser turns off for a hidden one. */
-export function PasswordField({ label, value, onChange, autoComplete, hints = [] }: Props) {
+export function PasswordField({ label, value, onChange, autoComplete, hints = [], invalid }: Props) {
   const id = useId();
   const [shown, setShown] = useState(false);
   return (
@@ -27,6 +29,7 @@ export function PasswordField({ label, value, onChange, autoComplete, hints = []
           autoCapitalize="none"
           spellCheck={false}
           aria-describedby={hints.length > 0 ? `${id}-hint` : undefined}
+          aria-invalid={invalid || undefined}
           required
         />
         <IconButton

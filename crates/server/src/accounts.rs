@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, bail, ensure};
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -20,20 +21,26 @@ use axum::{Json, Router};
 use clowdermeet_protocol::{
     Account, AccountId, AccountList, AppChangePasswordRequest, AppLoginApproval, AppLoginCode,
     AppLoginRequest, AppLoginResponse, AppLoginTokenRequest, AppLoginVerifier,
-    AppPasswordLoginRequest, ChangePasswordRequest, CreateAccountRequest, CreateAccountResponse,
-    DeviceMark, ErrorCode, LoginId, LoginKind, LoginList, LoginRequest, LoginToken, ManagedAccount,
-    Password, PasswordLink, PasswordLinkInfo, PasswordLinkRequest, PasswordLinkToken, PeopleList,
-    SetPasswordRequest, UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
+    AppPasswordLoginRequest, ChangePasswordRequest, DeviceMark, ErrorCode, LoginId, LoginKind,
+    LoginList, LoginRequest, LoginToken, ManagedAccount, Password, PasswordLinkInfo,
+    PasswordLinkRequest, PasswordLinkToken, SetPasswordRequest, UpdateAccountRequest,
+    UpdateOwnAccountRequest, WebAddress,
 };
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
+use url::Host;
 
 use crate::http::{
     Administrator, Credentials, Failure, InApp, InBrowser, LoggedIn, Path, body, cookie,
     cookie_name, login_in_cookie, login_in_header, outside_of_pages, text,
 };
+use crate::mail::texts::Letter;
 use crate::passwords::{Guesser, Normalised, Place, TooMany, normalise};
-use crate::store::{AccountRefusal, Device, Entered, PasswordRefusal, new_token};
+use crate::registering::send_news;
+use crate::store::{
+    AccountRefusal, Device, Entered, ManagingRefusal, MovingRefusal, PasswordRefusal, Store,
+    new_token,
+};
 use crate::{App, Config};
 
 /// Characters of Unicode, after `trim`. The contract tells the clients too.
@@ -57,12 +64,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/account/logins/{login_id}", delete(end_login))
         .route("/api/password-links/read", post(read_password_link))
         .route("/api/password-links/use", post(use_password_link))
-        .route("/api/accounts", get(accounts).post(create_account))
+        .route("/api/accounts", get(accounts))
         .route("/api/accounts/{account_id}", put(update_account))
-        .route(
-            "/api/accounts/{account_id}/password-link",
-            post(make_password_link),
-        )
         .route("/api/web-address", get(web_address))
         .route("/api/app-logins", post(approve_app))
         .route("/api/app-logins/token", post(log_in_app))
@@ -70,7 +73,6 @@ pub fn routes() -> Router<Arc<App>> {
             "/api/app-logins/password",
             post(log_in_app_by_password).put(change_password_in_app),
         )
-        .route("/api/people", get(people))
 }
 
 impl From<TooMany> for Failure {
@@ -79,17 +81,18 @@ impl From<TooMany> for Failure {
     }
 }
 
-impl From<AccountRefusal> for Failure {
-    fn from(refusal: AccountRefusal) -> Self {
+impl From<ManagingRefusal> for Failure {
+    fn from(refusal: ManagingRefusal) -> Self {
         match refusal {
-            AccountRefusal::Unknown => Self::new(ErrorCode::NotFound, "no such account"),
-            AccountRefusal::Taken => Self::new(
-                ErrorCode::Conflict,
-                "another account has this address or a name that looks the same",
-            ),
-            AccountRefusal::Stopped => Self::new(ErrorCode::Conflict, "the account is stopped"),
+            ManagingRefusal::NoAdministrator => no_administrator(),
+            ManagingRefusal::Unknown => Self::new(ErrorCode::NotFound, "no such account"),
         }
     }
+}
+
+/// For whoever was one when the request came in.
+pub fn no_administrator() -> Failure {
+    Failure::new(ErrorCode::Forbidden, "only for the administrator")
 }
 
 fn login_failed() -> Failure {
@@ -103,44 +106,116 @@ fn link_is_over() -> Failure {
     Failure::new(ErrorCode::NotFound, "this link does not work any more")
 }
 
-/// An address in the form in which accounts have it, or None if it is none.
+/// An address in the form in which it is stored, looked up and counted everywhere, or None if it is none. The letters
+/// before the @ are in the form in which passwords are hashed, so that those that look the same are the same. The domain
+/// is in the ASCII form that DNS uses, without a dot at the end. What cannot be brought into this form stays as it was
+/// typed, so that nobody from before is locked out.
 pub fn address(typed: &str) -> Option<String> {
-    let address = typed.trim().to_lowercase();
-    let (name, host) = address.split_once('@')?;
-    let is_fine = !name.is_empty()
-        && !host.is_empty()
-        && !host.contains('@')
-        && address.chars().count() <= MAX_ADDRESS_CHARS
-        && !address
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || shows_nothing(c));
-    is_fine.then_some(address)
-}
-
-fn required_address(typed: &str) -> Result<String, Failure> {
-    address(typed).ok_or_else(|| {
-        Failure::invalid(format!(
-            "email needs one @ with something on both sides, no spaces and at most {MAX_ADDRESS_CHARS} characters"
-        ))
+    let typed = typed.trim().to_lowercase();
+    if !is_address(&typed) {
+        return None;
+    }
+    let (name, host) = typed.split_once('@')?;
+    let host = domain(host).unwrap_or_else(|| host.to_owned());
+    let address = format!("{}@{host}", in_one_spelling(name));
+    Some(match is_address(&address) {
+        true => address,
+        // Some letters stand for several others, and a space or an @ can be among them.
+        false => format!("{name}@{host}"),
     })
 }
 
+/// The same address with its domain in the letters in which people write it, for whoever has invited somebody and looks
+/// for them on the list. Only if it leads back to the one that is stored.
+pub fn readable(stored: &str) -> String {
+    let shown = stored.split_once('@').map(|(name, host)| {
+        let host = url::quirks::domain_to_unicode(host);
+        format!("{name}@{host}")
+    });
+    shown
+        .filter(|shown| address(shown).as_deref() == Some(stored))
+        .unwrap_or_else(|| stored.to_owned())
+}
+
+fn is_address(text: &str) -> bool {
+    text.split_once('@').is_some_and(|(name, host)| {
+        !name.is_empty()
+            && !host.is_empty()
+            && !host.contains('@')
+            && text.chars().count() <= MAX_ADDRESS_CHARS
+            && !text
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || shows_nothing(c))
+    })
+}
+
+fn in_one_spelling(name: &str) -> String {
+    let name: String = name.nfkc().collect();
+    // Some capital letters turn up only now, and what becomes of them can be written in several ways again.
+    name.to_lowercase().nfkc().collect()
+}
+
+/// None for what is no name in DNS, such as `127.0.0.1` or `example.com:25`.
+fn domain(host: &str) -> Option<String> {
+    let Ok(Host::Domain(domain)) = Host::parse(host) else {
+        return None;
+    };
+    let domain = domain.strip_suffix('.').unwrap_or(&domain);
+    let is_fine = !domain.is_empty() && !domain.ends_with('.');
+    is_fine.then(|| domain.to_owned())
+}
+
+/// The same for an address that this server writes to or puts down for later. None also for those that no mail could ever
+/// reach. If this server sends mail, letters outside ASCII before the @ are among them.
+pub fn mail_address(typed: &str, has_mail: bool) -> Option<String> {
+    let address = address(typed)?;
+    let (name, host) = address.split_once('@')?;
+    let can_be_reached = domain(host).is_some_and(|domain| domain == host)
+        && address.parse::<lettre::Address>().is_ok()
+        && address.chars().count() <= MAX_ADDRESS_CHARS
+        && (name.is_ascii() || !has_mail)
+        // Whatever reads the domain takes `%41` for an A, as in the address of a page. Nobody writes one like that.
+        && !typed.rsplit('@').next().is_some_and(|host| host.contains('%'));
+    can_be_reached.then_some(address)
+}
+
+/// The same for one that people choose themselves, when they register or change theirs. None also for a domain without a
+/// dot: it is a slip, or a mailbox of the machine on which the mail server runs, and strangers must not have this server
+/// write there. Whoever runs the server can still give one to an account, with a command.
+pub fn address_of_ones_own(typed: &str, has_mail: bool) -> Option<String> {
+    mail_address(typed, has_mail).filter(|address| {
+        let domain = address.split_once('@').map(|(_, domain)| domain);
+        domain.is_some_and(|domain| domain.contains('.'))
+    })
+}
+
+fn no_mail_address() -> Failure {
+    Failure::invalid("email is no address that a mail could reach")
+}
+
+pub fn required_mail_address(app: &App, typed: &str) -> Result<String, Failure> {
+    mail_address(typed, app.has_mail()).ok_or_else(no_mail_address)
+}
+
+pub fn required_address_of_ones_own(app: &App, typed: &str) -> Result<String, Failure> {
+    address_of_ones_own(typed, app.has_mail()).ok_or_else(no_mail_address)
+}
+
 /// The name of an account. One that is typed for a single meeting proves nothing, and is taken as it is.
-fn required_name(typed: &str) -> Result<String, Failure> {
+pub fn required_name(typed: &str) -> Result<String, Failure> {
     let name = text(typed, "display_name", MAX_NAME_CHARS)?;
     if name.chars().any(turns_text_around) {
         return Err(Failure::invalid(
             "display_name has a character that changes the direction of the text",
         ));
     }
-    if name_key(&name).is_empty() {
+    if name.chars().all(|c| c.is_whitespace() || shows_nothing(c)) {
         return Err(Failure::invalid("nothing of display_name can be seen"));
     }
     Ok(name)
 }
 
-/// What Unicode calls Bidi_Control. With one of these a name can read like another one that has other letters,
-/// and so another key.
+/// What Unicode calls Bidi_Control. With one of these a name can read like another one that has other letters.
 fn turns_text_around(c: char) -> bool {
     matches!(
         c,
@@ -171,15 +246,6 @@ fn shows_nothing(c: char) -> bool {
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E0FFF}'
     )
-}
-
-/// The same for all names that look the same, because people pick whom they invite by the name alone. Empty if
-/// there is nothing to see.
-pub fn name_key(name: &str) -> String {
-    // First, because one between two characters keeps them from becoming one.
-    let visible = name.chars().filter(|c| !shows_nothing(*c));
-    let key = visible.nfkc().collect::<String>().to_lowercase();
-    key.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Our own words for a browser and its system, so that nothing a stranger sends gets into somebody's list.
@@ -215,7 +281,7 @@ fn label(headers: &HeaderMap) -> String {
 }
 
 /// The browser that has sent this. A new login takes the place of the one that it has.
-fn this_browser(app: &App, headers: &HeaderMap) -> Device {
+pub fn this_browser(app: &App, headers: &HeaderMap) -> Device {
     Device {
         kind: LoginKind::Browser,
         label: label(headers),
@@ -225,13 +291,18 @@ fn this_browser(app: &App, headers: &HeaderMap) -> Device {
 }
 
 /// The same for the desktop app. It has no cookies, so its mark comes in the body.
-fn this_app(headers: &HeaderMap, mark: Option<DeviceMark>) -> Device {
+pub fn this_app(headers: &HeaderMap, mark: Option<DeviceMark>) -> Device {
     Device {
         kind: LoginKind::App,
         label: APP_LABEL.to_owned(),
         replaces: login_in_header(headers),
         browser: mark,
     }
+}
+
+/// The mark of whoever asks, for a route that both take. A browser has it in its cookie.
+pub fn mark_of(app: &App, headers: &HeaderMap, in_body: Option<DeviceMark>) -> Option<DeviceMark> {
+    in_body.or_else(|| this_browser(app, headers).browser)
 }
 
 fn set_cookie(config: &Config, name: &str, value: &str, age: Duration) -> HeaderValue {
@@ -245,7 +316,7 @@ fn set_cookie(config: &Config, name: &str, value: &str, age: Duration) -> Header
 }
 
 /// The answer to everybody who has just logged in in a browser.
-fn welcome(app: &App, entered: Entered) -> impl IntoResponse + use<> {
+pub fn welcome(app: &App, entered: Entered) -> impl IntoResponse + use<> {
     // Calls that run under the login which this one replaces get a new role.
     app.roles_changed.notify_one();
     let cookies = [
@@ -260,7 +331,7 @@ fn welcome(app: &App, entered: Entered) -> impl IntoResponse + use<> {
 }
 
 /// The same for the desktop app, which gets everything in the body.
-fn welcome_app(app: &App, entered: Entered) -> Json<AppLoginResponse> {
+pub fn welcome_app(app: &App, entered: Entered) -> Json<AppLoginResponse> {
     app.roles_changed.notify_one();
     Json(AppLoginResponse {
         login_token: entered.login,
@@ -270,7 +341,7 @@ fn welcome_app(app: &App, entered: Entered) -> Json<AppLoginResponse> {
 }
 
 /// The account that has this password, and the hash with which it was compared. Every wrong one is counted.
-async fn check_password(
+pub async fn check_password(
     app: &App,
     email: &str,
     password: &Password,
@@ -299,16 +370,17 @@ async fn check_password(
 }
 
 /// Of the account too: whoever gets into one account must not clear the count for another one that way.
-fn of_device(mark: &DeviceMark, account: &AccountId) -> Guesser {
+pub fn of_device(mark: &DeviceMark, account: &AccountId) -> Guesser {
     Guesser::new(&format!("{} {account}", mark.0))
 }
 
-fn of_address(typed: &str) -> Guesser {
-    Guesser::new(&typed.trim().to_lowercase())
+/// All spellings of an address count together, or each of them would be a way around the wait.
+pub fn of_address(typed: &str) -> Guesser {
+    Guesser::new(&address(typed).unwrap_or_else(|| typed.trim().to_lowercase()))
 }
 
 /// A password that somebody wants to have from now on.
-fn new_password(password: &Password, email: &str, name: &str) -> Result<Normalised, Failure> {
+pub fn new_password(password: &Password, email: &str, name: &str) -> Result<Normalised, Failure> {
     let password = normalise(password)
         .ok_or_else(|| Failure::invalid("a password needs 15 to 128 characters"))?;
     if password.is_too_easy(email, name) {
@@ -384,7 +456,7 @@ async fn rename_oneself(
     let display_name = required_name(&body(request)?.display_name)?;
     app.store
         .set_own_name(&who.account.id, &display_name)
-        .await??;
+        .await?;
     Ok(Json(Account {
         display_name,
         ..who.account
@@ -412,10 +484,12 @@ async fn replace_password(
         .store
         .change_password(&who.login, &verified, &hash, device, ttl)
         .await?;
-    changed.map_err(|refusal| match refusal {
+    let entered = changed.map_err(|refusal| match refusal {
         PasswordRefusal::LoginEnded => Failure::no_login(),
         PasswordRefusal::OutOfDate => login_failed(),
-    })
+    })?;
+    tell_of_new_password(app, &entered.account);
+    Ok(entered)
 }
 
 async fn change_password(
@@ -503,22 +577,122 @@ async fn use_password_link(
         .use_password_link(&token, &hash, &device, ttl)
         .await?;
     let entered = entered.ok_or_else(link_is_over)?;
-    // Wrong ones from before say nothing about the new password.
-    app.passwords.forgive(of_address(&entered.account.email));
-    app.passwords
-        .forgive(of_device(&entered.browser, &entered.account.id));
+    has_another_password(&app, &entered);
     Ok(welcome(&app, entered))
 }
 
-fn password_link(app: &App, token: &PasswordLinkToken) -> PasswordLink {
-    PasswordLink {
-        url: password_link_url(&app.config.web_origin, token),
+/// After somebody has set a password without the one before.
+pub fn has_another_password(app: &App, entered: &Entered) {
+    let Account { id, email, .. } = &entered.account;
+    // Wrong ones from before say nothing about the new password.
+    app.passwords.forgive(of_address(email));
+    app.passwords.forgive(of_device(&entered.browser, id));
+    tell_of_new_password(app, &entered.account);
+}
+
+/// Not every time if it happens again and again.
+fn tell_of_new_password(app: &App, account: &Account) {
+    if app.limits.tell_of_new_password(&account.id, Instant::now()) {
+        send_news(app, &account.email, &Letter::PasswordChanged);
     }
+}
+
+/// The command `admin-link`: the page on which the administrator with this address sets a password. Makes the account
+/// if there is none, and shuts everybody out of it who is in.
+pub async fn admin_link(
+    store: &Store,
+    web_origin: &str,
+    typed: &str,
+    has_mail: bool,
+) -> anyhow::Result<String> {
+    let email = known_address(typed)?;
+    if store.account_with(&email).await?.is_none() {
+        // What an account has already is good enough, but a new one gets an address that a mail can reach.
+        mail_address(typed, has_mail).context("no mail could reach this address")?;
+    }
+    let name = email.split('@').next().unwrap_or_default();
+    let name: String = name.chars().take(MAX_NAME_CHARS).collect();
+    let token = store.admin_link(&email, &name).await?;
+    Ok(password_link_url(web_origin, &token))
+}
+
+/// The command `password-link`: the page on which the person with this address sets a new password. Shuts everybody
+/// out of the account who is in, and makes nobody an administrator.
+pub async fn password_link(store: &Store, web_origin: &str, typed: &str) -> anyhow::Result<String> {
+    let email = known_address(typed)?;
+    let Some(account) = store.account_with(&email).await? else {
+        let moved = store.moved_from(&email).await?;
+        if moved.is_empty() {
+            bail!("no account has this address, and nothing was changed");
+        }
+        // Somebody else may have changed it, so whoever runs the server decides whose it is.
+        bail!(
+            "no account has this address any more, and nothing was changed. Within the last 30 days it was given up by \
+             the account that has this address now: {}. If the person did not change it, give the old one back with \
+             set-address PRESENT NEW, and otherwise use the new one here",
+            moved.join(", ")
+        );
+    };
+    let token = match store.make_password_link(&account).await? {
+        Ok(token) => token,
+        Err(AccountRefusal::Unknown) => bail!("the account is gone"),
+        Err(AccountRefusal::Stopped) => {
+            bail!(
+                "this account is stopped, and nothing was changed. Start it again on the page /accounts first"
+            )
+        }
+    };
+    Ok(password_link_url(web_origin, &token))
+}
+
+/// The command `set-address`: gives an account another address and shuts everybody out of it who is in. Gives back what
+/// the person does next.
+pub async fn set_address(
+    store: &Store,
+    present: &str,
+    new: &str,
+    has_mail: bool,
+) -> anyhow::Result<String> {
+    let present = known_address(present)?;
+    let new = mail_address(new, has_mail).context("no mail could reach the new address")?;
+    ensure!(
+        present != new,
+        "both are the same address, and nothing was changed"
+    );
+    let moved = match store.set_address(&present, &new).await? {
+        Ok(moved) => moved,
+        Err(MovingRefusal::Unknown) => {
+            bail!("no account has this address, and nothing was changed")
+        }
+        Err(MovingRefusal::Taken) => {
+            bail!("another account has the new address, and nothing was changed")
+        }
+    };
+    let start = match moved.is_stopped {
+        true => "The account is stopped, so start it again on the page /accounts first. Then ",
+        false => "",
+    };
+    let next = match moved.is_proven && has_mail {
+        true => {
+            "the person sets a new password with パスワードを忘れた方はこちら on the login page, because this account had proven \
+             the address before"
+        }
+        false => {
+            "make a link with password-link and this address, with which the person sets a new password"
+        }
+    };
+    Ok(format!(
+        "The account has the address {new} now, and nobody is logged in to it any more. Next: {start}{next}."
+    ))
+}
+
+fn known_address(typed: &str) -> anyhow::Result<String> {
+    address(typed).context("this is no mail address")
 }
 
 /// The part after `#` never reaches a server, so it is in no log, and a chat program that looks at the page
 /// first cannot use it up.
-pub fn password_link_url(web_origin: &str, token: &PasswordLinkToken) -> String {
+fn password_link_url(web_origin: &str, token: &PasswordLinkToken) -> String {
     format!("{web_origin}/password#{}", token.0)
 }
 
@@ -530,69 +704,41 @@ async fn accounts(
     Ok(Json(AccountList { accounts }))
 }
 
-async fn create_account(
-    State(app): State<Arc<App>>,
-    _: Administrator,
-    request: Result<Json<CreateAccountRequest>, JsonRejection>,
-) -> Result<Json<CreateAccountResponse>, Failure> {
-    let request = body(request)?;
-    let email = required_address(&request.email)?;
-    let name = required_name(&request.display_name)?;
-    let (account, token) = app.store.create_account(&email, &name).await??;
-    Ok(Json(CreateAccountResponse {
-        account,
-        password_link: password_link(&app, &token),
-    }))
-}
-
 async fn update_account(
     State(app): State<Arc<App>>,
     Administrator(who): Administrator,
     Path(account): Path<String>,
+    headers: HeaderMap,
     request: Result<Json<UpdateAccountRequest>, JsonRejection>,
 ) -> Result<Json<ManagedAccount>, Failure> {
     let account = AccountId(account);
-    let request = body(request)?;
-    let email = required_address(&request.email)?;
-    let name = required_name(&request.display_name)?;
-    if request.disabled && account == who.account.id {
-        // Nobody else may be there to resume it.
+    let UpdateAccountRequest {
+        disabled,
+        is_admin,
+        current_password,
+        mark,
+    } = body(request)?;
+    if account == who.account.id && (disabled == Some(true) || is_admin == Some(false)) {
+        // Nobody else may be there to take it back. So there is always an administrator.
         return Err(Failure::new(
             ErrorCode::Conflict,
-            "nobody can stop their own account",
+            "nobody can stop their own account or give their own role away",
         ));
+    }
+    if is_admin == Some(true) {
+        // Whoever has only stolen a login could make an account of their own an administrator, and that would outlast
+        // the login.
+        let password = current_password
+            .ok_or_else(|| Failure::invalid("this needs the present password of whoever asks"))?;
+        let mark = mark_of(&app, &headers, mark);
+        check_password(&app, &who.account.email, &password, mark.as_ref()).await?;
     }
     let updated = app
         .store
-        .update_account(&account, &email, &name, request.disabled)
+        .update_account(&who.login, &account, disabled, is_admin)
         .await??;
     app.roles_changed.notify_one();
     Ok(Json(updated))
-}
-
-async fn make_password_link(
-    State(app): State<Arc<App>>,
-    Administrator(who): Administrator,
-    Path(account): Path<String>,
-) -> Result<Json<PasswordLink>, Failure> {
-    let account = AccountId(account);
-    if account == who.account.id {
-        // Otherwise an open browser or the stolen login of an app would be enough to set a new password without
-        // knowing the present one.
-        return Err(Failure::new(
-            ErrorCode::Conflict,
-            "nobody can make a password link for their own account",
-        ));
-    }
-    let token = app.store.make_password_link(&account).await??;
-    // Its logins have ended.
-    app.roles_changed.notify_one();
-    Ok(Json(password_link(&app, &token)))
-}
-
-async fn people(State(app): State<Arc<App>>, who: LoggedIn) -> Result<Json<PeopleList>, Failure> {
-    let people = app.store.people(&who.account.id).await?;
-    Ok(Json(PeopleList { people }))
 }
 
 async fn web_address(State(app): State<Arc<App>>) -> Json<WebAddress> {
@@ -713,23 +859,134 @@ mod tests {
     }
 
     #[test]
-    fn names_that_look_the_same_have_the_same_key() {
-        for (name, other) in [
-            ("参加者A", "参加者Ａ"),
-            ("参加者A", "参加者a"),
-            ("参加者A", "参加\u{200B}者A"),
-            ("参加者 A", "  参加者\u{3000} \tA "),
-            ("ｶﾞｯｺｳ", "ガッコウ"),
-            ("参加者A", "\u{FEFF}参加者A\u{FE0F}\u{202E}"),
-            ("参加者A", "参加者A\u{3164}\u{FFA0}\u{2800}\u{34F}\u{E0100}"),
-            ("ガッコウ", "カ\u{3099}ッコウ"),
-            ("ガッコウ", "カ\u{200B}\u{3099}ッコウ"),
+    fn spellings_of_a_domain_are_one_address() {
+        for (typed, expected) in [
+            ("a@例え.test", "a@xn--r8jz45g.test"),
+            ("a@xn--r8jz45g.test", "a@xn--r8jz45g.test"),
+            ("a@例え。test", "a@xn--r8jz45g.test"),
+            (" A@Example.COM. ", "a@example.com"),
+            ("a@example.com。", "a@example.com"),
+            ("a@ｅxample.com", "a@example.com"),
+            ("a@localhost", "a@localhost"),
+            ("さとう@example.com", "さとう@example.com"),
+            // Before the @ too: composed and not, in full and in half width.
+            ("\u{304C}@example.com", "\u{304C}@example.com"),
+            ("\u{304B}\u{3099}@example.com", "\u{304C}@example.com"),
+            ("ｶﾞ@example.com", "ガ@example.com"),
+            ("Ｓａｎｋａ．Ａ＋１@example.com", "sanka.a+1@example.com"),
+            // The capital letters in it are none before.
+            ("\u{2121}@example.com", "tel@example.com"),
+            ("\u{1F139}\u{30C}@example.com", "\u{1F0}@example.com"),
+            // It would have a second @ or a space, so it stays as it is.
+            ("a＠b@example.com", "a＠b@example.com"),
+            ("a\u{A8}@example.com", "a\u{A8}@example.com"),
+            // Not a domain, so they stay as they are.
+            ("a@EXAMPLE.com..", "a@example.com.."),
+            ("a@.", "a@."),
+            ("a@1", "a@1"),
+            ("a@127.0.0.1", "a@127.0.0.1"),
+            ("a@127.0.0.1.", "a@127.0.0.1."),
+            ("a@[::1]", "a@[::1]"),
+            ("a@example.com:25", "a@example.com:25"),
+            ("a@example.com/x", "a@example.com/x"),
         ] {
-            assert_eq!(name_key(name), name_key(other), "{other:?}");
+            assert_eq!(address(typed).as_deref(), Some(expected), "{typed:?}");
+            // Otherwise the server would change it again at each start.
+            assert_eq!(address(expected).as_deref(), Some(expected), "{typed:?}");
         }
-        assert_ne!(name_key("参加者A"), name_key("参加者B"));
-        assert_ne!(name_key("参加者A"), name_key("参加者 A"));
-        assert_eq!(name_key("\u{200B} \u{AD}\u{3000}"), "");
+    }
+
+    #[test]
+    fn an_address_is_shown_as_people_write_it() {
+        for (stored, shown) in [
+            ("a@xn--r8jz45g.test", "a@例え.test"),
+            ("さとう@xn--r8jz45g.test", "さとう@例え.test"),
+            ("a@example.com", "a@example.com"),
+            ("a@localhost", "a@localhost"),
+            ("a@127.0.0.1", "a@127.0.0.1"),
+            ("a@[::1]", "a@[::1]"),
+            ("a@.", "a@."),
+            ("a@xn--a.test", "a@xn--a.test"),
+            ("no address", "no address"),
+        ] {
+            assert_eq!(readable(stored), shown);
+        }
+    }
+
+    #[test]
+    fn a_new_address_can_be_reached_by_a_mail() {
+        for typed in [
+            "a@例え.test",
+            "A+1@Example.com.",
+            "Ｓａｎｋａ@example.com",
+            "a%41@example.com",
+            "a.b@example.com",
+        ] {
+            for has_mail in [true, false] {
+                let expected = address(typed);
+                assert_eq!(mail_address(typed, has_mail), expected, "{typed:?}");
+                assert_eq!(address_of_ones_own(typed, has_mail), expected, "{typed:?}");
+            }
+        }
+        // These are only a name to log in with, on a server that sends nothing.
+        for typed in ["さとう@example.com", "a＠b@example.com"] {
+            assert_eq!(mail_address(typed, true), None, "{typed:?}");
+            assert!(mail_address(typed, false).is_some(), "{typed:?}");
+        }
+        // A mail can reach them, but nobody can choose them.
+        for typed in ["a@localhost", "root@mailhost.", "a@examplecom", "a@例え"] {
+            for has_mail in [true, false] {
+                assert_eq!(mail_address(typed, has_mail), address(typed), "{typed:?}");
+                assert_eq!(address_of_ones_own(typed, has_mail), None, "{typed:?}");
+            }
+        }
+        let long = format!("a@{}.test", "例え".repeat(100));
+        for typed in [
+            "a",
+            "a@",
+            "a@1",
+            "a@127.0.0.1",
+            "a@[127.0.0.1]",
+            "a@.",
+            "a@example.com..",
+            "a@example.com:25",
+            "a@example.com/x",
+            "a@example..com",
+            "a@-example.com",
+            "a@ex%41mple.com",
+            "a@example%2Ecom",
+            "a..b@example.com",
+            ".a@example.com",
+            "a,b@example.com",
+            "a<b@example.com",
+            &long,
+        ] {
+            for has_mail in [true, false] {
+                assert_eq!(mail_address(typed, has_mail), None, "{typed:?}");
+                assert_eq!(address_of_ones_own(typed, has_mail), None, "{typed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_can_be_seen_and_reads_the_way_it_is_written() {
+        for name in ["参加者A", "  参加者 A ", "שלום", "👩\u{200D}👧 ❤\u{FE0F}"] {
+            assert_eq!(required_name(name).ok().as_deref(), Some(name.trim()));
+        }
+        let long = "あ".repeat(65);
+        for name in [
+            "",
+            " \u{3000}",
+            "\u{200B} \u{AD}\u{3000}",
+            "\u{3164}\u{2800}",
+            "\u{FFA0}",
+            "a\nb",
+            "\u{202E}B者加参",
+            "参加\u{2067}者B",
+            &long,
+        ] {
+            assert!(required_name(name).is_err(), "{name:?}");
+        }
     }
 
     #[test]

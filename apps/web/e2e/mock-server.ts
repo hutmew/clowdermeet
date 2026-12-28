@@ -1,6 +1,6 @@
 // Stands in for crates/server. The media side is real: tokens are signed for the local LiveKit, which is told about
 // roles and about people who have to go, and the recording state is published in the room metadata, as the contract
-// says. What the server does about accounts is in mock-accounts.ts.
+// says. What the server does about accounts is in mock-accounts.ts and mock-registering.ts.
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect, createServer as createTcpServer, type Socket } from "node:net";
@@ -8,7 +8,7 @@ import type {
   AppLoginRequest,
   AppLoginTokenRequest,
   ChangePasswordRequest,
-  CreateAccountRequest,
+  CodeRequest,
   CreateRoomRequest,
   EntryAnswer,
   EntryDecision,
@@ -16,22 +16,35 @@ import type {
   EntryRequestForm,
   EntryRequestProof,
   ErrorCode,
+  FinishNewEmailRequest,
+  FinishPasswordResetRequest,
+  FinishRegistrationRequest,
   GuestEntry,
   GuestEntrySetting,
   InviteInfo,
+  InvitedAddress,
+  InvitedPerson,
   InvitedSetting,
   JoinRequest,
   JoinResponse,
+  KnownPerson,
   LoginRequest,
   Meeting,
+  NewEmailRequest,
+  NewRegistrationLink,
   ParticipantAttributes,
   PasswordLinkRequest,
+  PasswordResetRequest,
+  ProofRequest,
   RecordingAccess,
   RecordingAccessSetting,
   RecordingFileKind,
   RecordingMode,
   RecordingState,
   RecordingSummary,
+  RegisteringChange,
+  RegistrationLinkRequest,
+  RegistrationRequest,
   RemovalRequest,
   Role,
   RoomMetadata,
@@ -44,6 +57,7 @@ import { canRemove } from "../src/logic/roles";
 // @ts-expect-error untyped script shared with the rest of the repository
 import { signToken } from "../../../scripts/livekit-token.mjs";
 import { account, Accounts, label, managed, person, Refusal, secret, text, type Login, type StoredAccount } from "./mock-accounts";
+import { Registering } from "./mock-registering";
 import { API_PORT, SIGNAL_PROXY_PORT, WEB_ORIGIN } from "./ports";
 
 export const LIVEKIT_URL = process.env.LIVEKIT_URL ?? "";
@@ -58,7 +72,7 @@ type Room = {
   replaced: { by: StoredAccount; at: number } | null;
   guest_entry: GuestEntry;
   recording_access: RecordingAccess;
-  invited: { account: StoredAccount; co_host: boolean }[];
+  invited: Invited[];
   requests: Asking[];
   members: Member[];
   created_at: number;
@@ -68,6 +82,20 @@ type Room = {
   state: RecordingState;
   recordings: RecordingSummary[];
   files: Map<string, { type: string; body: Buffer }>;
+};
+
+/** An entry in the list of invited people. */
+type Invited = {
+  id: string;
+  /** Null once somebody else has it. */
+  email: string | null;
+  /** Null as long as it waits for whoever proves the address. */
+  account: StoredAccount | null;
+  co_host: boolean;
+  /** They have been in a meeting of this host, who knows their name since then. */
+  has_come: boolean;
+  /** Of two the one that was added later has the higher number. */
+  place: number;
 };
 
 /** Somebody who has come in. */
@@ -109,24 +137,33 @@ type Question = {
   label: string;
 };
 
-/** Without a body it is a 204. */
-type Answer = { body?: unknown; cookies?: string[] };
+/** 200 if nothing else is said, and 204 without a body. */
+type Answer = { status?: number; body?: unknown; cookies?: string[] };
 
 const statusOf: Record<ErrorCode, number> = {
   invalid_request: 400,
   weak_password: 400,
+  code_wrong: 400,
   unauthorized: 401,
   login_required: 401,
   login_failed: 401,
   forbidden: 403,
   must_ask: 403,
   entry_closed: 403,
+  registering_closed: 403,
+  link_needed: 403,
+  address_not_allowed: 403,
   not_found: 404,
+  address_unknown: 404,
   conflict: 409,
   waiting_full: 409,
+  address_taken: 409,
+  code_over: 410,
   too_many_attempts: 429,
+  too_often: 429,
   internal: 500,
   unavailable: 503,
+  mail_unavailable: 503,
 };
 
 const second = 1000;
@@ -141,14 +178,21 @@ const isHost = (role: Role) => role === "host";
 const canSeeRecordings = (role: Role, room: Room) => isHostOrCoHost(role) || room.recording_access === "everyone";
 const isActive = ({ state }: Room) => state.status !== "idle" && state.status !== "failed";
 
+const isTooLong = (invited: { co_host: boolean }[]) =>
+  invited.length > maxInvited || invited.filter(({ co_host }) => co_host).length > maxCoHosts;
+
 /** The one that the login gives in this room. */
 function roleOf(login: Login | null, room: Room): Role {
   if (!login || login.ended || login.account.disabled) return "guest";
   if (login.account === room.owner) return "host";
-  const invited = room.invited.find(({ account }) => account === login.account);
-  if (!invited) return "guest";
-  return invited.co_host ? "co_host" : "invited";
+  // Somebody can be there twice, with the address from before and the one of now.
+  const mine = room.invited.filter(({ account }) => account === login.account);
+  if (mine.length === 0) return "guest";
+  return mine.some(({ co_host }) => co_host) ? "co_host" : "invited";
 }
+
+/** As the host knows it. */
+const nameFor = ({ has_come, account }: Invited) => (has_come && account ? account.display_name : null);
 
 const entryFor = (role: Role, room: Room): GuestEntry => (role === "guest" ? room.guest_entry : "open");
 
@@ -228,10 +272,13 @@ export class MockServer {
     this.ways.set(client, upstream);
   });
   private aheadMs = 0;
+  private invitations = 0;
   private rounds: Promise<unknown> = Promise.resolve();
   private timer: NodeJS.Timeout | undefined;
 
-  accounts = new Accounts(() => this.now());
+  accounts!: Accounts;
+  /** Who may register, the mails with their codes, and what can go wrong with both. */
+  registering!: Registering;
   livekitUrl = LIVEKIT_URL;
   refuseRecording = false;
   /** A stop is then answered with `stopping`, and the video is added by `finishVideo`. */
@@ -246,10 +293,19 @@ export class MockServer {
   /** Name of the account of everybody who has asked for a list of requests to come in, or null for a stranger. */
   requestListsAskedBy: (string | null)[] = [];
 
+  constructor() {
+    this.forgetAccounts();
+  }
+
+  private forgetAccounts() {
+    this.accounts = new Accounts(() => this.now());
+    this.registering = new Registering(this.accounts, () => this.now(), (account) => this.bindInvitations(account));
+  }
+
   /** As it is at the beginning of every test: nobody has an account, and there are no meetings. */
   async reset() {
     for (const room of this.rooms.splice(0)) await livekit("DeleteRoom", { roomCreate: true }, { room: room.id });
-    this.accounts = new Accounts(() => this.now());
+    this.forgetAccounts();
     this.aheadMs = 0;
     this.livekitUrl = LIVEKIT_URL;
     this.refuseRecording = false;
@@ -400,9 +456,9 @@ export class MockServer {
   }
 
   private fail(response: ServerResponse, error: unknown) {
-    const code = error instanceof Refusal ? error.code : "internal";
+    const { code, more } = error instanceof Refusal ? error : new Refusal("internal");
     if (code === "internal") console.error(error);
-    this.send(response, statusOf[code], { code, message: code });
+    this.send(response, statusOf[code], { code, message: code, ...more });
   }
 
   private send(response: ServerResponse, status: number, body?: unknown) {
@@ -427,7 +483,7 @@ export class MockServer {
       return this.recordingFile(request, response, path, login, this.memberWith(session));
     }
 
-    const { body, cookies: set } = await this.answer({
+    const { status, body, cookies: set } = await this.answer({
       method,
       path,
       query: url.searchParams,
@@ -438,7 +494,7 @@ export class MockServer {
       label: label(headers["user-agent"]),
     });
     if (set) response.setHeader("set-cookie", set);
-    this.send(response, body === undefined ? 204 : 200, body);
+    this.send(response, status ?? (body === undefined ? 204 : 200), body);
   }
 
   private memberWith(session: string | undefined): Member | null {
@@ -450,11 +506,8 @@ export class MockServer {
     switch (question.path[0]) {
       case "web-address":
         return { body: { origin: WEB_ORIGIN } };
-      case "people": {
-        const mine = this.requireLogin(question).account;
-        const people = this.accounts.all.filter((other) => other !== mine && !other.disabled).map(person);
-        return { body: { people: people.sort((a, b) => (a.display_name < b.display_name ? -1 : 1)) } };
-      }
+      case "people":
+        return { body: { people: this.invitedBefore(this.requireLogin(question).account) } };
       case "rooms":
         return this.aboutRooms(question);
       case "invites":
@@ -474,7 +527,7 @@ export class MockServer {
 
   private aboutAccounts(question: Question): Answer {
     const { method, path, body, login, label } = question;
-    const { accounts } = this;
+    const { accounts, registering } = this;
     const device = { label, login: question.byCookie ? login : null };
     /** Whoever has just logged in. */
     const welcome = (login: Login): Answer => {
@@ -484,19 +537,47 @@ export class MockServer {
     };
 
     switch (`${method} ${path.join("/")}`) {
+      case "GET login":
+        return { body: registering.options() };
+      case "POST registration-links/read":
+        registering.readLink((body as RegistrationLinkRequest).link);
+        return {};
+      case "POST registrations":
+        return { status: 202, body: registering.startRegistering(body as RegistrationRequest) };
+      case "POST password-resets":
+        return { status: 202, body: registering.startReset((body as PasswordResetRequest).email) };
+      case "POST proofs/code": {
+        const { proof, code } = body as CodeRequest;
+        registering.checkCode(proof, code);
+        return {};
+      }
+      case "POST proofs/mail":
+        registering.sendAgain((body as ProofRequest).proof);
+        return {};
+      case "POST registrations/finish":
+        return welcome(registering.finishRegistration(body as FinishRegistrationRequest, device));
+      case "POST password-resets/finish":
+        return welcome(registering.finishReset(body as FinishPasswordResetRequest, device));
       case "POST login": {
         const { email, password } = body as LoginRequest;
-        return welcome(accounts.logIn(email, password, device));
+        const entered = accounts.logIn(email, password, device);
+        registering.endResetsOf(entered.account);
+        return welcome(entered);
       }
       case "POST logout":
-        if (login) accounts.logOut(login);
+        if (login) {
+          accounts.logOut(login);
+          registering.endResetsOf(login.account);
+        }
         void this.keepRoles();
         return { cookies: [cookie("login", "", 0)] };
       case "POST password-links/read":
         return { body: accounts.readPasswordLink((body as PasswordLinkRequest).token) };
       case "POST password-links/use": {
         const { token, password } = body as SetPasswordRequest;
-        return welcome(accounts.usePasswordLink(token, password, device));
+        const login = accounts.usePasswordLink(token, password, device);
+        registering.passwordChanged(login.account);
+        return welcome(login);
       }
       case "POST app-logins/token": {
         const { code, verifier } = body as AppLoginTokenRequest;
@@ -515,8 +596,15 @@ export class MockServer {
         if (!question.byCookie) throw new Refusal("login_required");
         const { current, new: next } = body as ChangePasswordRequest;
         accounts.changePassword(mine, current, next);
+        registering.passwordChanged(mine.account);
         return welcome(mine);
       }
+      case "POST account/email":
+        return { status: 202, body: registering.startNewEmail(mine.account, body as NewEmailRequest) };
+      case "PUT account/email":
+        registering.finishNewEmail(mine.account, body as FinishNewEmailRequest);
+        void this.keepRoles();
+        return { body: account(mine.account) };
       case "GET account/logins":
         return { body: { logins: accounts.list(mine) } };
       case "DELETE account/logins":
@@ -532,31 +620,51 @@ export class MockServer {
       void this.keepRoles();
       return {};
     }
-    if (path[0] !== "accounts") throw new Refusal("not_found");
 
+    if (!["accounts", "registering", "registration-links"].includes(path[0]!)) throw new Refusal("not_found");
     if (!mine.account.is_admin) throw new Refusal("forbidden");
-    const [, id, what] = path;
-    const linkFor = (account: StoredAccount) => ({ url: `${WEB_ORIGIN}/password#${accounts.passwordLink(account)}` });
-    if (!id) {
-      if (method === "GET") return { body: { accounts: accounts.all.map(managed) } };
-      const { email, display_name } = body as CreateAccountRequest;
-      const added = accounts.add(email, display_name);
-      return { body: { account: managed(added), password_link: linkFor(added) } };
+    switch (`${method} ${path.join("/")}`) {
+      case "GET accounts":
+        return { body: { accounts: accounts.all.map(managed) } };
+      case "GET registering":
+        return { body: registering.settings() };
+      case "PUT registering":
+        registering.change(body as RegisteringChange);
+        return { body: registering.settings() };
+      case "GET registration-links":
+        return { body: { links: registering.listLinks() } };
+      case "POST registration-links":
+        return { body: registering.makeLink(mine.account, (body as NewRegistrationLink).max_uses) };
     }
-    const chosen = accounts.find(id);
-    if (!chosen) throw new Refusal("not_found");
-    if (method === "POST" && what === "password-link") {
-      if (chosen === mine.account) throw new Refusal("conflict");
-      const body = linkFor(chosen);
-      void this.keepRoles();
-      return { body };
+    if (method === "DELETE" && path[0] === "registration-links") {
+      registering.endLink(path[1]!);
+      return {};
     }
-    if (method !== "PUT") throw new Refusal("not_found");
-    const { email, display_name, disabled } = body as UpdateAccountRequest;
-    if (disabled && chosen === mine.account) throw new Refusal("conflict");
-    accounts.update(chosen, email, display_name, disabled);
-    void this.keepRoles();
+    const chosen = accounts.find(path[1] ?? "");
+    if (method !== "PUT" || !chosen) throw new Refusal("not_found");
+    this.changeAccount(mine.account, chosen, body as UpdateAccountRequest);
     return { body: managed(chosen) };
+  }
+
+  /** By an administrator, and only what is there. */
+  private changeAccount(by: StoredAccount, account: StoredAccount, change: UpdateAccountRequest) {
+    const { disabled, is_admin, current_password } = change;
+    if (account === by && (disabled || is_admin === false)) throw new Refusal("conflict");
+    if (is_admin) {
+      if (current_password === null) throw new Refusal("invalid_request");
+      this.accounts.checkPassword(by.email, current_password);
+    }
+    Object.assign(account, {
+      disabled: disabled ?? account.disabled,
+      // Starting it again does not give the role back.
+      is_admin: disabled ? false : (is_admin ?? account.is_admin),
+    });
+    if (disabled) {
+      this.accounts.shutOut(account);
+      this.registering.endProofsOf(account);
+    }
+    if (disabled || is_admin === false) this.registering.endLinksOf(account);
+    void this.keepRoles();
   }
 
   // Meetings
@@ -589,7 +697,6 @@ export class MockServer {
 
   private meeting(room: Room, login: Login): Meeting {
     const role = roleOf(login, room);
-    const invited = room.invited.map(({ account, co_host }) => ({ person: person(account), co_host }));
     return {
       room_id: room.id,
       title: room.title,
@@ -603,7 +710,14 @@ export class MockServer {
       control: isHostOrCoHost(role)
         ? {
             guest_entry: room.guest_entry,
-            invited: invited.sort((a, b) => (a.person.display_name < b.person.display_name ? -1 : 1)),
+            invited: room.invited.map((one): InvitedPerson => ({
+              id: one.id,
+              // Co-hosts have not typed it.
+              email: role === "host" ? one.email : null,
+              // Whoever asks always finds their own.
+              display_name: one.account === login.account ? login.account.display_name : nameFor(one),
+              co_host: one.co_host,
+            })),
             link_replaced: room.replaced && { by: person(room.replaced.by), at: room.replaced.at },
             waiting: this.waiting(room).length,
           }
@@ -619,8 +733,10 @@ export class MockServer {
       if (method === "POST") return { body: this.meeting(this.createRoom(mine.account, body as CreateRoomRequest), mine) };
       const count = Number(query.get("count") ?? 20);
       if (!(count >= 1 && count <= 500)) throw new Refusal("invalid_request");
+      // Several can be made within one millisecond, and the newest is on top then too.
       const all = this.rooms
         .filter((room) => roleOf(mine, room) !== "guest")
+        .reverse()
         .sort((a, b) => b.last_used_at - a.last_used_at || b.created_at - a.created_at);
       return { body: { meetings: all.slice(0, count).map((room) => this.meeting(room, mine)), more: all.length > count } };
     }
@@ -672,24 +788,31 @@ export class MockServer {
         this.setGuestEntry(room, (body as GuestEntrySetting).guest_entry);
         await this.publish(room);
         break;
-      case "PUT invited": {
+      case "POST invited": {
         room = this.require(question, isHost);
-        const added = this.accounts.find(which!);
-        if (!added || added === room.owner) throw new Refusal("invalid_request");
-        const { co_host } = body as InvitedSetting;
-        const invited = [...room.invited.filter(({ account }) => account !== added), { account: added, co_host }];
-        if (invited.length > maxInvited || invited.filter((one) => one.co_host).length > maxCoHosts) {
-          throw new Refusal("conflict");
+        const { email, co_host } = body as InvitedAddress;
+        const address = this.registering.anyAddress(email);
+        const known = room.invited.find((one) => one.email === address);
+        if (!known) this.setInvited(room, [...room.invited, this.invite(room.owner, address, co_host)]);
+        // Meanwhile somebody can have the address that has waited here. The mark stays.
+        else if (!known.account) {
+          const { account, has_come } = this.invite(room.owner, address, co_host);
+          Object.assign(known, { account, has_come });
+          void this.keepRoles();
         }
-        room.invited = invited;
-        void this.keepRoles();
         break;
       }
-      case "DELETE invited":
+      case "PUT invited":
+      case "DELETE invited": {
         room = this.require(question, isHost);
-        room.invited = room.invited.filter(({ account }) => account.id !== which);
-        void this.keepRoles();
+        const chosen = room.invited.find(({ id }) => id === which);
+        if (!chosen) throw new Refusal("not_found");
+        const others = room.invited.filter((one) => one !== chosen);
+        const { co_host } = (body ?? {}) as InvitedSetting;
+        const changed = room.invited.map((one) => (one === chosen ? { ...one, co_host } : one));
+        this.setInvited(room, method === "PUT" ? changed : others);
         break;
+      }
       case "POST invite":
         room = this.require(question, isHostOrCoHost);
         await this.replaceInvite(room, login!.account);
@@ -705,10 +828,8 @@ export class MockServer {
   }
 
   private createRoom(owner: StoredAccount, { title, invited, guest_entry, recording_access }: CreateRoomRequest): Room {
-    const listed = invited.map(({ account_id, co_host }) => ({ account: this.accounts.find(account_id), co_host }));
-    const accounts = new Set(listed.map(({ account }) => account));
-    const tooMany = listed.length > maxInvited || listed.filter(({ co_host }) => co_host).length > maxCoHosts;
-    if (accounts.has(undefined) || accounts.has(owner) || accounts.size < listed.length || tooMany) {
+    const people = invited.map(({ email, co_host }) => ({ email: this.registering.anyAddress(email), co_host }));
+    if (new Set(people.map(({ email }) => email)).size < people.length || isTooLong(people)) {
       throw new Refusal("invalid_request");
     }
     const now = this.now();
@@ -720,7 +841,7 @@ export class MockServer {
       replaced: null,
       guest_entry,
       recording_access,
-      invited: listed as Room["invited"],
+      invited: people.map(({ email, co_host }) => this.invite(owner, email, co_host)),
       requests: [],
       members: [],
       created_at: now,
@@ -733,6 +854,57 @@ export class MockServer {
     this.rooms.push(room);
     this.lastRoomId = room.id;
     return room;
+  }
+
+  // The invited people
+
+  /** Every entry in the lists of this host, the last one first. */
+  private invitedBy(host: StoredAccount): Invited[] {
+    const all = this.rooms.filter(({ owner }) => owner === host).flatMap(({ invited }) => invited);
+    return all.sort((a, b) => b.place - a.place);
+  }
+
+  /** Every address once, and only those that could be invited again. */
+  private invitedBefore(host: StoredAccount): KnownPerson[] {
+    const people = new Map<string, string | null>();
+    for (const one of this.invitedBy(host)) {
+      const canBe = one.account ? one.account !== host : this.registering.mail;
+      if (one.email && canBe) people.set(one.email, people.get(one.email) ?? nameFor(one));
+    }
+    return [...people].map(([email, display_name]) => ({ email, display_name }));
+  }
+
+  /** An entry for a list of this host: for whoever has the address, or has had it when this host used it last. */
+  private invite(host: StoredAccount, email: string, co_host: boolean): Invited {
+    const before = this.invitedBy(host).filter((one) => one.email === email && one.account);
+    const account = this.accounts.withAddress(email) ?? before[0]?.account ?? null;
+    if (account === host) throw new Refusal("invalid_request");
+    if (!account && !this.registering.mail) {
+      this.registering.countUnknown(host);
+      throw new Refusal("address_unknown", { email });
+    }
+    const has_come = before.some((one) => one.account === account && one.has_come);
+    return { id: randomUUID(), email, account, co_host, has_come, place: this.invitations++ };
+  }
+
+  private setInvited(room: Room, invited: Invited[]) {
+    if (isTooLong(invited)) throw new Refusal("conflict");
+    room.invited = invited;
+    void this.keepRoles();
+  }
+
+  /** This account has its address from now on. Only a proven one finds the invitations that have waited for it. */
+  private bindInvitations(account: StoredAccount) {
+    for (const one of this.rooms.flatMap(({ invited }) => invited)) {
+      if (one.email !== account.email) continue;
+      if (one.account && one.account !== account) one.email = null;
+      else if (account.email_proven) one.account = account;
+    }
+  }
+
+  /** Whoever comes in with a login tells the host their name. */
+  private hasCome(room: Room, login: Login | null) {
+    for (const one of this.invitedBy(room.owner)) if (login && one.account === login.account) one.has_come = true;
   }
 
   /** Those who wait come in, or have to do without. It touches nobody who is in the call. */
@@ -759,7 +931,7 @@ export class MockServer {
     if (!canRemove(askedBy, roleOf(member.login, room))) throw new Refusal("forbidden");
     const account = member.login && !member.login.ended ? member.login.account : null;
     const isTheirs = (login: Login | null) => account !== null && login?.account === account;
-    room.invited = room.invited.filter((one) => one.account !== account);
+    room.invited = room.invited.filter((one) => account === null || one.account !== account);
     room.requests = room.requests.filter(({ login }) => !isTheirs(login));
     const gone = room.members.filter((other) => other === member || isTheirs(other.login));
     for (const other of gone) other.session = null;
@@ -855,6 +1027,7 @@ export class MockServer {
     const member = { room, participant: `p-${randomUUID()}`, name: letIn?.name ?? typed, login, session, seen_at: now };
     room.members.push(member);
     room.last_used_at = now;
+    this.hasCome(room, login);
     return this.admit(member, session, login);
   }
 
@@ -864,6 +1037,7 @@ export class MockServer {
     if (room.id !== path[1]) throw new Refusal("forbidden");
     if (seen_at <= this.now() - 10 * minute) requireEntry(roleOf(login, room), room, false);
     member.login = login;
+    this.hasCome(room, login);
     void this.keepRoles();
     return this.admit(member, session, login);
   }

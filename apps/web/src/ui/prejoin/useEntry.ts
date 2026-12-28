@@ -3,6 +3,7 @@ import { useEffect, useReducer, useRef, useState } from "react";
 import {
   askToComeIn,
   checkEntryRequest,
+  codeOf,
   getInvite,
   joinRoom,
   rejoinRoom,
@@ -11,7 +12,7 @@ import {
   withdrawEntryRequest,
   type ApiFailure,
 } from "../../api";
-import type { ErrorCode, InviteInfo, JoinResponse } from "../../generated/protocol";
+import type { InviteInfo, JoinResponse } from "../../generated/protocol";
 import { apiMessage, connectMessage } from "../../logic/messages";
 import { isActive } from "../../logic/recording";
 import { CallSession, connectFailure } from "../../media";
@@ -66,8 +67,6 @@ type Now = {
 };
 
 type Joined = (join: JoinResponse, session: CallSession, stay: Stay) => void;
-
-const codeOf = (failure: ApiFailure): ErrorCode | null => (failure.kind === "api" ? failure.code : null);
 
 /**
  * `problem` is what has brought somebody back to this page. `joined` is for whoever has joined already, has never been

@@ -7,13 +7,15 @@ type Props = {
   onClose: () => void;
   /** Its buttons, if it can get long: in a low window only what is above them scrolls, and they stay in sight. */
   foot?: ReactNode;
+  /** Not by a press beside it, where a slip of the hand would lose something. The keyboard closes it as always. */
+  staysOpen?: boolean;
   /** What had the focus before has gone meanwhile. Without this the heading of the page gets it. */
   onLostFocus?: () => void;
   children: ReactNode;
 };
 
 /** Open for as long as it is rendered. The browser keeps the focus inside and gives it back afterwards. */
-export function Dialog({ title, onClose, foot, onLostFocus, children }: Props) {
+export function Dialog({ title, onClose, foot, staysOpen, onLostFocus, children }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const heading = useId();
 
@@ -35,7 +37,7 @@ export function Dialog({ title, onClose, foot, onLostFocus, children }: Props) {
       onCancel={onClose}
       onClose={({ currentTarget }) => currentTarget.isConnected && !currentTarget.open && onClose()}
       // The area around the dialog belongs to it too.
-      onClick={(event) => event.target === event.currentTarget && onClose()}
+      onClick={(event) => !staysOpen && event.target === event.currentTarget && onClose()}
     >
       <div className="spread heading">
         <h2 id={heading}>{title}</h2>

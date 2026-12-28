@@ -1,56 +1,56 @@
-//! Where an administrator makes accounts, and helps those who cannot get in.
+//! What an administrator does about the accounts of all: who may register, the links for it, and the list of those who
+//! have.
+
+pub mod links;
+pub mod registering;
 
 use std::collections::HashMap;
 
 use clowdermeet_protocol::{
-    Account, AccountId, CreateAccountRequest, ErrorCode, ManagedAccount, PasswordLink,
-    UpdateAccountRequest,
+    Account, AccountId, ErrorCode, ManagedAccount, RegisteringSettings, RegistrationLinkEntry,
 };
-use gpui_kit::component::input::InputState;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, SharedString, Subscription,
-    Task, Window, canvas, div, px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Role, SharedString, Subscription,
+    Task, TestSupportExt as _, Window, div, px,
 };
 
-use super::account::parts::{
-    BELOW, Send, TextField, card_heading, list_card, row, top, with_account,
-};
+use super::account::parts::{BELOW, list_card, row, top, with_account};
 use super::backdrop::Behind;
 use super::button::{Button, Skin};
 use super::choice::helper;
-use super::dialog::{Opened, Question, Sheet, problem_in, wide};
-use super::field::link_field;
+use super::dialog::{Opened, Question, present_password};
 use super::icon::{self, Icon};
-use super::page::{Page, column, problem};
+use super::page::{Page, column};
 use super::parts::{avatar, tag};
 use super::popup::{Choice, menu};
+use super::secret::{PasswordEvent, PasswordField, Secrets};
 use super::shared::Shared;
 use super::space::Space;
 use super::theme::{self, Typed as _};
-use super::words::LINK_COPIED;
-use super::words::account::{ACCOUNTS, NAME_IS_SEEN, managed as words};
+use super::words::account::own::{CHANGE_IT, WRONG_CURRENT};
+use super::words::account::{ACCOUNTS, managed as words};
+use super::words::registering::who;
 use super::{Go, page_state};
 use crate::api::Failure;
-use crate::backend::Reply;
+use crate::backend::AccountChange;
+use links::Links;
+use registering::Registering;
 
 pub struct Accounts {
     shared: Shared,
     content: Content,
+    /// For all that stands here. Whatever changes something of it drops the answer, which would be from before.
     asking: Task<()>,
-    /// The account that somebody makes.
-    created: Form,
-    /// The password link that was just made. Nobody can ask for it again.
-    link: Option<NewLink>,
-    /// A link for somebody without a password, which needs no question.
-    linking: Task<()>,
+    registering: Registering,
+    links: Links,
     /// What was done in the list and did not work.
     problem: Option<SharedString>,
     /// The buttons that open the menus. They get the keyboard back.
     openers: HashMap<AccountId, FocusHandle>,
     list: FocusHandle,
-    over: Option<Over>,
+    asked: Option<Asked>,
     page: Page,
     _login: Subscription,
 }
@@ -60,179 +60,96 @@ enum Content {
     Failed(Failure),
     /// Not an administrator, or not any more.
     Forbidden,
-    Here(Vec<ManagedAccount>),
+    Here(Everything),
 }
 
-/// Address and name of an account that is made or changed.
-struct Form {
-    email: Entity<TextField>,
-    name: Entity<TextField>,
-    /// On its way.
+/// As the server had it last.
+struct Everything {
+    registering: RegisteringSettings,
+    /// The newest first.
+    links: Vec<RegistrationLinkEntry>,
+    accounts: Vec<ManagedAccount>,
+}
+
+/// Asks before somebody loses something by it, or can do much.
+struct Asked {
+    about: About,
+    /// Of whoever is asked. Only making somebody an administrator needs it.
+    password: Option<Entity<PasswordField>>,
     busy: bool,
     problem: Option<SharedString>,
-    _sent: [Subscription; 2],
+    opened: Opened,
+    _password: Option<Subscription>,
 }
 
-struct NewLink {
-    /// Whose it is.
-    name: String,
-    url: String,
-    input: Entity<InputState>,
-    /// It has just come, and may be far from what is in sight.
-    is_sought: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum About {
+    Account(ManagedAccount, AccountChange),
+    /// That everybody may register.
+    Anybody,
 }
 
-/// What lies over the page.
-enum Over {
-    Edit {
-        account: ManagedAccount,
-        form: Form,
-        opened: Opened,
-    },
-    Question {
-        about: Loss,
-        account: ManagedAccount,
-        busy: bool,
-        problem: Option<SharedString>,
-        opened: Opened,
-    },
-}
-
-/// What takes the login away from somebody, and is only done after a question.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Loss {
-    Stop,
-    Link,
+/// Something to know about what stands beside it.
+fn note(id: &'static str, text: impl Into<SharedString>) -> AnyElement {
+    let text = text.into();
+    helper(text.clone())
+        .id(id)
+        .role(Role::Label)
+        .aria_label(text)
+        .test_support()
+        .into_any_element()
 }
 
 impl EventEmitter<Go> for Accounts {}
-
-impl Form {
-    /// `send` runs after Return.
-    fn new(
-        [email_id, name_id]: [&'static str; 2],
-        [email, name]: [&str; 2],
-        send: fn(&mut Accounts, &mut Window, &mut Context<Accounts>),
-        window: &mut Window,
-        cx: &mut Context<Accounts>,
-    ) -> Self {
-        let email = TextField::email(email_id, email, window, cx);
-        let name = TextField::name(name_id, name, window, cx);
-        let sent = [&email, &name].map(|field| {
-            cx.subscribe_in(field, window, move |this, _, Send, window, cx| {
-                send(this, window, cx);
-            })
-        });
-        Self {
-            email,
-            name,
-            busy: false,
-            problem: None,
-            _sent: sent,
-        }
-    }
-
-    /// What was typed, once it is ready to be sent. From then on it is on its way.
-    fn send(&mut self, window: &mut Window, cx: &mut App) -> Option<(String, String)> {
-        if self.busy {
-            return None;
-        }
-        let [email, name] = [&self.email, &self.name];
-        let email = email.update(cx, |email, cx| email.filled_in(window, cx))?;
-        let name = name.update(cx, |name, cx| name.filled_in(window, cx))?;
-        self.busy = true;
-        self.problem = None;
-        Some((email, name))
-    }
-
-    fn failed(&mut self, failure: &Failure) {
-        self.busy = false;
-        self.problem = Some(match failure {
-            // Two accounts cannot have the same address or name.
-            Failure::Refused(ErrorCode::Conflict) => words::TAKEN.into(),
-            failure => failure.to_string().into(),
-        });
-    }
-
-    fn render_name(&self) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(9.))
-            .child(self.name.clone())
-            .child(helper(NAME_IS_SEEN))
-    }
-}
-
-impl Loss {
-    fn id(self) -> &'static str {
-        match self {
-            Self::Stop => "stop-question",
-            Self::Link => "link-question",
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Stop => words::STOP_ACCOUNT,
-            Self::Link => words::NEW_LINK,
-        }
-    }
-
-    fn confirm(self) -> &'static str {
-        match self {
-            Self::Stop => words::STOP,
-            Self::Link => "発行する",
-        }
-    }
-
-    fn text(self, name: &str) -> String {
-        match self {
-            Self::Stop => words::stop_text(name),
-            Self::Link => words::new_link_text(name),
-        }
-    }
-}
 
 impl Accounts {
     pub fn new(shared: Shared, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let page = Page::new(Behind::Glow, &shared, cx);
         page.focus.focus(window, cx);
         let login = cx.observe(&shared.login, |_, _, cx| cx.notify());
-        let ids = ["new-email", "new-name"];
         let mut accounts = Self {
             shared,
             content: Content::Loading,
             asking: Task::ready(()),
-            created: Form::new(ids, ["", ""], Self::create, window, cx),
-            link: None,
-            linking: Task::ready(()),
+            registering: Registering::new(window, cx),
+            links: Links::new(cx),
             problem: None,
             openers: HashMap::new(),
             list: cx.focus_handle(),
-            over: None,
+            asked: None,
             page,
             _login: login,
         };
-        accounts.load(window, cx);
+        accounts.refresh(window, cx);
         accounts
     }
 
-    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.content = Content::Loading;
-        cx.notify();
+    /// What is there stays there until the answer comes, and also if none comes.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backend = &self.shared.backend;
-        let answer = with_account(&**backend, backend.accounts());
+        let (registering, links, accounts) = (
+            backend.registering(),
+            backend.registration_links(),
+            backend.accounts(),
+        );
+        let everything = Box::pin(async move {
+            Ok(Everything {
+                registering: registering.await?,
+                links: links.await?,
+                accounts: accounts.await?,
+            })
+        });
+        let answer = with_account(&**backend, everything);
         self.asking = cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match answer {
-                    Ok((account, accounts)) => {
+                    Ok((account, everything)) => {
                         this.take_own(account, cx);
-                        this.show(accounts, cx);
+                        this.show(everything, window, cx);
                     }
                     Err(failure) => {
-                        if this.may_go_on(&failure, window, cx) {
+                        if this.may_go_on(&failure, window, cx) && this.everything().is_none() {
                             this.content = Content::Failed(failure);
                         }
                     }
@@ -242,37 +159,55 @@ impl Accounts {
         });
     }
 
+    fn load_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.content = Content::Loading;
+        self.page.focus.focus(window, cx);
+        self.refresh(window, cx);
+        cx.notify();
+    }
+
     fn is_forbidden(&self, cx: &App) -> bool {
         let account = self.shared.login.read(cx).account();
         account.is_some_and(|account| !account.is_admin)
     }
 
-    fn show(&mut self, accounts: Vec<ManagedAccount>, cx: &mut Context<Self>) {
-        for account in &accounts {
+    fn show(&mut self, everything: Everything, window: &mut Window, cx: &mut Context<Self>) {
+        for account in &everything.accounts {
             let opener = self.openers.entry(account.id.clone());
             opener.or_insert_with(|| cx.focus_handle());
         }
-        self.content = Content::Here(accounts);
+        if self.everything().is_none() {
+            self.registering.begin(&everything.registering, window, cx);
+        }
+        self.content = Content::Here(everything);
+        self.show_links(window, cx);
+    }
+
+    fn show_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Here(everything) = &self.content {
+            self.links.show(&everything.links, window, cx);
+        }
+    }
+
+    fn everything(&self) -> Option<&Everything> {
+        match &self.content {
+            Content::Here(everything) => Some(everything),
+            _ => None,
+        }
+    }
+
+    /// The server has said what has become of a part of it.
+    fn change(&mut self, change: impl FnOnce(&mut Everything)) {
+        if let Content::Here(everything) = &mut self.content {
+            change(everything);
+            self.asking = Task::ready(());
+        }
     }
 
     fn take_own(&self, account: Account, cx: &mut Context<Self>) {
         self.shared
             .login
             .update(cx, |login, cx| login.changed(account, cx));
-    }
-
-    fn change_list(&mut self, change: impl FnOnce(&mut Vec<ManagedAccount>)) {
-        if let Content::Here(accounts) = &mut self.content {
-            change(accounts);
-        }
-    }
-
-    fn show_changed(&mut self, changed: ManagedAccount) {
-        self.change_list(|accounts| {
-            if let Some(account) = accounts.iter_mut().find(|one| one.id == changed.id) {
-                *account = changed;
-            }
-        });
     }
 
     /// Whether the page still stands after this failure. Whoever is no administrator any more sees nothing of it.
@@ -291,222 +226,127 @@ impl Accounts {
         });
         if is_over {
             self.content = Content::Forbidden;
-            self.link = None;
-            self.over = None;
+            self.asked = None;
             self.page.focus.focus(window, cx);
         }
         !is_over
     }
 
-    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((email, display_name)) = self.created.send(window, cx) else {
-            return cx.notify();
-        };
-        let request = CreateAccountRequest {
-            email,
-            display_name,
-        };
-        let answer = self.shared.backend.create_account(request);
-        cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                match answer {
-                    Ok(answer) => {
-                        this.created.busy = false;
-                        for field in [&this.created.email, &this.created.name] {
-                            field.update(cx, |field, cx| field.set("", window, cx));
-                        }
-                        let account = answer.account;
-                        this.show_link(&account.display_name, answer.password_link, window, cx);
-                        let opener = this.openers.entry(account.id.clone());
-                        opener.or_insert_with(|| cx.focus_handle());
-                        this.change_list(|accounts| accounts.push(account));
-                    }
-                    Err(failure) => {
-                        if this.may_go_on(&failure, window, cx) {
-                            this.created.failed(&failure);
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// It gets the keyboard and is selected.
-    fn show_link(
-        &mut self,
-        name: &str,
-        PasswordLink { url }: PasswordLink,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let shown = url.clone();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(shown));
-        input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
-        self.link = Some(NewLink {
-            name: name.to_owned(),
-            url,
-            input,
-            is_sought: true,
-        });
-    }
-
-    fn copy_link(&self, cx: &mut Context<Self>) {
-        if let Some(link) = &self.link {
-            (self.shared.outside.copy)(link.url.clone(), cx);
-            self.page.say(LINK_COPIED, cx);
-        }
-    }
-
-    /// Asks first if there is a password to lose.
-    fn ask_for_link(
+    fn ask_about(
         &mut self,
         account: ManagedAccount,
+        change: AccountChange,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if account.has_password {
-            return self.ask(Loss::Link, account, window, cx);
-        }
         self.problem = None;
-        // They may have used their first link since the list was loaded.
-        let answer = self.shared.backend.accounts();
-        self.linking = cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            let making = this.update_in(cx, |this, window, cx| {
-                let accounts = match answer {
-                    Ok(accounts) => accounts,
-                    Err(failure) => {
-                        this.failed_in_list(&failure, window, cx);
-                        return None;
-                    }
-                };
-                let now = accounts.iter().find(|one| one.id == account.id);
-                let now = now.cloned().unwrap_or(account);
-                this.show(accounts, cx);
-                cx.notify();
-                if now.has_password {
-                    this.ask(Loss::Link, now, window, cx);
-                    return None;
-                }
-                let making = this.shared.backend.password_link(now.id.clone());
-                Some((now, making))
-            });
-            let Ok(Some((account, making))) = making else {
-                return;
-            };
-            let answer = making.await;
-            let _ = this.update_in(cx, |this, window, cx| match answer {
-                Ok(link) => this.take_link(&account, link, window, cx),
-                Err(failure) => this.failed_in_list(&failure, window, cx),
-            });
-        });
         cx.notify();
-    }
-
-    /// The password of the account and its logins have ended with it.
-    fn take_link(
-        &mut self,
-        account: &ManagedAccount,
-        link: PasswordLink,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_link(&account.display_name, link, window, cx);
-        self.change_list(|accounts| {
-            if let Some(one) = accounts.iter_mut().find(|one| one.id == account.id) {
-                one.has_password = false;
+        let password = match change {
+            AccountChange::MakeAdministrator => {
+                let password = present_password(self.shared.outside.secrets, window, cx);
+                if password.is_none() {
+                    return self.show_on_the_web(cx);
+                }
+                password
             }
-        });
-        cx.notify();
+            _ => None,
+        };
+        // The keyboard goes back to the button that has opened the menu of this account.
+        let opener = self.openers.get(&account.id).unwrap_or(&self.list).clone();
+        let about = About::Account(account, change);
+        self.ask_first(about, password, Some(&opener), window, cx);
     }
 
-    fn failed_in_list(&mut self, failure: &Failure, window: &mut Window, cx: &mut Context<Self>) {
-        if self.may_go_on(failure, window, cx) {
-            self.problem = Some(failure.to_string().into());
-        }
-        cx.notify();
-    }
-
-    /// The keyboard goes back to the button that has opened the menu of this account.
-    fn open_over(&self, account: &AccountId, window: &mut Window, cx: &mut App) -> Opened {
-        let opener = self.openers.get(account).unwrap_or(&self.list);
-        Opened::new(window, cx).back_to(opener)
-    }
-
-    fn ask(
+    /// Without `back_to` the keyboard goes back to where it is now.
+    fn ask_first(
         &mut self,
-        about: Loss,
-        account: ManagedAccount,
+        about: About,
+        password: Option<Entity<PasswordField>>,
+        back_to: Option<&FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.problem = None;
-        self.over = Some(Over::Question {
+        let opened = Opened::new(window, cx);
+        let opened = match back_to {
+            Some(back_to) => opened.back_to(back_to),
+            None => opened,
+        };
+        let heard = password.as_ref().map(|password| {
+            password.update(cx, |password, cx| password.focus(window, cx));
+            cx.subscribe_in(password, window, |this, _, event, window, cx| match event {
+                PasswordEvent::Send => this.confirm(window, cx),
+                PasswordEvent::Leave => this.give_up(window, cx),
+                PasswordEvent::Changed => {}
+            })
+        });
+        self.asked = Some(Asked {
             about,
-            opened: self.open_over(&account.id, window, cx),
-            account,
+            password,
             busy: false,
             problem: None,
+            opened,
+            _password: heard,
         });
         cx.notify();
     }
 
-    fn edit(&mut self, account: ManagedAccount, window: &mut Window, cx: &mut Context<Self>) {
-        self.problem = None;
-        let ids = ["edit-email", "edit-name"];
-        let now = [&*account.email, &*account.display_name];
-        self.over = Some(Over::Edit {
-            form: Form::new(ids, now, Self::change, window, cx),
-            opened: self.open_over(&account.id, window, cx),
-            account,
-        });
-        cx.notify();
-    }
-
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Over::Edit { opened, .. } | Over::Question { opened, .. }) = self.over.take() {
+    fn give_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Asked { about, opened, .. }) = self.asked.take() {
             opened.close(window, cx);
+            if about == About::Anybody {
+                self.show_what_counts(window, cx);
+            }
             cx.notify();
         }
     }
 
-    /// Sends what was typed in `edit`.
-    fn change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Over::Edit { account, form, .. }) = &mut self.over else {
+    /// The same page on the web, where the password is typed if it is not typed here.
+    fn show_on_the_web(&mut self, cx: &mut Context<Self>) {
+        let opening = self.shared.open_on_the_web("accounts", cx);
+        cx.spawn(async move |this, cx| {
+            let Err(failure) = opening.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.problem = Some(failure.to_string().into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(asked) = self.asked.as_mut().filter(|one| !one.busy) else {
             return;
         };
-        let Some((email, display_name)) = form.send(window, cx) else {
-            return cx.notify();
+        let by = match &asked.password {
+            Some(password) if password.read(cx).is_empty(cx) => {
+                return password.update(cx, |password, cx| password.refuse_empty(window, cx));
+            }
+            Some(password) => Some(password.read(cx).read(cx)),
+            None => None,
         };
-        let id = account.id.clone();
-        let request = UpdateAccountRequest {
-            email,
-            display_name,
-            disabled: account.disabled,
+        asked.busy = true;
+        asked.problem = None;
+        cx.notify();
+        let about = asked.about.clone();
+        let About::Account(account, change) = &about else {
+            return self.let_anybody(window, cx);
         };
-        let answer = self.shared.backend.change_account(id.clone(), request);
+        let was_administrator = account.is_admin;
+        let backend = &self.shared.backend;
+        let answer = backend.change_account(account.id.clone(), *change, by);
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match answer {
                     Ok(changed) => {
-                        this.take_changed(changed, cx);
-                        if this.sent_form(&id).is_some() {
-                            this.close(window, cx);
-                        }
+                        this.close_question(&about, window, cx);
+                        this.show_changed(changed, was_administrator, window, cx);
                     }
                     Err(failure) => {
-                        if this.may_go_on(&failure, window, cx)
-                            && let Some(form) = this.sent_form(&id)
-                        {
-                            form.failed(&failure);
+                        if this.may_go_on(&failure, window, cx) {
+                            this.fail_question(&about, &failure, window, cx);
                         }
                     }
                 }
@@ -514,29 +354,59 @@ impl Accounts {
             });
         })
         .detach();
+    }
+
+    /// The question whose answer is on its way, if it is still this one.
+    fn waiting(&mut self, about: &About) -> Option<&mut Asked> {
+        let asked = self.asked.as_mut();
+        asked.filter(|asked| asked.busy && asked.about == *about)
+    }
+
+    /// It is done. Another question that is there by now stays.
+    fn close_question(&mut self, about: &About, window: &mut Window, cx: &mut Context<Self>) {
+        if self.waiting(about).is_some() {
+            self.give_up(window, cx);
+        }
+    }
+
+    fn fail_question(
+        &mut self,
+        about: &About,
+        failure: &Failure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(asked) = self.waiting(about) else {
+            return;
+        };
+        asked.busy = false;
+        asked.problem = Some(match failure {
+            Failure::Refused(ErrorCode::LoginFailed) => WRONG_CURRENT.into(),
+            failure => failure.to_string().into(),
+        });
+        if let Some(password) = asked.password.clone() {
+            password.update(cx, |password, cx| password.focus(window, cx));
+        }
         cx.notify();
     }
 
-    /// The one in the dialog, if it still waits for the answer about this account.
-    fn sent_form(&mut self, id: &AccountId) -> Option<&mut Form> {
-        match &mut self.over {
-            Some(Over::Edit { account, form, .. }) if account.id == *id && form.busy => Some(form),
-            _ => None,
+    fn show_changed(
+        &mut self,
+        changed: ManagedAccount,
+        was_administrator: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_administrator = changed.is_admin && !changed.disabled;
+        self.change(|all| {
+            if let Some(account) = all.accounts.iter_mut().find(|one| one.id == changed.id) {
+                *account = changed;
+            }
+        });
+        if was_administrator && !is_administrator {
+            // The links that they have made for others to register have ended too.
+            self.refresh(window, cx);
         }
-    }
-
-    /// The own one stands in the bar too.
-    fn take_changed(&mut self, changed: ManagedAccount, cx: &mut Context<Self>) {
-        if self.is_own(&changed.id, cx) {
-            let own = Account {
-                id: changed.id.clone(),
-                email: changed.email.clone(),
-                display_name: changed.display_name.clone(),
-                is_admin: changed.is_admin,
-            };
-            self.take_own(own, cx);
-        }
-        self.show_changed(changed);
     }
 
     fn is_own(&self, id: &AccountId, cx: &App) -> bool {
@@ -544,95 +414,27 @@ impl Accounts {
         own.is_some_and(|own| own.id == *id)
     }
 
-    fn set_disabled(&self, account: &ManagedAccount, disabled: bool) -> Reply<ManagedAccount> {
-        let request = UpdateAccountRequest {
-            email: account.email.clone(),
-            display_name: account.display_name.clone(),
-            disabled,
-        };
-        self.shared
-            .backend
-            .change_account(account.id.clone(), request)
-    }
-
-    fn ask_to_stop(
-        &mut self,
-        account: ManagedAccount,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ask(Loss::Stop, account, window, cx);
-    }
-
     fn resume(&mut self, account: ManagedAccount, window: &mut Window, cx: &mut Context<Self>) {
         self.problem = None;
-        let answer = self.set_disabled(&account, false);
+        let backend = &self.shared.backend;
+        let answer = backend.change_account(account.id, AccountChange::Resume, None);
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match answer {
-                    Ok(changed) => this.take_changed(changed, cx),
-                    Err(failure) => this.failed_in_list(&failure, window, cx),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Does what `ask` has asked about.
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Over::Question {
-            about,
-            account,
-            busy,
-            problem,
-            ..
-        }) = &mut self.over
-        else {
-            return;
-        };
-        if std::mem::replace(busy, true) {
-            return;
-        }
-        *problem = None;
-        let (about, account) = (*about, account.clone());
-        let answer: Reply<Lost> = match about {
-            Loss::Stop => {
-                let answer = self.set_disabled(&account, true);
-                Box::pin(async move { Ok(Lost::Stopped(answer.await?)) })
-            }
-            Loss::Link => {
-                let answer = self.shared.backend.password_link(account.id.clone());
-                Box::pin(async move { Ok(Lost::Link(answer.await?)) })
-            }
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let still_waits = matches!(
-                    &this.over,
-                    Some(Over::Question { about: now, account: one, busy: true, .. })
-                        if *now == about && one.id == account.id
-                );
-                match answer {
-                    Ok(lost) => {
-                        if still_waits {
-                            this.close(window, cx);
-                        }
-                        match lost {
-                            Lost::Stopped(changed) => this.take_changed(changed, cx),
-                            Lost::Link(link) => this.take_link(&account, link, window, cx),
-                        }
+                    Ok(changed) => {
+                        let sends_mail = this.everything().is_some_and(|all| all.registering.mail);
+                        // Their old password does not work any more, so this says how they get a new one.
+                        let said = match sends_mail && changed.email_proven {
+                            true => words::RESUMED,
+                            false => words::RESUMED_WITHOUT_MAIL,
+                        };
+                        this.page.say(said, cx);
+                        this.show_changed(changed, false, window, cx);
                     }
                     Err(failure) => {
-                        if this.may_go_on(&failure, window, cx)
-                            && still_waits
-                            && let Some(Over::Question { busy, problem, .. }) = &mut this.over
-                        {
-                            *busy = false;
-                            *problem = Some(failure.to_string().into());
+                        if this.may_go_on(&failure, window, cx) {
+                            this.problem = Some(failure.to_string().into());
                         }
                     }
                 }
@@ -641,73 +443,6 @@ impl Accounts {
         })
         .detach();
         cx.notify();
-    }
-
-    fn render_create(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let form = &self.created;
-        let word = match form.busy {
-            true => "作成しています…",
-            false => "作成してリンクを発行",
-        };
-        let button = Button::new("create-account", word, Skin::PRIMARY)
-            .w_full()
-            .h(px(46.))
-            .busy(form.busy)
-            .child(word)
-            .when(!form.busy, |button| button.icon(Icon::Right, icon::SMALL))
-            .on_click(cx.listener(|this, _, window, cx| this.create(window, cx)));
-        let failed = form.problem.clone();
-        let failed = failed.map(|text| problem("create-problem", text).into_any_element());
-        let fields = [
-            card_heading("create-title", words::CREATE).into_any_element(),
-            form.email.clone().into_any_element(),
-            form.render_name().into_any_element(),
-        ];
-        let parts = fields.into_iter().chain(failed);
-        parts.chain([button.into_any_element()]).collect()
-    }
-
-    fn render_link(&self, link: &NewLink, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let copying = cx.entity();
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .gap(px(9.))
-            .child(self.seek_link(cx))
-            .child(link_field(
-                "account-link",
-                words::password_link_of(&link.name),
-                &link.input,
-                move |_, cx| copying.update(cx, |this, cx| this.copy_link(cx)),
-                window,
-                cx,
-            ))
-            .child(helper(words::PASSWORD_LINK_ONCE))
-            .into_any_element()
-    }
-
-    /// Scrolls the page to a link that has just come. The button for it may be far below.
-    fn seek_link(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let this = cx.entity();
-        let look = canvas(
-            move |bounds, window, cx| {
-                let is_sought = this.update(cx, |this, _| {
-                    let link = this.link.as_mut();
-                    let is_sought = link.is_some_and(|link| std::mem::take(&mut link.is_sought));
-                    if is_sought {
-                        this.page.bring_into_view(bounds);
-                    }
-                    is_sought
-                });
-                if is_sought {
-                    // This picture is still the one before.
-                    window.defer(cx, move |_, cx| this.update(cx, |_, cx| cx.notify()));
-                }
-            },
-            |_, (), _, _| {},
-        );
-        look.absolute().size_full()
     }
 
     fn render_account(
@@ -724,6 +459,7 @@ impl Accounts {
         let tags = [
             (account.is_admin, "管理者"),
             (!account.has_password, "パスワード未設定"),
+            (!account.email_proven, words::UNPROVEN),
             (account.disabled, "停止中"),
         ];
         let tags: Vec<_> = tags
@@ -759,129 +495,168 @@ impl Accounts {
             .min_w_0()
             .child(first_line)
             .child(div().typed(BELOW).text_color(theme::QUIET).child(email));
-        let more = Button::new(id("more"), words::actions_for(&name), Skin::BARE)
-            .tip()
-            .size(px(if small { 38. } else { 31. }))
-            .icon(Icon::More, icon::SMALL)
-            .when_some(self.openers.get(&account.id), |button, opener| {
-                button.track_focus(opener)
-            });
+        let more = Button::new(
+            id("more"),
+            words::actions_for(&name, &account.email),
+            Skin::BARE,
+        )
+        .tip()
+        .size(px(if small { 38. } else { 31. }))
+        .icon(Icon::More, icon::SMALL)
+        .when_some(self.openers.get(&account.id), |button, opener| {
+            button.track_focus(opener)
+        });
+        // Nobody stops themselves, or takes the role from themselves.
+        let menu = (!self.is_own(&account.id, cx)).then(|| {
+            let choices = self.choices(account, cx);
+            menu(id("menu"), more, false, None, choices, space)
+        });
         row(id("account"), is_first, space)
             .aria_label(said)
             .child(avatar(&name, px(32.)))
             .child(about)
-            .child(menu(
-                id("menu"),
-                more,
-                false,
-                None,
-                self.choices(account, cx),
-                space,
-            ))
+            .children(menu)
     }
 
     /// What there is to do about an account.
     fn choices(&self, account: &ManagedAccount, cx: &mut Context<Self>) -> Vec<Choice> {
-        type Act = fn(&mut Accounts, ManagedAccount, &mut Window, &mut Context<Accounts>);
         let this = cx.entity();
-        let choice = |id: &'static str, icon, word: &'static str, act: Act| {
+        let act = |id: &'static str, icon, word: &'static str, change| {
             let (this, account) = (this.clone(), account.clone());
             Choice::new(id, icon, word, move |window, cx| {
-                this.update(cx, |this, cx| act(this, account.clone(), window, cx));
+                this.update(cx, |this, cx| match change {
+                    AccountChange::Resume => this.resume(account.clone(), window, cx),
+                    change => this.ask_about(account.clone(), change, window, cx),
+                });
             })
         };
-        let is_own = self.is_own(&account.id, cx);
-        // Nobody could use a link to a stopped account, and one to the own account would end this login.
-        let link = !account.disabled && !is_own;
-        let link = link.then(|| {
-            choice(
-                "password-link",
-                Icon::Link,
-                words::NEW_LINK,
-                Self::ask_for_link,
-            )
+        let role = match account.is_admin {
+            true => act(
+                "take-role-away",
+                Icon::People,
+                words::TAKE_ROLE_AWAY,
+                AccountChange::TakeRoleAway,
+            ),
+            false => {
+                // The sign for what opens in the browser.
+                let icon = match self.shared.outside.secrets {
+                    Secrets::InTheBrowser => Icon::Link,
+                    Secrets::System | Secrets::Drawn => Icon::People,
+                };
+                act(
+                    "make-administrator",
+                    icon,
+                    words::MAKE_ADMINISTRATOR,
+                    AccountChange::MakeAdministrator,
+                )
+            }
+        };
+        let login = match account.disabled {
+            true => act("resume", Icon::Check, words::RESUME, AccountChange::Resume),
+            false => act("stop", Icon::Close, words::STOP, AccountChange::Stop),
+        };
+        vec![role, login]
+    }
+
+    /// The list of all, and below it what there is to know about them.
+    fn render_accounts(
+        &self,
+        everything: &Everything,
+        space: Space,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let accounts = &everything.accounts;
+        let rows = accounts.iter().enumerate().map(|(at, account)| {
+            // The heading has a line below it, and what went wrong has none.
+            self.render_account(account, at == 0 && self.problem.is_none(), space, cx)
+                .into_any_element()
         });
-        let last = match account.disabled {
-            true => Some(choice("resume", Icon::Check, words::RESUME, Self::resume)),
-            false if is_own => None,
-            false => Some(choice("stop", Icon::Close, words::STOP, Self::ask_to_stop)),
+        let rows: Vec<_> = rows.collect();
+        let sends_mail = everything.registering.mail;
+        let somebody_is_unproven = accounts.iter().any(|account| !account.email_proven);
+        let about_passwords = match sends_mail {
+            true => somebody_is_unproven.then_some(words::ABOUT_UNPROVEN),
+            false => Some(words::ABOUT_NO_MAIL),
         };
-        link.into_iter()
-            .chain([choice("edit", Icon::Settings, words::CHANGE, Self::edit)])
-            .chain(last)
-            .collect()
+        let about = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .mt(px(10.))
+            .child(note("own-elsewhere", words::OWN_ELSEWHERE))
+            .children(about_passwords.map(|text| note("about-passwords", text)));
+        list_card(
+            "account-list",
+            words::LIST,
+            &self.list,
+            self.problem.clone(),
+            rows,
+            space,
+            window,
+        )
+        .child(about)
     }
 
-    fn render_over(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let closing = cx.entity();
-        let close = move |window: &mut Window, cx: &mut App| {
-            closing.update(cx, |this, cx| this.close(window, cx));
+    fn render_question(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let asked = self.asked.as_ref()?;
+        let (id, title, word, text) = match &asked.about {
+            About::Anybody => (
+                "anybody-question",
+                who::TITLE,
+                CHANGE_IT,
+                who::ANYBODY_TEXT.to_owned(),
+            ),
+            About::Account(account, change) => {
+                let (name, email) = (&account.display_name, &account.email);
+                match change {
+                    AccountChange::MakeAdministrator => (
+                        "make-administrator-question",
+                        words::MAKE_ADMINISTRATOR,
+                        words::MAKE_ADMINISTRATOR,
+                        words::make_administrator_text(name, email),
+                    ),
+                    AccountChange::TakeRoleAway => (
+                        "take-role-away-question",
+                        words::TAKE_ROLE_AWAY,
+                        words::TAKE_AWAY,
+                        words::take_role_away_text(name, email),
+                    ),
+                    AccountChange::Stop | AccountChange::Resume => (
+                        "stop-question",
+                        words::STOP_ACCOUNT,
+                        words::STOP,
+                        words::stop_text(name, email, account.is_admin),
+                    ),
+                }
+            }
         };
-        Some(match self.over.as_ref()? {
-            Over::Edit { form, opened, .. } => {
-                let content = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(20.))
-                    .child(form.email.clone())
-                    .child(form.render_name())
-                    .children(form.problem.clone().map(problem_in));
-                let change = wide(Button::new("edit-save", words::CHANGE, Skin::PRIMARY))
-                    .busy(form.busy)
-                    .child(words::CHANGE)
-                    .on_click(cx.listener(|this, _, window, cx| this.change(window, cx)));
-                let cancel = close.clone();
-                let cancel = wide(Button::new("edit-cancel", "やめる", Skin::NORMAL))
-                    .child("やめる")
-                    .on_click(move |_, window, cx| cancel(window, cx));
-                let foot = div().flex().gap(px(10.)).child(change).child(cancel);
-                let sheet = Sheet {
-                    id: "edit-dialog",
-                    title: words::CHANGE_ACCOUNT.into(),
-                    content: content.into_any_element(),
-                    foot: Some(foot.into_any_element()),
-                };
-                sheet.render(opened, close, window, cx).into_any_element()
-            }
-            Over::Question {
-                about,
-                account,
-                busy,
-                problem,
-                opened,
-            } => {
-                let confirming = cx.entity();
-                let question = Question {
-                    id: about.id(),
-                    title: about.title().into(),
-                    confirm: (about.confirm(), "account-confirm"),
-                    cancel: "account-cancel",
-                    busy: *busy,
-                    problem: problem.clone(),
-                    opened,
-                };
-                let confirm = move |window: &mut Window, cx: &mut App| {
-                    confirming.update(cx, |this, cx| this.confirm(window, cx));
-                };
-                let text = about.text(&account.display_name);
-                question
-                    .render(text, confirm, close, window, cx)
-                    .into_any_element()
-            }
-        })
+        let question = Question {
+            id,
+            title: title.into(),
+            confirm: (word, "account-confirm"),
+            cancel: "account-cancel",
+            busy: asked.busy,
+            problem: asked.problem.clone(),
+            password: asked.password.clone(),
+            opened: &asked.opened,
+        };
+        let (confirming, closing) = (cx.entity(), cx.entity());
+        let shown = question.render(
+            text,
+            move |window, cx| confirming.update(cx, |this, cx| this.confirm(window, cx)),
+            move |window, cx| closing.update(cx, |this, cx| this.give_up(window, cx)),
+            window,
+            cx,
+        );
+        Some(shown.into_any_element())
     }
-}
-
-/// What the server has answered to that.
-enum Lost {
-    Stopped(ManagedAccount),
-    Link(PasswordLink),
 }
 
 impl Render for Accounts {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let space = Space::of(window, cx);
-        let mut over = None;
+        let mut question = None;
         let content: AnyElement = match &self.content {
             _ if self.is_forbidden(cx) => {
                 page_state::forbidden(&self.page, window).into_any_element()
@@ -891,40 +666,20 @@ impl Render for Accounts {
             Content::Failed(failure) => {
                 let this = cx.entity();
                 let reload = move |window: &mut Window, cx: &mut App| {
-                    this.update(cx, |this, cx| {
-                        this.page.focus.focus(window, cx);
-                        this.load(window, cx);
-                    });
+                    this.update(cx, |this, cx| this.load_again(window, cx));
                 };
                 page_state::failed(failure.to_string(), reload, window).into_any_element()
             }
-            Content::Here(accounts) => {
-                over = self.render_over(window, cx);
-                let rows = accounts.iter().enumerate().map(|(at, account)| {
-                    self.render_account(account, at == 0, space, cx)
-                        .into_any_element()
-                });
-                let rows: Vec<_> = rows.collect();
-                let list = list_card(
-                    "account-list",
-                    words::LIST,
-                    &self.list,
-                    self.problem.clone(),
-                    rows,
-                    space,
-                    window,
-                );
-                let link = self.link.as_ref();
-                let link = link.map(|link| {
-                    let link = self.render_link(link, window, cx);
-                    self.page.form(window, [link])
-                });
+            Content::Here(everything) => {
+                question = self.render_question(window, cx);
+                let registering = self.render_registering(&everything.registering, window, cx);
+                let links = self.render_links(everything, space, window, cx);
                 column(44., 620., window)
                     .gap(px(22.))
                     .child(top(ACCOUNTS, &self.page, space))
-                    .child(self.page.form(window, self.render_create(cx)))
-                    .children(link)
-                    .child(list)
+                    .child(registering)
+                    .child(links)
+                    .child(self.render_accounts(everything, space, window, cx))
                     .into_any_element()
             }
         };
@@ -932,6 +687,6 @@ impl Render for Accounts {
         self.page
             .render("accounts-page", account, content, window, cx)
             .track_focus(&self.page.focus)
-            .children(over)
+            .children(question)
     }
 }

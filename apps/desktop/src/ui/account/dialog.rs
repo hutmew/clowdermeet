@@ -11,6 +11,7 @@ use super::LoginEvent;
 use super::form::{Leave, LoginForm, Stands};
 use crate::api::Failure;
 use crate::backend::{Reply, RoomAccess};
+use crate::ui::Go;
 use crate::ui::button::{Button, Skin};
 use crate::ui::dialog::{Opened, Sheet, problem_in, said, wide};
 use crate::ui::shared::Shared;
@@ -37,10 +38,13 @@ pub struct Closed;
 
 impl EventEmitter<Closed> for LoginDialog {}
 
+/// From the form. The dialog stays open meanwhile, and closes by itself when somebody has got a login that way.
+impl EventEmitter<Go> for LoginDialog {}
+
 enum Step {
     Form(
         Entity<LoginForm>,
-        #[expect(dead_code, reason = "dropping it ends it")] Subscription,
+        #[expect(dead_code, reason = "dropping them ends it")] [Subscription; 2],
     ),
     /// The server works out the role again, and whose login it is.
     Identifying(#[expect(dead_code, reason = "dropping it cancels")] Task<()>),
@@ -101,10 +105,13 @@ impl LoginDialog {
         };
         let shared = self.shared.clone();
         let form = cx.new(|cx| LoginForm::new(stands, shared, window, cx));
-        let leaving = cx.subscribe_in(&form, window, |this, _, Leave, window, cx| {
-            this.close(window, cx);
-        });
-        self.go_to(Step::Form(form, leaving), window, cx);
+        let subscriptions = [
+            cx.subscribe_in(&form, window, |this, _, Leave, window, cx| {
+                this.close(window, cx);
+            }),
+            cx.subscribe(&form, |_, _, go: &Go, cx| cx.emit(go.clone())),
+        ];
+        self.go_to(Step::Form(form, subscriptions), window, cx);
     }
 
     fn identify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -200,6 +207,7 @@ impl Render for LoginDialog {
             title: words::LOG_IN.into(),
             content,
             foot,
+            stays_open: false,
         };
         let dialog = cx.entity();
         let close = move |window: &mut Window, cx: &mut App| {

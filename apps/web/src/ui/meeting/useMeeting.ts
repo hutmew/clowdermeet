@@ -1,6 +1,8 @@
-import { useCallback, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  getAccount,
   getMeeting,
+  invite,
   removeInvited,
   replaceInvite,
   setGuestEntry,
@@ -9,12 +11,23 @@ import {
   toApiFailure,
   type ApiFailure,
 } from "../../api";
-import type { InvitedPerson, Meeting, MeetingControl, RoomId } from "../../generated/protocol";
+import type {
+  InvitedId,
+  InvitedPerson,
+  KnownPerson,
+  Meeting,
+  MeetingControl,
+  RoomId,
+} from "../../generated/protocol";
 import { meetingText } from "../../logic/messages";
 import { useChange, useSeenAgain } from "../hooks";
+import { refusedAddress } from "../parts/InvitedPeople";
 import { useCopyLink } from "../useCopyLink";
+import { useInTurn } from "../useInTurn";
 import { useLoaded, type Loaded } from "../useLoaded";
+import { useLoginOptions } from "../useLoginOptions";
 import type { NewLink, SettingsActions, SettingsProblem } from "./MeetingSettings";
+import { useAddress } from "./useAddress";
 import { usePeople } from "./usePeople";
 
 /** What the settings of a meeting show, on its page and in the dialog during the call. */
@@ -48,59 +61,106 @@ export function useMeeting(roomId: RoomId, { toFailure = toApiFailure, news }: O
   const [problem, setProblem] = useState<SettingsProblem | null>(null);
   const [newLink, setNewLink] = useState<Pick<NewLink, "busy" | "problem"> | null>(null);
   const copy = useCopyLink();
-  const people = usePeople(state.kind === "loaded" && state.value.role === "host", toFailure);
-
-  // One after the other, or an early answer could come last and bring back what has been changed since.
-  const last = useRef<Promise<unknown>>(Promise.resolve());
-  const inTurn = useCallback(<T>(task: () => Promise<T>): Promise<T> => {
-    const mine = last.current.then(task);
-    last.current = mine.catch(() => {});
-    return mine;
-  }, []);
+  const meeting = state.kind === "loaded" ? changes.reduce((shown, { apply }) => apply(shown), state.value) : null;
+  const isHost = meeting?.role === "host";
+  const people = usePeople(isHost, toFailure);
+  const ownEmail = useOwnEmail(isHost);
+  const mail = useLoginOptions()?.mail ?? null;
+  const address = useAddress({ invited: meeting?.control?.invited ?? [], ownEmail, people });
+  const inTurn = useInTurn();
+  /** The id of whoever was added here is their address until the server has given them one. Null: it has not. */
+  const given = useRef(new Map<InvitedId, InvitedId | null>());
 
   useSeenAgain(() => void inTurn(refresh));
   useChange(news, () => void inTurn(refresh));
 
-  /** `send` resolves to the meeting as the server has it now, or to what is new about it. */
-  async function save(send: () => Promise<Partial<Meeting>>): Promise<boolean> {
+  /** `send` resolves to the meeting as the server has it now, or to what is new about it. Null if that has worked. */
+  async function save(send: () => Promise<Partial<Meeting>>): Promise<ApiFailure | null> {
     try {
       await inTurn(async () => {
         const answer = await send();
         update((meeting) => ({ ...meeting, ...answer }));
       });
-      return true;
+      return null;
     } catch (error) {
       const failure = toFailure(error);
       // Somebody has taken the right away meanwhile.
       if (failure.kind === "api" && failure.code === "forbidden") void inTurn(refresh);
-      return false;
+      return failure;
     }
   }
 
-  async function change(at: SettingsProblem["at"], apply: Change["apply"], send: () => Promise<Partial<Meeting>>) {
+  async function change(
+    at: SettingsProblem["at"],
+    apply: Change["apply"],
+    send: () => Promise<Partial<Meeting>>,
+    /** Says somewhere else why it did not work, if it knows. */
+    explain: (failure: ApiFailure) => boolean = () => false,
+  ) {
     const mine = { apply };
     setProblem(null);
     setChanges((all) => [...all, mine]);
-    if (!(await save(send))) setProblem({ at, text: meetingText.changeFailed });
+    const failure = await save(send);
+    if (failure && !explain(failure)) setProblem({ at, text: meetingText.changeFailed });
     setChanges((all) => all.filter((one) => one !== mine));
   }
 
-  const changeInvited = (apply: (invited: InvitedPerson[]) => InvitedPerson[], send: () => Promise<Meeting>) =>
-    void change("invited", withControl(({ invited }) => ({ invited: apply(invited) })), send);
+  type ChangeInvited = (invited: InvitedPerson[]) => InvitedPerson[];
+  function changeInvited(
+    apply: ChangeInvited,
+    send: () => Promise<Partial<Meeting>>,
+    explain?: (failure: ApiFailure) => boolean,
+  ) {
+    address.refuse(null);
+    void change("invited", withControl(({ invited }) => ({ invited: apply(invited) })), send, explain);
+  }
+
+  async function sendInvitation(email: string) {
+    given.current.set(email, null);
+    const meeting = await invite(roomId, { email, co_host: false });
+    const added = meeting.control?.invited.find((one) => one.email === email);
+    if (added) given.current.set(email, added.id);
+    // The server has them under another address. What was pressed meanwhile fails then, and that is said.
+    else given.current.delete(email);
+    return meeting;
+  }
+
+  /** For `changeInvited`, whose turn comes when the server has answered to all changes before. */
+  const withId = (id: InvitedId, send: (id: InvitedId) => Promise<Meeting>) => async () => {
+    const now = given.current.get(id);
+    // Whoever was not taken is on no list, and the field for the address says why.
+    return now === null ? {} : send(now ?? id);
+  };
+
+  /** `typed` is what stood in the field, if they do not come from the list. */
+  const add = (person: KnownPerson, typed = "") =>
+    changeInvited(
+      // The server's answer may have them already, and has their id.
+      (invited) =>
+        invited.some(({ email }) => email === person.email)
+          ? invited
+          : [...invited, { ...person, id: person.email, co_host: false }],
+      () => sendInvitation(person.email),
+      (failure) => {
+        const why = refusedAddress(failure);
+        address.refuse(why);
+        address.putBack(typed);
+        return why !== null;
+      },
+    );
 
   async function makeNewLink() {
     setNewLink({ busy: true, problem: null });
-    if (await save(() => replaceInvite(roomId))) return setNewLink(null);
+    if (!(await save(() => replaceInvite(roomId)))) return setNewLink(null);
     // Whoever has closed the question reads it where the link is.
     setNewLink((open) => open && { busy: false, problem: meetingText.changeFailed });
     setProblem({ at: "link", text: meetingText.changeFailed });
   }
 
   if (state.kind !== "loaded") return state;
-  const meeting = changes.reduce((shown, { apply }) => apply(shown), state.value);
-  const { control } = meeting;
   // Somebody who is only invited.
-  if (!control) return { kind: "forbidden" };
+  if (!meeting?.control) return { kind: "forbidden" };
+  const { control } = meeting;
 
   return {
     kind: "settings",
@@ -120,25 +180,41 @@ export function useMeeting(roomId: RoomId, { toFailure = toApiFailure, news }: O
         void change("access", (shown) => ({ ...shown, recording_access }), () => setRecordingAccess(roomId, recording_access)),
       invited: {
         people,
-        onAdd: (person) =>
-          changeInvited(
-            // The server's answer may have them already.
-            (invited) => (invited.some((one) => one.person.id === person.id) ? invited : [...invited, { person, co_host: false }]),
-            () => setInvited(roomId, person.id, false),
-          ),
+        mail,
+        typed: address.typed,
+        onTyped: address.onTyped,
+        problem: address.problem,
+        onInvite: () => {
+          const person = address.take();
+          if (person) add(person, address.typed);
+        },
+        onAdd: (person) => add(person),
         onRemove: (id) =>
           changeInvited(
-            (invited) => invited.filter(({ person }) => person.id !== id),
-            () => removeInvited(roomId, id),
+            (invited) => invited.filter((one) => !isMeant(one, id)),
+            withId(id, (id) => removeInvited(roomId, id)),
           ),
         onCoHost: (id, co_host) =>
           changeInvited(
-            (invited) => invited.map((one) => (one.person.id === id ? { ...one, co_host } : one)),
-            () => setInvited(roomId, id, co_host),
+            (invited) => invited.map((one) => (isMeant(one, id) ? { ...one, co_host } : one)),
+            withId(id, (id) => setInvited(roomId, id, co_host)),
           ),
       },
     },
   };
+}
+
+/** By the id from the server, or by the one that they had here before that. */
+const isMeant = (one: InvitedPerson, id: InvitedId) => one.id === id || one.email === id;
+
+/** Of whoever is logged in, for the host who types it into their own list. */
+function useOwnEmail(wanted: boolean): string | null {
+  const [email, setEmail] = useState<string | null>(null);
+  useEffect(() => {
+    // Without it the server still refuses that address.
+    if (wanted) getAccount().then((account) => setEmail(account.email), () => {});
+  }, [wanted]);
+  return email;
 }
 
 const withControl =

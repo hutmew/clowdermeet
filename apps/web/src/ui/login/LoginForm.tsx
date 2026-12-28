@@ -3,6 +3,7 @@ import { logIn } from "../../account";
 import { toApiFailure } from "../../api";
 import type { Account } from "../../generated/protocol";
 import { apiMessage } from "../../logic/messages";
+import { useLoginOptions } from "../useLoginOptions";
 import { LoginView, type LoginFormProps } from "./LoginView";
 
 type Props = { onLoggedIn: (account: Account) => void };
@@ -18,6 +19,7 @@ export function useLoginForm(onLoggedIn: Props["onLoggedIn"]): LoginFormProps {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const closed = useLoginOptions()?.registering === "closed";
 
   async function send() {
     setBusy(true);
@@ -32,5 +34,14 @@ export function useLoginForm(onLoggedIn: Props["onLoggedIn"]): LoginFormProps {
     setBusy(false);
   }
 
-  return { email, onEmail: setEmail, password, onPassword: setPassword, busy, problem, onLogin: () => void send() };
+  return {
+    email,
+    onEmail: setEmail,
+    password,
+    onPassword: setPassword,
+    busy,
+    problem,
+    closed,
+    onLogin: () => void send(),
+  };
 }

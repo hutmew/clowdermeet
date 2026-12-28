@@ -2,8 +2,12 @@
 //! meetings of that account and one link, and it follows the rules of the real one: whoever is not logged in is a
 //! guest, guest entry decides how guests come in, and the role decides the rest. `rules` holds both to them.
 //!
+//! `registering` is the part of it with which people prove their address.
+//!
 //! What it knows is in public fields, which a test changes at any time. `fails` and `never_answers` bring trouble to
 //! one question, and the lists at the end say what has been asked.
+
+pub mod registering;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -14,8 +18,8 @@ use std::sync::Arc;
 
 use clowdermeet_desktop::api::{Failure, Piece, ServerClock};
 use clowdermeet_desktop::backend::{
-    Backend, By, Entry, FileOf, FileStream, Joined, LoginAttempt, LostCall, MeetingChange,
-    NewLogin, NotJoined, RecordingRequest, RecordingsOf, Reply, RoomAccess,
+    AccountChange, Backend, By, Entry, FileOf, FileStream, Joined, LoginAttempt, LostCall,
+    MeetingChange, NewLogin, NotJoined, RecordingRequest, RecordingsOf, Reply, RoomAccess,
 };
 use clowdermeet_desktop::call::{
     Call, CallControl, CallState, Camera, Choices, Command, Connection, DeviceChoice, EndReason,
@@ -23,18 +27,22 @@ use clowdermeet_desktop::call::{
 };
 use clowdermeet_desktop::playback::SoundSink;
 use clowdermeet_protocol::{
-    Account, AccountId, AppLoginResponse, CreateAccountRequest, CreateAccountResponse,
-    CreateRoomRequest, DeviceMark, EntryAnswer, EntryDecision, EntryRequest, EntryRequestId,
-    ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedPerson, LinkReplaced, LoginEntry,
-    LoginId, LoginKind, LoginToken, ManagedAccount, Meeting, MeetingControl, MeetingList,
-    ParticipantId, Password, PasswordLink, Person, RecordedVideo, RecordingAccess, RecordingFile,
-    RecordingFileKind, RecordingId, RecordingList, RecordingState, RecordingSummary,
-    RemovalRequest, RequestToken, Role, RoomId, SessionToken, UnixMillis, UpdateAccountRequest,
+    Account, AccountId, AppLoginResponse, CreateRoomRequest, DeviceMark, EntryAnswer,
+    EntryDecision, EntryRequest, EntryRequestId, ErrorCode, GuestEntry, InviteInfo, InviteToken,
+    InvitedId, InvitedPerson, KnownPerson, LinkReplaced, LoginEntry, LoginId, LoginKind,
+    LoginOptions, LoginToken, MAX_INVITED, MailCode, ManagedAccount, Meeting, MeetingControl,
+    MeetingList, ParticipantId, Password, Person, ProofStarted, ProofToken, RecordedVideo,
+    RecordingAccess, RecordingFile, RecordingFileKind, RecordingId, RecordingList, RecordingState,
+    RecordingSummary, RegisteringChange, RegisteringSettings, RegistrationLinkCreated,
+    RegistrationLinkEntry, RegistrationLinkId, RegistrationLinkToken, RemovalRequest, RequestToken,
+    Role, RoomId, SessionToken, UnixMillis, WhoMayRegister,
 };
 use futures_util::future::LocalBoxFuture;
 use reqwest::Url;
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use registering::Mail;
 
 /// Five minutes ahead of this Mac.
 pub const SERVER_CLOCK: ServerClock = ServerClock { ahead_ms: 300_000 };
@@ -54,12 +62,26 @@ pub struct FakeServer {
     /// Belongs to 参加者A.
     pub account: RefCell<Account>,
     pub password: RefCell<String>,
-    /// All other accounts. `people` and `managed` make them.
+    /// All other accounts. `person` and `managed` make them.
     pub others: RefCell<Vec<ManagedAccount>>,
+    /// Whom 参加者A has invited before, the last one first. `known` makes them.
+    pub known: RefCell<Vec<KnownPerson>>,
     /// Where 参加者A is logged in.
     pub logins: RefCell<Vec<LoginEntry>>,
     /// With `set_role` that of the link and the call comes in and goes. Its id is `room()`.
     pub meetings: RefCell<Vec<Meeting>>,
+
+    /// Without mail there are no codes, and nobody gets a new password.
+    pub sends_mail: Cell<bool>,
+    /// The line for people who need help.
+    pub contact: RefCell<Option<String>>,
+    pub who_may_register: Cell<WhoMayRegister>,
+    pub domains: RefCell<Vec<String>>,
+    /// Those that work, the newest first. `registration_link_entry` makes them.
+    pub registration_links: RefCell<Vec<RegistrationLinkEntry>>,
+    /// Every mail with a code, the last one at the end.
+    pub mails: RefCell<Vec<Mail>>,
+    proofs: RefCell<Vec<registering::Proof>>,
 
     /// Of the meeting to which the link leads.
     title: RefCell<String>,
@@ -104,6 +126,8 @@ pub struct FakeServer {
     new_logins: RefCell<Vec<mpsc::UnboundedSender<NewLogin>>>,
     inbox: RefCell<Option<Inbox>>,
     troubles: RefCell<HashMap<Question, Trouble>>,
+    /// The answers that are on their way for as long as a test wants.
+    held_back: RefCell<HashMap<Question, Vec<oneshot::Sender<()>>>>,
 
     questions: RefCell<Vec<Question>>,
     /// The names with which somebody asked to come in, and joined.
@@ -123,7 +147,7 @@ pub struct FakeServer {
     pub recorded: RefCell<Vec<RecordingRequest>>,
     /// The mark of the last time, which the app has brought along.
     pub mark: RefCell<Option<DeviceMark>>,
-    pub changed_accounts: RefCell<Vec<(AccountId, UpdateAccountRequest)>>,
+    pub changed_accounts: RefCell<Vec<(AccountId, AccountChange)>>,
     pub asked_for: RefCell<Vec<(FileOf, Range<u64>)>>,
     pub said_goodbye: Rc<Cell<bool>>,
 }
@@ -143,9 +167,21 @@ pub enum Question {
     EndOtherLogins,
     WebAddress,
     Accounts,
-    CreateAccount,
     ChangeAccount,
-    PasswordLink,
+    LoginOptions,
+    StartRegistering,
+    StartPasswordReset,
+    Prove,
+    SendCodeAgain,
+    Register,
+    ResetPassword,
+    StartNewEmail,
+    FinishNewEmail,
+    Registering,
+    SetRegistering,
+    RegistrationLinks,
+    MakeRegistrationLink,
+    EndRegistrationLink,
     Meetings,
     People,
     Create,
@@ -184,6 +220,7 @@ impl FakeServer {
             email: "a@example.com".into(),
             display_name: "参加者A".into(),
             is_admin: false,
+            email_proven: true,
         };
         let ourselves = Member {
             id: ParticipantId("us".into()),
@@ -201,6 +238,7 @@ impl FakeServer {
             account: RefCell::new(account),
             password: RefCell::new(PASSWORD.into()),
             others: RefCell::new(["b", "c", "d"].map(person).map(managed).into()),
+            known: RefCell::new(["b", "c", "d"].map(known).into()),
             logins: RefCell::new(vec![
                 LoginEntry {
                     current: true,
@@ -209,6 +247,13 @@ impl FakeServer {
                 login_entry("browser", LoginKind::Browser),
             ]),
             meetings: Default::default(),
+            sends_mail: Cell::new(true),
+            contact: Default::default(),
+            who_may_register: Cell::new(WhoMayRegister::Link),
+            domains: Default::default(),
+            registration_links: Default::default(),
+            mails: Default::default(),
+            proofs: Default::default(),
             title: RefCell::new("定例ミーティング".into()),
             role: Cell::new(Role::Guest),
             invite: RefCell::new(token_in(&link("room"))),
@@ -245,6 +290,7 @@ impl FakeServer {
             new_logins: Default::default(),
             inbox: Default::default(),
             troubles: Default::default(),
+            held_back: Default::default(),
             questions: Default::default(),
             asked_as: Default::default(),
             joined_as: Default::default(),
@@ -289,6 +335,15 @@ impl FakeServer {
 
     pub fn answers_again(&self, question: Question) {
         self.troubles.borrow_mut().remove(&question);
+    }
+
+    /// The server does what it is asked at once, and its answers to this only come after `lets_go`.
+    pub fn holds_back(&self, question: Question) {
+        self.held_back.borrow_mut().insert(question, Vec::new());
+    }
+
+    pub fn lets_go(&self) {
+        self.held_back.borrow_mut().clear();
     }
 
     /// How often this was asked.
@@ -479,11 +534,20 @@ impl FakeServer {
         question: Question,
         answer: impl FnOnce() -> Result<T, Failure>,
     ) -> Reply<T> {
-        match self.trouble(question) {
-            None => Box::pin(ready(answer())),
-            Some(Some(failure)) => Box::pin(ready(Err(failure))),
-            Some(None) => Box::pin(pending()),
+        let answer = match self.trouble(question) {
+            None => answer(),
+            Some(Some(failure)) => Err(failure),
+            Some(None) => return Box::pin(pending()),
+        };
+        if let Some(held_back) = self.held_back.borrow_mut().get_mut(&question) {
+            let (sender, receiver) = oneshot::channel();
+            held_back.push(sender);
+            return Box::pin(async move {
+                let _ = receiver.await;
+                answer
+            });
         }
+        Box::pin(ready(answer))
     }
 
     fn trouble(&self, question: Question) -> Option<Option<Failure>> {
@@ -569,15 +633,26 @@ impl FakeServer {
             is_admin: account.is_admin,
             disabled: false,
             has_password: true,
+            email_proven: account.email_proven,
         }
     }
 
-    /// Another account has this address or name.
-    fn is_taken(&self, but: Option<&AccountId>, email: &str, name: &str) -> bool {
-        let others = self.others.borrow();
-        let own = self.own_managed();
-        let mut all = others.iter().chain([&own]);
-        all.any(|one| Some(&one.id) != but && (one.email == email || one.display_name == name))
+    /// Whether anybody has an account with this address.
+    fn has_account(&self, email: &str) -> bool {
+        let is_own = self.account.borrow().email == email;
+        is_own || self.others.borrow().iter().any(|one| one.email == email)
+    }
+
+    /// Whether 参加者A may put this address on a list.
+    fn may_invite(&self, email: &str) -> Result<String, Failure> {
+        let email = proper_address(email)?;
+        if self.account.borrow().email == email {
+            return Err(Failure::Refused(ErrorCode::InvalidRequest));
+        }
+        match self.sends_mail.get() || self.has_account(&email) {
+            true => Ok(email),
+            false => Err(Failure::AddressUnknown(email)),
+        }
     }
 
     /// For what also takes a role in the meeting. Only the login gives one here, whatever session comes along.
@@ -802,6 +877,7 @@ impl FakeServer {
         match change {
             MeetingChange::GuestEntry(_) | MeetingChange::NewLink => Role::can_manage_entry,
             MeetingChange::Invite { .. }
+            | MeetingChange::CoHost { .. }
             | MeetingChange::Uninvite(_)
             | MeetingChange::RecordingAccess(_) => Role::can_change_recording_access,
         }
@@ -824,21 +900,23 @@ impl FakeServer {
                     self.set_guest_entry(guest_entry);
                 }
             }
-            (MeetingChange::Invite { account, co_host }, Some(control)) => {
-                let others = self.others.borrow();
-                let person = others.iter().find(|person| person.id == account);
+            (MeetingChange::Invite { email, co_host }, Some(control)) => {
                 let invited = &mut control.invited;
-                match invited.iter_mut().find(|one| one.person.id == account) {
-                    Some(one) => one.co_host = co_host,
-                    None => invited.extend(
-                        person
-                            .map(as_person)
-                            .map(|person| InvitedPerson { person, co_host }),
-                    ),
+                let is_there = |one: &InvitedPerson| one.email.as_ref() == Some(&email);
+                // Whoever is there keeps their mark.
+                if !invited.iter().any(is_there) {
+                    let person = self.remember(email);
+                    invited.push(as_invited(person, co_host));
                 }
             }
-            (MeetingChange::Uninvite(account), Some(control)) => {
-                control.invited.retain(|one| one.person.id != account);
+            (MeetingChange::CoHost { id, co_host }, Some(control)) => {
+                let mut invited = control.invited.iter_mut();
+                if let Some(one) = invited.find(|one| one.id == id) {
+                    one.co_host = co_host;
+                }
+            }
+            (MeetingChange::Uninvite(id), Some(control)) => {
+                control.invited.retain(|one| one.id != id);
             }
             (MeetingChange::NewLink, Some(control)) => {
                 let account = self.account.borrow();
@@ -867,6 +945,48 @@ impl FakeServer {
             }
             (_, None) => {}
         }
+    }
+
+    /// Refuses what cannot be done about the list of invited people.
+    fn look_at_change(
+        &self,
+        room: &RoomId,
+        change: MeetingChange,
+    ) -> Result<MeetingChange, Failure> {
+        let meeting = self.find_meeting(room)?;
+        let invited = meeting.control.map(|control| control.invited);
+        let invited = invited.unwrap_or_default();
+        match change {
+            MeetingChange::Invite { email, co_host } => {
+                let email = self.may_invite(&email)?;
+                let is_there = invited.iter().any(|one| one.email.as_ref() == Some(&email));
+                match is_there || invited.len() < MAX_INVITED {
+                    true => Ok(MeetingChange::Invite { email, co_host }),
+                    false => Err(Failure::Refused(ErrorCode::Conflict)),
+                }
+            }
+            MeetingChange::CoHost { ref id, .. } | MeetingChange::Uninvite(ref id)
+                if !invited.iter().any(|one| one.id == *id) =>
+            {
+                Err(Failure::Refused(ErrorCode::NotFound))
+            }
+            change => Ok(change),
+        }
+    }
+
+    /// 参加者A invites them, so they come first in the list of known people.
+    fn remember(&self, email: String) -> KnownPerson {
+        let mut known = self.known.borrow_mut();
+        let before = known.iter().position(|person| person.email == email);
+        let person = match before {
+            Some(at) => known.remove(at),
+            None => KnownPerson {
+                email,
+                display_name: None,
+            },
+        };
+        known.insert(0, person.clone());
+        person
     }
 }
 
@@ -915,7 +1035,10 @@ impl Backend for FakeServer {
             let is_right = email.trim().to_lowercase() == self.account.borrow().email
                 && password.0 == *self.password.borrow();
             match is_right {
-                true => Ok(self.let_log_in(By::Password)),
+                true => {
+                    self.end_resets();
+                    Ok(self.let_log_in(By::Password))
+                }
                 false => Err(Failure::Refused(ErrorCode::LoginFailed)),
             }
         })
@@ -938,7 +1061,10 @@ impl Backend for FakeServer {
 
     fn log_out(&self) -> Reply<()> {
         self.is_logged_in.set(false);
-        self.reply(Question::LogOut, || Ok(()))
+        self.reply(Question::LogOut, || {
+            self.end_resets();
+            Ok(())
+        })
     }
 
     fn account(&self) -> Reply<Account> {
@@ -951,10 +1077,6 @@ impl Backend for FakeServer {
         self.reply(Question::Rename, || {
             self.for_account(|| {
                 let name = proper_name(&display_name)?;
-                let id = self.account.borrow().id.clone();
-                if self.is_taken(Some(&id), "", &name) {
-                    return Err(Failure::Refused(ErrorCode::Conflict));
-                }
                 self.account.borrow_mut().display_name = name;
                 Ok(self.account.borrow().clone())
             })
@@ -970,16 +1092,8 @@ impl Backend for FakeServer {
                 if current.0 != *self.password.borrow() {
                     return Err(Failure::Refused(ErrorCode::LoginFailed));
                 }
-                let letters: Vec<char> = new.0.chars().collect();
-                if !(15..=128).contains(&letters.len()) {
-                    return Err(Failure::Refused(ErrorCode::InvalidRequest));
-                }
-                let different: HashSet<&char> = letters.iter().collect();
-                if different.len() < 6 {
-                    return Err(Failure::Refused(ErrorCode::WeakPassword));
-                }
-                self.password.replace(new.0.clone());
-                self.logins.borrow_mut().retain(|login| login.current);
+                proper_password(&new)?;
+                self.set_password(&new);
                 Ok(self.let_log_in(By::NewPassword))
             })
         })
@@ -1031,79 +1145,111 @@ impl Backend for FakeServer {
         })
     }
 
-    fn create_account(&self, account: CreateAccountRequest) -> Reply<CreateAccountResponse> {
-        self.reply(Question::CreateAccount, || {
-            self.for_admin(|| {
-                let email = proper_address(&account.email)?;
-                let display_name = proper_name(&account.display_name)?;
-                if self.is_taken(None, &email, &display_name) {
-                    return Err(Failure::Refused(ErrorCode::Conflict));
-                }
-                let mut others = self.others.borrow_mut();
-                let account = ManagedAccount {
-                    id: AccountId(format!("new-account-{}", others.len())),
-                    email,
-                    display_name,
-                    is_admin: false,
-                    disabled: false,
-                    has_password: false,
-                };
-                others.push(account.clone());
-                Ok(CreateAccountResponse {
-                    password_link: password_link(&account.id),
-                    account,
-                })
-            })
-        })
-    }
-
-    fn change_account(&self, id: AccountId, change: UpdateAccountRequest) -> Reply<ManagedAccount> {
-        let entry = (id.clone(), change.clone());
-        self.changed_accounts.borrow_mut().push(entry);
+    fn change_account(
+        &self,
+        id: AccountId,
+        change: AccountChange,
+        by: Option<Password>,
+    ) -> Reply<ManagedAccount> {
+        self.changed_accounts
+            .borrow_mut()
+            .push((id.clone(), change));
         self.reply(Question::ChangeAccount, || {
-            self.for_admin(|| {
-                let email = proper_address(&change.email)?;
-                let display_name = proper_name(&change.display_name)?;
-                let is_own = self.account.borrow().id == id;
-                let is_taken = self.is_taken(Some(&id), &email, &display_name);
-                if is_own {
-                    if change.disabled || is_taken {
-                        return Err(Failure::Refused(ErrorCode::Conflict));
-                    }
-                    let mut account = self.account.borrow_mut();
-                    account.email = email;
-                    account.display_name = display_name;
-                    drop(account);
-                    return Ok(self.own_managed());
-                }
-                let mut others = self.others.borrow_mut();
-                let account = others.iter_mut().find(|account| account.id == id);
-                let account = account.ok_or(Failure::Refused(ErrorCode::NotFound))?;
-                if is_taken {
-                    return Err(Failure::Refused(ErrorCode::Conflict));
-                }
-                account.email = email;
-                account.display_name = display_name;
-                account.disabled = change.disabled;
-                Ok(account.clone())
-            })
+            self.for_admin(|| self.change_managed(&id, change, by.as_ref()))
         })
     }
 
-    fn password_link(&self, id: AccountId) -> Reply<PasswordLink> {
-        self.reply(Question::PasswordLink, || {
+    fn login_options(&self) -> Reply<LoginOptions> {
+        self.reply(Question::LoginOptions, || Ok(self.options()))
+    }
+
+    fn start_registering(
+        &self,
+        email: String,
+        link: Option<RegistrationLinkToken>,
+    ) -> Reply<ProofStarted> {
+        self.reply(Question::StartRegistering, || {
+            self.for_secrets(|| self.begin_registering(&email, link.as_ref()))
+        })
+    }
+
+    fn start_password_reset(&self, email: String) -> Reply<ProofStarted> {
+        self.reply(Question::StartPasswordReset, || {
+            self.for_secrets(|| self.begin_password_reset(&email))
+        })
+    }
+
+    fn prove(&self, proof: ProofToken, code: MailCode) -> Reply<()> {
+        self.reply(Question::Prove, || {
+            self.for_secrets(|| self.look_at_code(&proof, &code))
+        })
+    }
+
+    fn send_code_again(&self, proof: ProofToken) -> Reply<()> {
+        self.reply(Question::SendCodeAgain, || {
+            self.for_secrets(|| self.send_another_code(&proof))
+        })
+    }
+
+    fn register(
+        &self,
+        proof: ProofToken,
+        display_name: String,
+        password: Password,
+    ) -> Reply<Account> {
+        self.reply(Question::Register, || {
+            self.for_secrets(|| self.finish_registering(&proof, &display_name, &password))
+        })
+    }
+
+    fn reset_password(&self, proof: ProofToken, password: Password) -> Reply<Account> {
+        self.reply(Question::ResetPassword, || {
+            self.for_secrets(|| self.finish_password_reset(&proof, &password))
+        })
+    }
+
+    fn start_new_email(&self, email: String, current: Option<Password>) -> Reply<ProofStarted> {
+        self.reply(Question::StartNewEmail, || {
+            self.for_account(|| self.begin_new_email(&email, current.as_ref()))
+        })
+    }
+
+    fn finish_new_email(&self, proof: ProofToken, code: Option<MailCode>) -> Reply<Account> {
+        self.reply(Question::FinishNewEmail, || {
+            self.for_account(|| self.take_new_email(&proof, code.as_ref()))
+        })
+    }
+
+    fn registering(&self) -> Reply<RegisteringSettings> {
+        self.reply(Question::Registering, || {
+            self.for_admin(|| Ok(self.registering_settings()))
+        })
+    }
+
+    fn set_registering(&self, change: RegisteringChange) -> Reply<RegisteringSettings> {
+        self.reply(Question::SetRegistering, || {
+            self.for_admin(|| self.change_registering(change))
+        })
+    }
+
+    fn registration_links(&self) -> Reply<Vec<RegistrationLinkEntry>> {
+        self.reply(Question::RegistrationLinks, || {
+            self.for_admin(|| Ok(self.registration_links.borrow().clone()))
+        })
+    }
+
+    fn make_registration_link(&self, max_uses: u32) -> Reply<RegistrationLinkCreated> {
+        self.reply(Question::MakeRegistrationLink, || {
+            self.for_admin(|| self.make_link(max_uses))
+        })
+    }
+
+    fn end_registration_link(&self, link: RegistrationLinkId) -> Reply<()> {
+        self.reply(Question::EndRegistrationLink, || {
             self.for_admin(|| {
-                if self.account.borrow().id == id {
-                    return Err(Failure::Refused(ErrorCode::Conflict));
-                }
-                let mut others = self.others.borrow_mut();
-                let account = others.iter_mut().find(|account| account.id == id);
-                let account = account.ok_or(Failure::Refused(ErrorCode::NotFound))?;
-                if account.disabled {
-                    return Err(Failure::Refused(ErrorCode::Conflict));
-                }
-                account.has_password = false;
-                Ok(password_link(&id))
+                let mut links = self.registration_links.borrow_mut();
+                links.retain(|one| one.id != link);
+                Ok(())
             })
         })
     }
@@ -1120,12 +1266,12 @@ impl Backend for FakeServer {
         })
     }
 
-    fn people(&self) -> Reply<Vec<Person>> {
+    fn people(&self) -> Reply<Vec<KnownPerson>> {
         self.reply(Question::People, || {
             self.for_account(|| {
-                let others = self.others.borrow();
-                let active = others.iter().filter(|account| !account.disabled);
-                Ok(active.map(as_person).collect())
+                let mut known = self.known.borrow().clone();
+                known.retain(|one| self.sends_mail.get() || self.has_account(&one.email));
+                Ok(known)
             })
         })
     }
@@ -1134,15 +1280,16 @@ impl Backend for FakeServer {
         self.created.borrow_mut().push(request.clone());
         self.reply(Question::Create, || {
             self.for_account(|| {
+                let invited = request.invited.iter();
+                let emails = invited.map(|one| self.may_invite(&one.email));
+                let emails = emails.collect::<Result<Vec<_>, _>>()?;
                 let id = format!("created-{}", self.created.borrow().len());
                 let mut created = meeting(&id, &request.title, Role::Host, request.guest_entry);
                 created.recording_access = request.recording_access;
                 self.meetings.borrow_mut().insert(0, created);
-                for invited in request.invited {
-                    let change = MeetingChange::Invite {
-                        account: invited.account_id,
-                        co_host: invited.co_host,
-                    };
+                for (email, invited) in emails.into_iter().zip(&request.invited) {
+                    let co_host = invited.co_host;
+                    let change = MeetingChange::Invite { email, co_host };
                     self.change_meeting(&RoomId(id.clone()), change);
                 }
                 self.find_meeting(&RoomId(id))
@@ -1161,11 +1308,7 @@ impl Backend for FakeServer {
         self.changed.borrow_mut().push(entry);
         self.reply(Question::Change, || {
             self.for_role(&room, Self::may_change(&change), |_| {
-                if let MeetingChange::Invite { account, .. } = &change
-                    && !self.others.borrow().iter().any(|one| one.id == *account)
-                {
-                    return Err(Failure::Refused(ErrorCode::InvalidRequest));
-                }
+                let change = self.look_at_change(&room, change)?;
                 self.change_meeting(&room, change);
                 self.find_meeting(&room)
             })
@@ -1400,13 +1543,31 @@ pub fn managed(person: Person) -> ManagedAccount {
         is_admin: false,
         disabled: false,
         has_password: true,
+        email_proven: true,
     }
 }
 
-fn as_person(account: &ManagedAccount) -> Person {
-    Person {
-        id: account.id.clone(),
-        display_name: account.display_name.clone(),
+/// The same person as 参加者A sees them after inviting them, once they have come into a meeting.
+pub fn known(letter: &str) -> KnownPerson {
+    KnownPerson {
+        email: format!("{letter}@example.com"),
+        display_name: Some(person(letter).display_name),
+    }
+}
+
+/// The same person on the list of a meeting. The id is the letter.
+pub fn invited(letter: &str, co_host: bool) -> InvitedPerson {
+    as_invited(known(letter), co_host)
+}
+
+/// Its id is what stands before the @, so that the id is known before the meeting is made.
+fn as_invited(person: KnownPerson, co_host: bool) -> InvitedPerson {
+    let (id, _) = person.email.split_once('@').expect("an address");
+    InvitedPerson {
+        id: InvitedId(id.into()),
+        email: Some(person.email),
+        display_name: person.display_name,
+        co_host,
     }
 }
 
@@ -1453,12 +1614,6 @@ pub fn recorded(id: &str, started_at: UnixMillis) -> RecordingSummary {
     }
 }
 
-fn password_link(account: &AccountId) -> PasswordLink {
-    PasswordLink {
-        url: address(&format!("password#{}", account.0)).into(),
-    }
-}
-
 /// Nobody is in it or invited to it. 参加者A is the host, or 参加者B if the role is another one.
 pub fn meeting(id: &str, title: &str, role: Role, guest_entry: GuestEntry) -> Meeting {
     let host = person(if role == Role::Host { "a" } else { "b" });
@@ -1502,6 +1657,19 @@ fn proper_address(email: &str) -> Result<String, Failure> {
     match email.split_once('@') {
         Some((who, place)) if !who.is_empty() && !place.is_empty() => Ok(email),
         _ => Err(Failure::Refused(ErrorCode::InvalidRequest)),
+    }
+}
+
+/// By the same rules, as far as the tests need them.
+fn proper_password(Password(password): &Password) -> Result<(), Failure> {
+    let letters: Vec<char> = password.chars().collect();
+    if !(15..=128).contains(&letters.len()) {
+        return Err(Failure::Refused(ErrorCode::InvalidRequest));
+    }
+    let different: HashSet<&char> = letters.iter().collect();
+    match different.len() < 6 {
+        true => Err(Failure::Refused(ErrorCode::WeakPassword)),
+        false => Ok(()),
     }
 }
 

@@ -6,6 +6,7 @@ use std::time::Duration;
 use clowdermeet_protocol::*;
 use clowdermeet_server::{Device, Entered, Store};
 use reqwest::header;
+use sqlx::PgPool;
 
 /// What a request says about who sends it.
 #[derive(Clone, Debug, Default)]
@@ -15,6 +16,8 @@ pub struct Caller {
     /// Sent as a browser does it, and not in the header of the desktop app. This says nothing about which of them
     /// has logged in, see `Server::in_browser`.
     pub login_is_cookie: bool,
+    /// What a proxy says about where the request comes from.
+    pub origin: Option<String>,
 }
 
 impl Caller {
@@ -36,6 +39,14 @@ impl Caller {
     pub fn by_cookie(self) -> Self {
         Self {
             login_is_cookie: true,
+            ..self
+        }
+    }
+
+    /// The same through a proxy. It counts only on a server that trusts 127.0.0.1.
+    pub fn behind_proxy(self, origin: &str) -> Self {
+        Self {
+            origin: Some(origin.to_owned()),
             ..self
         }
     }
@@ -143,12 +154,30 @@ pub fn device() -> Device {
     }
 }
 
-/// A new account, logged in. It has no password that works, because hashing one takes long.
-pub async fn new_account(store: &Store, email: &str, name: &str, ttl: Duration) -> Somebody {
-    let (_, link) = store.create_account(email, name).await.unwrap().unwrap();
-    let device = device();
-    let entered = store.use_password_link(&link, "of no password", &device, ttl);
-    entered.await.unwrap().unwrap().into()
+/// An account as an administrator could make it before people registered on their own: without a password, and with an
+/// address that nobody has proven.
+pub async fn add_account(pool: &PgPool, email: &str, name: &str) -> AccountId {
+    let add = "insert into accounts (id, email, display_name)
+        values (gen_random_uuid()::text, $1, $2) returning id";
+    let add = sqlx::query_scalar(add).bind(email).bind(name);
+    AccountId(add.fetch_one(pool).await.unwrap())
+}
+
+/// A new account with a proven address, logged in. It has no password that works, because hashing one takes long.
+pub async fn new_account(
+    pool: &PgPool,
+    store: &Store,
+    email: &str,
+    name: &str,
+    ttl: Duration,
+) -> Somebody {
+    let id = add_account(pool, email, name).await;
+    let hash = "of no password";
+    let prove = "update accounts set password_hash = $2, email_proven_at = now() where id = $1";
+    let prove = sqlx::query(prove).bind(&id.0).bind(hash);
+    prove.execute(pool).await.unwrap();
+    let entered = store.log_in(&id, hash, &device(), ttl).await;
+    entered.unwrap().unwrap().into()
 }
 
 /// Sends along what the caller has.
@@ -163,6 +192,9 @@ pub fn sent_by(request: reqwest::RequestBuilder, who: &Caller) -> reqwest::Reque
     }
     if let Some(SessionToken(session)) = &who.session {
         request = request.bearer_auth(session);
+    }
+    if let Some(origin) = &who.origin {
+        request = request.header("x-forwarded-for", origin);
     }
     request
 }

@@ -1,22 +1,29 @@
 //! What outlives the server program: accounts, logins, rooms, who is invited, who asks to come in, participants,
 //! sessions and recordings, in PostgreSQL.
 //!
-//! `accounts.rs` has everything about accounts and logins, `meetings.rs` everything about rooms and the people in
-//! them, `entry.rs` guests who ask to come in, and `recordings.rs` recordings. The tables are in `migrations/`. A
-//! file there never changes once a database has it. A change is a new file, named after the time at which it was
-//! written.
+//! `accounts.rs` has everything about accounts and logins, `registering.rs` how people make one and prove an address,
+//! `meetings.rs` everything about rooms and the people in them, `entry.rs` guests who ask to come in, and
+//! `recordings.rs` recordings. The tables are in `migrations/`. A file there never changes once a database has it. A
+//! change is a new file, named after the time at which it was written.
 //!
-//! Two rules keep changes that meet each other apart:
+//! Three rules keep changes that meet each other apart:
 //! - Whatever changes a room, or lets somebody into it, first locks the row of the room. Every later statement
 //!   then sees what was changed before.
 //! - Whatever makes a login, and whatever ends all logins of an account, first locks the row of the account, and
 //!   then looks whether there is still a reason for the login.
+//! - Whatever looks who has an address, to write that down, and whatever gives an address to an account, first locks the
+//!   address (`lock_addresses`). Otherwise somebody who is invited while they register would never find the invitation.
+//!
+//! **Whoever needs several of these locks takes them in this order:** the room, all addresses at once and before the first
+//! row is written, accounts in the order of their ids, links for registering, proofs.
 
 mod accounts;
 mod entry;
 mod meetings;
 mod recordings;
+pub mod registering;
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -27,10 +34,16 @@ use sqlx::migrate::{Migrate, Migrator};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgConnection, PgPool, Row};
 
-pub use accounts::{AccountRefusal, Device, Entered, PasswordRefusal};
+pub use accounts::{
+    AccountRefusal, Device, Entered, ManagingRefusal, MovingRefusal, PasswordRefusal,
+};
 pub use entry::{AskRefusal, RequestState};
-pub use meetings::{Arrival, ListRefusal, MeetingRow, Member, NewRoom, Refusal, RemovalRefusal};
+pub use meetings::{
+    Arrival, Inviting, ListRefusal, MeetingRow, Member, NewRoom, Refusal, RemovalRefusal,
+};
 pub use recordings::Unfinished;
+
+use crate::accounts::address;
 
 /// How long a request waits for a database that does not answer.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -48,6 +61,12 @@ pub enum OpenError {
     Database(#[from] sqlx::Error),
     #[error("stop the other clowdermeet-server first: the tables have to change")]
     InUse,
+    /// Two spellings of one address, from before they were brought into one form. A mail would reach the same person.
+    #[error(
+        "nothing was changed: these accounts have the same mail address in two spellings, so change one of them with \
+         the version of the server that you used before: {0}"
+    )]
+    SameAddress(String),
 }
 
 #[derive(Clone)]
@@ -65,12 +84,62 @@ impl Store {
             true => Some(store.claim().await?.ok_or(OpenError::InUse)?),
             false => None,
         };
+        // Before anything changes, because the server from before is needed to put this right.
+        store.look_for_same_addresses().await?;
         // Also looks whether the database has tables that this program does not know.
         MIGRATIONS.run(&store.0).await.map_err(sqlx::Error::from)?;
+        store.bring_addresses_into_form().await?;
         if let Some(claim) = claim {
             sqlx::Connection::close(claim).await?;
         }
         Ok(store)
+    }
+
+    async fn look_for_same_addresses(&self) -> Result<(), OpenError> {
+        let is_there = sqlx::query_scalar("select to_regclass('accounts') is not null");
+        if !is_there.fetch_one(&self.0).await? {
+            return Ok(());
+        }
+        let emails: Vec<String> =
+            sqlx::query_scalar("select email from accounts order by created_at, id")
+                .fetch_all(&self.0)
+                .await?;
+        let mut same: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for email in &emails {
+            same.entry(in_form(email)).or_default().push(email);
+        }
+        let twice = same.values().filter(|emails| emails.len() > 1);
+        let twice: Vec<String> = twice.map(|emails| emails.join(" and ")).collect();
+        if twice.is_empty() {
+            return Ok(());
+        }
+        Err(OpenError::SameAddress(twice.join(", ")))
+    }
+
+    /// Accounts and invitations from before `accounts::address` knew that an address can be written in several ways. SQL
+    /// alone cannot do this. Usually there is nothing to do, and nothing is written.
+    async fn bring_addresses_into_form(&self) -> sqlx::Result<()> {
+        let mut change = self.0.begin().await?;
+        for (all, bring) in [
+            (
+                "select email from accounts",
+                "update accounts set email = $2 where email = $1",
+            ),
+            (
+                "select distinct email from invited where email is not null",
+                "update invited set email = $2 where email = $1",
+            ),
+        ] {
+            let emails: Vec<String> = sqlx::query_scalar(all).fetch_all(&mut *change).await?;
+            for email in emails {
+                let new = in_form(&email);
+                if new != email {
+                    let bring = sqlx::query(bring).bind(email).bind(new);
+                    bring.execute(&mut *change).await?;
+                }
+            }
+        }
+        change.commit().await
     }
 
     async fn tables_have_to_change(&self) -> sqlx::Result<bool> {
@@ -105,14 +174,18 @@ impl Store {
         }
     }
 
-    /// Removes the sessions, logins and links that have expired, requests that nobody waits for any more, whoever
-    /// cannot come back, and the marks of devices in which nobody has logged in for as long as a browser keeps its
-    /// cookie. A room is never removed, because its host expects to find it in the list.
+    /// Removes the sessions, logins, links and proofs that have expired, requests that nobody waits for any more,
+    /// whoever cannot come back, addresses that an account has given up so long ago that it does not get them back, and
+    /// the marks of devices in which nobody has logged in for as long as a browser keeps its cookie. A room is never
+    /// removed, because its host expects to find it in the list.
     pub async fn remove_expired(&self) -> sqlx::Result<()> {
         for query in [
             "delete from sessions where expires_at <= now()",
             "delete from logins where expires_at <= now()",
             "delete from password_links where expires_at <= now()",
+            "delete from registration_links where expires_at <= now() or uses >= max_uses",
+            "delete from proofs where expires_at <= now()",
+            "delete from former_addresses where left_at <= now() - interval '30 days'",
             "delete from known_browsers where last_used_at <= now() - interval '400 days'",
             "delete from entry_requests where asked_at <= now() - interval '2 hours'",
             // Not sooner: the role of a host who stays in the call comes from their row.
@@ -122,6 +195,11 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// What cannot be brought into the form stays, so that nobody from before is locked out.
+fn in_form(email: &str) -> String {
+    address(email).unwrap_or_else(|| email.to_owned())
 }
 
 /// Runs a transaction again that has met another one at the wrong moment: a login that it was about to write down
@@ -149,11 +227,6 @@ pub fn has_code(error: &sqlx::Error, code: &str) -> bool {
     matches!(error, sqlx::Error::Database(error) if error.code().as_deref() == Some(code))
 }
 
-/// Whether there is a row already that has to be the only one of its kind.
-fn is_taken(error: &sqlx::Error) -> bool {
-    has_code(error, "23505")
-}
-
 /// Tokens are looked up by their hash, so how long a lookup takes says nothing about a token, and the
 /// server does not keep the tokens themselves.
 fn hash(token: &str) -> [u8; 32] {
@@ -173,7 +246,7 @@ pub fn new_id() -> String {
     random_hex::<16>()
 }
 
-/// The clients know what one looks like, see `InviteToken::from_link`.
+/// The clients know what one looks like, see `InviteToken::from_link` and `RegistrationLinkToken::from_link`.
 pub fn new_token() -> String {
     random_hex::<32>()
 }

@@ -3,6 +3,7 @@ import {
   answerRequest,
   ask,
   createRoom,
+  emailOf,
   expect,
   expectPlaying,
   join,
@@ -275,11 +276,9 @@ test("in a small and low window the pages outside a call fit, and their dialogs 
   const press = (name: string) => host.getByRole("button", { name, exact: true }).click();
   const answer = (name: string) => answerDialog(host, name);
   const more = async (action: string) => {
-    await press(`${nameOf("B")}さんの操作`);
+    await press(`${nameOf("B")}さん（${emailOf("B")}）の操作`);
     await host.getByRole("menuitem", { name: action, exact: true }).click();
   };
-  await more("変更");
-  await answer("変更");
   await more("停止する");
   await answer("停止する");
   await host.goto(meeting);

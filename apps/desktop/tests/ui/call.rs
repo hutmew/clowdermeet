@@ -816,7 +816,7 @@ fn the_host_sees_who_asks_and_answers(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label(cx, window, "request-参加者D").as_deref(),
-        Some("参加者D　ログイン中のアカウント：参加者C")
+        Some("参加者D　ログイン中のアカウント（名前は本人が設定）：参加者C")
     );
     click(cx, window, "let-in-参加者B");
     assert!(!is_shown(cx, window, "request-参加者B"));
@@ -1171,6 +1171,8 @@ fn everything_can_be_reached_in_the_smallest_window(cx: &mut TestAppContext) {
         "settings-done",
         "recording-access-hosts",
         "add-person",
+        "invite-add",
+        "invite-email",
         "guest-entry-ask",
         "new-link",
         "copy-link",

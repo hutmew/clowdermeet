@@ -6,14 +6,18 @@ use std::path::Path;
 use ts_rs::{Config, ExportError, TS};
 
 use crate::{
-    Account, AccountList, ApiError, AppChangePasswordRequest, AppLoginApproval, AppLoginRequest,
-    AppLoginResponse, AppLoginTokenRequest, AppPasswordLoginRequest, ChangePasswordRequest,
-    CreateAccountRequest, CreateAccountResponse, CreateRoomRequest, EntryAnswer, EntryDecision,
-    EntryRequestCreated, EntryRequestForm, EntryRequestList, EntryRequestProof, GuestEntrySetting,
-    InviteInfo, InvitedSetting, JoinRequest, JoinResponse, LoginList, LoginRequest, MeetingList,
-    ParticipantAttributes, PasswordLinkInfo, PasswordLinkRequest, PeopleList,
-    RecordingAccessSetting, RecordingClock, RecordingList, RecordingManifest, RemovalRequest,
-    RoomMetadata, SetPasswordRequest, StartRecordingRequest, UpdateAccountRequest,
+    Account, AccountList, ApiError, AppChangePasswordRequest, AppFinishPasswordResetRequest,
+    AppFinishRegistrationRequest, AppLoginApproval, AppLoginRequest, AppLoginResponse,
+    AppLoginTokenRequest, AppPasswordLoginRequest, ChangePasswordRequest, CodeRequest,
+    CreateRoomRequest, EntryAnswer, EntryDecision, EntryRequestCreated, EntryRequestForm,
+    EntryRequestList, EntryRequestProof, FinishNewEmailRequest, FinishPasswordResetRequest,
+    FinishRegistrationRequest, GuestEntrySetting, InviteInfo, InvitedSetting, JoinRequest,
+    JoinResponse, LoginList, LoginOptions, LoginRequest, MeetingList, NewEmailRequest,
+    NewRegistrationLink, ParticipantAttributes, PasswordLinkInfo, PasswordLinkRequest,
+    PasswordResetRequest, PeopleList, ProofRequest, ProofStarted, RecordingAccessSetting,
+    RecordingClock, RecordingList, RecordingManifest, RegisteringChange, RegisteringSettings,
+    RegistrationLinkCreated, RegistrationLinkList, RegistrationLinkRequest, RegistrationRequest,
+    RemovalRequest, RoomMetadata, SetPasswordRequest, StartRecordingRequest, UpdateAccountRequest,
     UpdateOwnAccountRequest, WebAddress,
 };
 
@@ -33,9 +37,25 @@ pub fn export(directory: &Path) -> Result<(), ExportError> {
     PasswordLinkInfo::export_all(&config)?;
     SetPasswordRequest::export_all(&config)?;
     AccountList::export_all(&config)?;
-    CreateAccountRequest::export_all(&config)?;
-    CreateAccountResponse::export_all(&config)?;
     UpdateAccountRequest::export_all(&config)?;
+    LoginOptions::export_all(&config)?;
+    RegistrationLinkRequest::export_all(&config)?;
+    RegistrationRequest::export_all(&config)?;
+    PasswordResetRequest::export_all(&config)?;
+    ProofStarted::export_all(&config)?;
+    CodeRequest::export_all(&config)?;
+    ProofRequest::export_all(&config)?;
+    FinishRegistrationRequest::export_all(&config)?;
+    AppFinishRegistrationRequest::export_all(&config)?;
+    FinishPasswordResetRequest::export_all(&config)?;
+    AppFinishPasswordResetRequest::export_all(&config)?;
+    NewEmailRequest::export_all(&config)?;
+    FinishNewEmailRequest::export_all(&config)?;
+    RegisteringSettings::export_all(&config)?;
+    RegisteringChange::export_all(&config)?;
+    NewRegistrationLink::export_all(&config)?;
+    RegistrationLinkList::export_all(&config)?;
+    RegistrationLinkCreated::export_all(&config)?;
     PeopleList::export_all(&config)?;
     WebAddress::export_all(&config)?;
     AppLoginRequest::export_all(&config)?;

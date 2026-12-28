@@ -4,6 +4,7 @@ import { violations } from "./axe";
 import {
   accountOf,
   createRoom,
+  emailOf,
   expect,
   expectPlaying,
   fillLogin,
@@ -130,8 +131,8 @@ test("whoever is put on the list during the call has the role without pressing a
   await join(guest, link, "聞く人");
   await pressLogin(guest);
   await expect(dialog(guest)).toContainText("招待されていません。");
-  const invited = `/api/rooms/${mock.lastRoomId}/invited/${accountOf(mock, "D").id}`;
-  expect((await host.request.put(invited, { data: { co_host: false } })).status()).toBe(200);
+  const data = { email: emailOf("D"), co_host: false };
+  expect((await host.request.post(`/api/rooms/${mock.lastRoomId}/invited`, { data })).status()).toBe(200);
   await toast(guest, "あなたの役割が「招待メンバー」に変わりました。");
   await expect(dialog(guest)).toHaveCount(0);
 });

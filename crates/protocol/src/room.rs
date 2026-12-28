@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
-    AccountId, LivekitToken, ParticipantId, Person, RecordingState, RequestToken, RoomId,
+    InvitedId, LivekitToken, ParticipantId, Person, RecordingState, RequestToken, RoomId,
     SessionToken, UnixMillis,
 };
 
@@ -147,19 +147,21 @@ pub struct ParticipantAttributes {
 #[ts(export_to = "protocol.ts")]
 pub struct CreateRoomRequest {
     pub title: String,
-    pub invited: Vec<InvitedAccount>,
+    pub invited: Vec<InvitedAddress>,
     pub guest_entry: GuestEntry,
     pub recording_access: RecordingAccess,
 }
 
+/// Whoever has this address, or will prove it later. Also the body of `POST /api/rooms/{room_id}/invited`, which
+/// puts somebody on the list. An address that is there already keeps its mark, which [`InvitedSetting`] changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
-pub struct InvitedAccount {
-    pub account_id: AccountId,
+pub struct InvitedAddress {
+    pub email: String,
     pub co_host: bool,
 }
 
-/// `PUT /api/rooms/{room_id}/invited/{account_id}`: puts somebody on the list, or changes their mark.
+/// `PUT /api/rooms/{room_id}/invited/{invited_id}`: changes the mark of somebody on the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
 pub struct InvitedSetting {
@@ -200,10 +202,17 @@ pub struct MeetingControl {
     pub waiting: u32,
 }
 
+/// An entry in the list of invited people.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
 pub struct InvitedPerson {
-    pub person: Person,
+    pub id: InvitedId,
+    /// As people write it, with a Japanese domain in its letters. Only for the host, co-hosts get null. For the host it
+    /// is null too, once somebody else has the address: this entry still means the person who had it before.
+    pub email: Option<String>,
+    /// Null until they have come into a meeting of this host. With an address that the host has not used for them
+    /// before, null until they come again. Whoever asks always finds their own.
+    pub display_name: Option<String>,
     pub co_host: bool,
 }
 

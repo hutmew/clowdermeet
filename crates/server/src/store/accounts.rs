@@ -2,12 +2,13 @@ use std::time::Duration;
 
 use clowdermeet_protocol::{
     Account, AccountId, DeviceMark, LoginEntry, LoginId, LoginKind, LoginToken, ManagedAccount,
-    PasswordLinkInfo, PasswordLinkToken, Person, UnixMillis,
+    PasswordLinkInfo, PasswordLinkToken, UnixMillis,
 };
 use sqlx::PgConnection;
 
-use super::{Store, again, from_text, hash, is_taken, new_id, new_token, to_text};
-use crate::accounts::{MAX_NAME_CHARS, name_key};
+use super::meetings::{bind_invitations, lock_addresses};
+use super::registering::{end_proofs, end_registration_links, end_resets, give_address, is_taken};
+use super::{Store, again, from_text, hash, new_id, new_token, to_text};
 
 /// How many browsers and apps an account knows at most. Each of them has its own count of wrong passwords, and an open
 /// browser can let in any number of apps without the password.
@@ -56,26 +57,58 @@ pub enum PasswordRefusal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountRefusal {
     Unknown,
-    /// Another account has this address, or a name that looks the same.
-    Taken,
     Stopped,
 }
 
-type AccountRow = (String, String, String, bool);
+/// Why an administrator has not changed an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagingRefusal {
+    /// Whoever asks is no administrator any more, or their login has ended.
+    NoAdministrator,
+    Unknown,
+}
 
-fn account((id, email, display_name, is_admin): AccountRow) -> Account {
+/// Why the command `set-address` has not changed an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovingRefusal {
+    /// No account has the present one.
+    Unknown,
+    /// Another account has the new one.
+    Taken,
+}
+
+/// What the command `set-address` leaves behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moved {
+    /// The account had proven the new address when it had it before.
+    pub is_proven: bool,
+    pub is_stopped: bool,
+}
+
+type AccountRow = (String, String, String, bool, bool);
+
+fn account((id, email, display_name, is_admin, email_proven): AccountRow) -> Account {
     Account {
         id: AccountId(id),
         email,
         display_name,
         is_admin,
+        email_proven,
     }
 }
 
-type ManagedRow = (String, String, String, bool, bool, bool);
+/// What `ManagedRow` needs of `accounts`.
+macro_rules! managed_columns {
+    () => {
+        "id, email, display_name, is_admin, disabled, password_hash is not null,
+             email_proven_at is not null"
+    };
+}
+
+type ManagedRow = (String, String, String, bool, bool, bool, bool);
 
 fn managed(row: ManagedRow) -> ManagedAccount {
-    let (id, email, display_name, is_admin, disabled, has_password) = row;
+    let (id, email, display_name, is_admin, disabled, has_password, email_proven) = row;
     ManagedAccount {
         id: AccountId(id),
         email,
@@ -83,6 +116,7 @@ fn managed(row: ManagedRow) -> ManagedAccount {
         is_admin,
         disabled,
         has_password,
+        email_proven,
     }
 }
 
@@ -90,7 +124,7 @@ fn managed(row: ManagedRow) -> ManagedAccount {
 /// there is still a reason for it. Returns the hash of the password, and whether the account is stopped.
 ///
 /// Not `for update`: every new row that points to the account would have to wait for that.
-async fn lock_account(
+pub(super) async fn lock_account(
     change: &mut PgConnection,
     account: &AccountId,
 ) -> sqlx::Result<Option<(Option<String>, bool)>> {
@@ -110,6 +144,22 @@ async fn account_of(
             .fetch_optional(connection)
             .await?;
     Ok(id.map(AccountId))
+}
+
+/// Whether this login works and is that of an administrator. Behind `lock_account`, so that nobody who is being shut
+/// out at this moment leaves something behind.
+pub(super) async fn is_administrator(
+    change: &mut PgConnection,
+    login: &LoginToken,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (
+             select from working_logins join accounts on accounts.id = account_id
+             where token_hash = $1 and is_admin)",
+    )
+    .bind(hash(&login.0))
+    .fetch_one(change)
+    .await
 }
 
 /// Only behind `lock_account`.
@@ -162,16 +212,25 @@ async fn add_login(
             .execute(&mut *change)
             .await?;
     }
-    let row =
-        sqlx::query_as("select id, email, display_name, is_admin from accounts where id = $1")
-            .bind(&id.0)
-            .fetch_one(change)
-            .await?;
     Ok(Entered {
-        account: account(row),
+        account: account_with_id(change, id).await?,
         login: LoginToken(token),
         browser,
     })
+}
+
+pub(super) async fn account_with_id(
+    connection: &mut PgConnection,
+    id: &AccountId,
+) -> sqlx::Result<Account> {
+    let row = sqlx::query_as(
+        "select id, email, display_name, is_admin, email_proven_at is not null
+         from accounts where id = $1",
+    )
+    .bind(&id.0)
+    .fetch_one(connection)
+    .await?;
+    Ok(account(row))
 }
 
 /// A browser or an app keeps the mark that it has, so that several accounts can know it. The table is called after
@@ -268,27 +327,28 @@ async fn add_password_link(
     Ok(PasswordLinkToken(token))
 }
 
-/// Shuts everybody out of the account. From then on the link is the only way in, or somebody else who is in it
-/// could replace the link before it is used. Behind `lock_account`.
-async fn leave_only_a_link(
-    change: &mut PgConnection,
-    account: &AccountId,
-) -> sqlx::Result<PasswordLinkToken> {
+/// Shuts everybody out of the account. Whatever gave a way into it until now never does again, and neither does what
+/// somebody in it has left behind. Behind `lock_account`.
+async fn shut_out(change: &mut PgConnection, account: &AccountId) -> sqlx::Result<()> {
     sqlx::query("update accounts set password_hash = null where id = $1")
         .bind(&account.0)
         .execute(&mut *change)
         .await?;
     end_logins(change, account, None).await?;
     forget_devices(change, account, None).await?;
-    add_password_link(change, account).await
+    end_password_link(change, account).await?;
+    end_registration_links(change, account).await?;
+    end_proofs(change, account).await
 }
 
-fn taken<T>(result: sqlx::Result<T>) -> sqlx::Result<Result<T, AccountRefusal>> {
-    match result {
-        Ok(value) => Ok(Ok(value)),
-        Err(error) if is_taken(&error) => Ok(Err(AccountRefusal::Taken)),
-        Err(error) => Err(error),
-    }
+/// From then on the link is the only way in, or somebody else who is in the account could replace the link before it is
+/// used. Behind `lock_account`.
+async fn leave_only_a_link(
+    change: &mut PgConnection,
+    account: &AccountId,
+) -> sqlx::Result<PasswordLinkToken> {
+    shut_out(change, account).await?;
+    add_password_link(change, account).await
 }
 
 /// Logging in, and what somebody can do with their own account.
@@ -302,8 +362,8 @@ impl Store {
     /// The account of a login that works, and where that login was made. Notes that it is used, the first time and
     /// then at most every 5 minutes.
     pub async fn account(&self, login: &LoginToken) -> sqlx::Result<Option<(Account, LoginKind)>> {
-        let row: Option<(String, String, String, bool, String, bool)> = sqlx::query_as(
-            "select accounts.id, email, display_name, is_admin, kind,
+        let row: Option<(String, String, String, bool, bool, String, bool)> = sqlx::query_as(
+            "select accounts.id, email, display_name, is_admin, email_proven_at is not null, kind,
                  last_used_at = logins.created_at or last_used_at < now() - interval '5 minutes'
              from working_logins
              join logins using (token_hash)
@@ -313,7 +373,7 @@ impl Store {
         .bind(hash(&login.0))
         .fetch_optional(&self.0)
         .await?;
-        let Some((id, email, display_name, is_admin, kind, is_old_news)) = row else {
+        let Some((id, email, name, is_admin, email_proven, kind, is_old_news)) = row else {
             return Ok(None);
         };
         if is_old_news {
@@ -322,7 +382,7 @@ impl Store {
                 .execute(&self.0)
                 .await?;
         }
-        let account = account((id, email, display_name, is_admin));
+        let account = account((id, email, name, is_admin, email_proven));
         Ok(Some((account, from_text(kind)?)))
     }
 
@@ -370,8 +430,24 @@ impl Store {
         )
     }
 
+    /// Whether somebody has logged in before in this browser or this app, to the account with this address. It begins
+    /// with the mark. So for one that nobody has it is over before anybody looks for the account.
+    pub async fn knows_device(&self, email: &str, mark: &DeviceMark) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "select coalesce(
+                 bool_or(exists (select from accounts where id = account_id and email = $2)),
+                 false)
+             from known_browsers where token_hash = $1",
+        )
+        .bind(hash(&mark.0))
+        .bind(email)
+        .fetch_one(&self.0)
+        .await
+    }
+
     /// After the password was found right. `verified` is the hash that it was compared with. None if that is
-    /// no longer the one of the account, or if the account was stopped meanwhile.
+    /// no longer the one of the account, or if the account was stopped meanwhile. Whoever was about to set a new
+    /// password by mail has to begin again.
     pub async fn log_in(
         &self,
         account: &AccountId,
@@ -386,6 +462,7 @@ impl Store {
                 _ => return Ok(None),
             }
             let entered = add_login(&mut change, account, device, ttl).await?;
+            end_resets(&mut change, account).await?;
             change.commit().await?;
             Ok(Some(entered))
         })
@@ -415,15 +492,25 @@ impl Store {
         .await
     }
 
-    /// Whoever takes part under this login becomes a guest.
+    /// Whoever takes part under this login becomes a guest. A new password by mail that is under way ends too.
     pub async fn log_out(&self, login: &LoginToken) -> sqlx::Result<()> {
-        again(|| {
+        again(async || {
+            let mut change = self.0.begin().await?;
+            // None if it works no more. Whatever has ended it has seen to the rest.
+            let account = account_of(&mut change, login).await?;
+            if let Some(account) = &account {
+                lock_account(&mut change, account).await?;
+            }
             sqlx::query("delete from logins where token_hash = $1")
                 .bind(hash(&login.0))
-                .execute(&self.0)
+                .execute(&mut *change)
+                .await?;
+            if let Some(account) = &account {
+                end_resets(&mut change, account).await?;
+            }
+            change.commit().await
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     /// The last used first.
@@ -482,23 +569,17 @@ impl Store {
         .await
     }
 
-    pub async fn set_own_name(
-        &self,
-        account: &AccountId,
-        display_name: &str,
-    ) -> sqlx::Result<Result<(), AccountRefusal>> {
-        let changed =
-            sqlx::query("update accounts set display_name = $2, name_key = $3 where id = $1")
-                .bind(&account.0)
-                .bind(display_name)
-                .bind(name_key(display_name))
-                .execute(&self.0)
-                .await;
-        Ok(taken(changed)?.map(|_| ()))
+    pub async fn set_own_name(&self, account: &AccountId, display_name: &str) -> sqlx::Result<()> {
+        sqlx::query("update accounts set display_name = $2 where id = $1")
+            .bind(&account.0)
+            .bind(display_name)
+            .execute(&self.0)
+            .await?;
+        Ok(())
     }
 
-    /// `verified` is the hash with which the present password was compared. All other logins end, and so does a
-    /// link that sets the password. The one that asks gets a new secret. No other device is known any more.
+    /// `verified` is the hash with which the present password was compared. The login that asks gets a new secret, and
+    /// everything else ends as `set_password` says.
     pub async fn change_password(
         &self,
         login: &LoginToken,
@@ -520,7 +601,6 @@ impl Store {
                 return Ok(Err(PasswordRefusal::OutOfDate));
             }
             let entered = set_password(&mut change, &account, password_hash, device, ttl).await?;
-            end_password_link(&mut change, &account).await?;
             change.commit().await?;
             Ok(Ok(entered))
         })
@@ -528,9 +608,11 @@ impl Store {
     }
 }
 
-/// Sets the password, logs the device in, ends all other logins of the account and forgets all other devices. Behind
-/// `lock_account`.
-async fn set_password(
+/// Sets the password, logs the device in, ends all other logins of the account and forgets all other devices. A link
+/// that sets the password ends too, and so do the proofs of the account, or a code for a new password from before would
+/// still be good. The links with which others register end as well: whoever knew the password before may have made one.
+/// Behind `lock_account`.
+pub(super) async fn set_password(
     change: &mut PgConnection,
     account: &AccountId,
     password_hash: &str,
@@ -545,6 +627,9 @@ async fn set_password(
     let entered = add_login(change, account, device, ttl).await?;
     end_logins(change, account, Some(&entered.login)).await?;
     forget_devices(change, account, Some(&entered.browser)).await?;
+    end_password_link(change, account).await?;
+    end_registration_links(change, account).await?;
+    end_proofs(change, account).await?;
     Ok(entered)
 }
 
@@ -569,8 +654,8 @@ impl Store {
         }))
     }
 
-    /// Sets the password, once, and logs the browser in. All other logins of the account end, and no other device is
-    /// known any more. None if the link does not work any more.
+    /// Sets the password, once, and logs the browser in. See `set_password` for what ends. None if the link does not
+    /// work any more.
     pub async fn use_password_link(
         &self,
         token: &PasswordLinkToken,
@@ -610,81 +695,144 @@ impl Store {
 
     /// The first one first.
     pub async fn accounts(&self) -> sqlx::Result<Vec<ManagedAccount>> {
-        let rows: Vec<ManagedRow> = sqlx::query_as(
-            "select id, email, display_name, is_admin, disabled, password_hash is not null
-             from accounts order by created_at, id",
-        )
+        let rows: Vec<ManagedRow> = sqlx::query_as(concat!(
+            "select ",
+            managed_columns!(),
+            " from accounts order by created_at, id"
+        ))
         .fetch_all(&self.0)
         .await?;
         Ok(rows.into_iter().map(managed).collect())
     }
 
-    pub async fn create_account(
-        &self,
-        email: &str,
-        display_name: &str,
-    ) -> sqlx::Result<Result<(ManagedAccount, PasswordLinkToken), AccountRefusal>> {
-        let mut change = self.0.begin().await?;
-        let added = sqlx::query_as(
-            "insert into accounts (id, email, display_name, name_key) values ($1, $2, $3, $4)
-             returning id, email, display_name, is_admin, disabled, password_hash is not null",
-        )
-        .bind(new_id())
-        .bind(email)
-        .bind(display_name)
-        .bind(name_key(display_name))
-        .fetch_one(&mut *change)
-        .await;
-        let account = match taken(added)? {
-            Ok(row) => managed(row),
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let link = add_password_link(&mut change, &account.id).await?;
-        change.commit().await?;
-        Ok(Ok((account, link)))
-    }
-
-    /// Stopping an account ends its logins and its link for setting a password. Neither works when it is
-    /// resumed.
+    /// Only what is there is changed. `asked_by` is the login of the administrator who asks.
+    ///
+    /// Whoever is stopped is shut out completely, so nothing from before works when the account is started again. The role
+    /// goes too, whatever else is sent: to start an account needs no password, and giving the role does. Links for
+    /// registering end with the role.
     pub async fn update_account(
         &self,
+        asked_by: &LoginToken,
         account: &AccountId,
-        email: &str,
-        display_name: &str,
-        disabled: bool,
-    ) -> sqlx::Result<Result<ManagedAccount, AccountRefusal>> {
+        disabled: Option<bool>,
+        is_admin: Option<bool>,
+    ) -> sqlx::Result<Result<ManagedAccount, ManagingRefusal>> {
         again(async || {
             let mut change = self.0.begin().await?;
-            if lock_account(&mut change, account).await?.is_none() {
-                return Ok(Err(AccountRefusal::Unknown));
-            }
-            let updated = sqlx::query_as(
-                "update accounts set email = $2, display_name = $3, name_key = $4, disabled = $5
-                 where id = $1
-                 returning id, email, display_name, is_admin, disabled, password_hash is not null",
+            // All administrators, always in this order. Of two who stop each other, or take the role from each other,
+            // the second one finds out here that they are none any more. So one is left.
+            let locked: Vec<String> = sqlx::query_scalar(
+                "select id from accounts where is_admin or id = $1 order by id for no key update",
             )
             .bind(&account.0)
-            .bind(email)
-            .bind(display_name)
-            .bind(name_key(display_name))
-            .bind(disabled)
-            .fetch_one(&mut *change)
-            .await;
-            let updated = match taken(updated)? {
-                Ok(row) => managed(row),
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            if disabled {
-                end_logins(&mut change, account, None).await?;
-                end_password_link(&mut change, account).await?;
+            .fetch_all(&mut *change)
+            .await?;
+            if !is_administrator(&mut change, asked_by).await? {
+                return Ok(Err(ManagingRefusal::NoAdministrator));
             }
+            if !locked.contains(&account.0) {
+                return Ok(Err(ManagingRefusal::Unknown));
+            }
+            sqlx::query(
+                "update accounts
+                 set disabled = coalesce($2, disabled),
+                     is_admin = coalesce($3, is_admin) and $2 is distinct from true
+                 where id = $1",
+            )
+            .bind(&account.0)
+            .bind(disabled)
+            .bind(is_admin)
+            .execute(&mut *change)
+            .await?;
+            if disabled == Some(true) {
+                shut_out(&mut change, account).await?;
+            } else if is_admin == Some(false) {
+                end_registration_links(&mut change, account).await?;
+            }
+            let updated: ManagedRow = sqlx::query_as(concat!(
+                "select ",
+                managed_columns!(),
+                " from accounts where id = $1"
+            ))
+            .bind(&account.0)
+            .fetch_one(&mut *change)
+            .await?;
             change.commit().await?;
-            Ok(Ok(updated))
+            Ok(Ok(managed(updated)))
         })
         .await
     }
 
-    /// Ends the link before it, the password and all logins of the account. It knows no device any more.
+    /// None if nobody has this address.
+    pub async fn account_with(&self, email: &str) -> sqlx::Result<Option<AccountId>> {
+        let id: Option<String> = sqlx::query_scalar("select id from accounts where email = $1")
+            .bind(email)
+            .fetch_optional(&self.0)
+            .await?;
+        Ok(id.map(AccountId))
+    }
+
+    /// The addresses that those accounts have now which have given this one up within the last 30 days, the last one
+    /// first.
+    pub async fn moved_from(&self, email: &str) -> sqlx::Result<Vec<String>> {
+        sqlx::query_scalar(
+            "select accounts.email
+             from former_addresses join accounts on accounts.id = account_id
+             where former_addresses.email = $1 and left_at > now() - interval '30 days'
+             group by accounts.id, accounts.email order by max(left_at) desc, accounts.email",
+        )
+        .bind(email)
+        .fetch_all(&self.0)
+        .await
+    }
+
+    /// Gives the account with the address `present` another one and shuts everybody out of it. Works for a stopped
+    /// account too, and does not start it.
+    pub async fn set_address(
+        &self,
+        present: &str,
+        new: &str,
+    ) -> sqlx::Result<Result<Moved, MovingRefusal>> {
+        again(async || {
+            let mut change = self.0.begin().await?;
+            // Nobody can give an address up or take one as long as this has the locks of both.
+            lock_addresses(&mut change, &[present, new]).await?;
+            let found: Option<(String, bool)> = sqlx::query_as(
+                "select id, disabled from accounts where email = $1 for no key update",
+            )
+            .bind(present)
+            .fetch_optional(&mut *change)
+            .await?;
+            let Some((account, is_stopped)) = found else {
+                return Ok(Err(MovingRefusal::Unknown));
+            };
+            let account = AccountId(account);
+            if is_taken(&mut change, new, Some(&account)).await? {
+                return Ok(Err(MovingRefusal::Taken));
+            }
+            // Only this gives an address back that somebody else has taken away from the account.
+            let is_proven: bool = sqlx::query_scalar(
+                "select exists (
+                     select from former_addresses
+                     where account_id = $1 and email = $2 and proven_at is not null
+                         and left_at > now() - interval '30 days')",
+            )
+            .bind(&account.0)
+            .bind(new)
+            .fetch_one(&mut *change)
+            .await?;
+            shut_out(&mut change, &account).await?;
+            give_address(&mut change, &account, new, is_proven).await?;
+            change.commit().await?;
+            Ok(Ok(Moved {
+                is_proven,
+                is_stopped,
+            }))
+        })
+        .await
+    }
+
+    /// Shuts everybody out of the account. The link is the only way in from then on.
     pub async fn make_password_link(
         &self,
         account: &AccountId,
@@ -704,22 +852,6 @@ impl Store {
         .await
     }
 
-    /// Everybody whom `asking` can invite.
-    pub async fn people(&self, asking: &AccountId) -> sqlx::Result<Vec<Person>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "select id, display_name from accounts where not disabled and id <> $1
-             order by display_name, id",
-        )
-        .bind(&asking.0)
-        .fetch_all(&self.0)
-        .await?;
-        let person = |(id, display_name)| Person {
-            id: AccountId(id),
-            display_name,
-        };
-        Ok(rows.into_iter().map(person).collect())
-    }
-
     /// The way in for the first administrator, and for one who has lost theirs. From then on the link is the
     /// only way into the account. Rooms from before there were accounts go to it. `name` is for an account that is
     /// new.
@@ -733,35 +865,25 @@ impl Store {
         name: &str,
     ) -> sqlx::Result<PasswordLinkToken> {
         let mut change = self.0.begin().await?;
-        let mut tried = 0;
-        let account = loop {
-            let id: Option<String> =
-                sqlx::query_scalar("select id from accounts where email = $1 for no key update")
+        lock_addresses(&mut change, &[email]).await?;
+        let there: Option<String> =
+            sqlx::query_scalar("select id from accounts where email = $1 for no key update")
+                .bind(email)
+                .fetch_optional(&mut *change)
+                .await?;
+        let account = match there {
+            Some(id) => AccountId(id),
+            None => {
+                let account = AccountId(new_id());
+                sqlx::query("insert into accounts (id, email, display_name) values ($1, $2, $3)")
+                    .bind(&account.0)
                     .bind(email)
-                    .fetch_optional(&mut *change)
+                    .bind(name)
+                    .execute(&mut *change)
                     .await?;
-            if let Some(id) = id {
-                break AccountId(id);
+                bind_invitations(&mut change, email, &account, false).await?;
+                account
             }
-            tried += 1;
-            let number = if tried == 1 {
-                String::new()
-            } else {
-                format!(" {tried}")
-            };
-            let short: String = name.chars().take(MAX_NAME_CHARS - number.len()).collect();
-            let name = short + &number;
-            // Somebody else may have the name.
-            sqlx::query(
-                "insert into accounts (id, email, display_name, name_key) values ($1, $2, $3, $4)
-                 on conflict do nothing",
-            )
-            .bind(new_id())
-            .bind(email)
-            .bind(&name)
-            .bind(name_key(&name))
-            .execute(&mut *change)
-            .await?;
         };
         sqlx::query("update accounts set is_admin = true, disabled = false where id = $1")
             .bind(&account.0)

@@ -31,6 +31,7 @@ use super::backends::{
 use super::files::files_to_serve;
 use super::rules::{Absence, Video, VideoJob, VideoStep, video_step};
 use crate::Config;
+use crate::mail::MailTiming;
 use crate::store::{Store, Unfinished, new_id};
 
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +64,7 @@ pub struct Timing {
     pub media_patience: Duration,
     /// How long somebody waits for a place to have a password hashed.
     pub password_patience: Duration,
+    pub mail: MailTiming,
 }
 
 impl Default for Timing {
@@ -80,6 +82,7 @@ impl Default for Timing {
             roles: Duration::from_secs(5),
             media_patience: Duration::from_secs(5),
             password_patience: Duration::from_secs(5),
+            mail: MailTiming::default(),
         }
     }
 }

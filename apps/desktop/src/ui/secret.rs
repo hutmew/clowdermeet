@@ -17,6 +17,7 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Pixels, Rgba, SharedString, Task,
     Window, div, px,
 };
+use objc2_foundation::NSString;
 use tokio::sync::mpsc;
 
 use super::button::{Button, Skin};
@@ -100,6 +101,17 @@ pub fn without_control(text: &str) -> Cow<'_, str> {
         true => Cow::Owned(text.replace(is_control, "")),
         false => Cow::Borrowed(text),
     }
+}
+
+/// The server counts what was typed, and also what is left when different spellings of a character are made one.
+pub fn is_too_short(Password(password): &Password) -> bool {
+    const SHORTEST: usize = 15;
+    // In one step macOS leaves the marks of narrow kana beside their letters.
+    let in_one_spelling = NSString::from_str(password)
+        .decomposedStringWithCompatibilityMapping()
+        .precomposedStringWithCanonicalMapping();
+    let count = |text: &str| text.chars().count();
+    count(password).min(count(&in_one_spelling.to_string())) < SHORTEST
 }
 
 /// A password with its label and the button that shows it. It is the same whoever draws the field.
@@ -304,5 +316,18 @@ mod tests {
         assert_eq!(without_control(pasted), "abcdefgh");
         let typed = "correct 馬 battery　staple";
         assert!(matches!(without_control(typed), Cow::Borrowed(same) if same == typed));
+    }
+
+    #[test]
+    fn a_password_is_as_long_as_its_shortest_spelling() {
+        let is_too_short = |password: &str| is_too_short(&Password(password.into()));
+        assert!(is_too_short("fourteen chars"));
+        assert!(!is_too_short("fifteen letters"));
+        // Letters of double width are one each, and so is a mark that belongs to the letter before it.
+        assert!(!is_too_short(&"ａ".repeat(15)));
+        assert!(is_too_short(&"ｶﾞ".repeat(14)));
+        assert!(!is_too_short(&"ｶﾞ".repeat(15)));
+        // This one is four letters afterwards, but what was typed counts too.
+        assert!(is_too_short(&"㍿".repeat(14)) && !is_too_short(&"㍿".repeat(15)));
     }
 }

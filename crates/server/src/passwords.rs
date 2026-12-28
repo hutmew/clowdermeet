@@ -68,12 +68,11 @@ impl Normalised {
             return true;
         }
         let known = |text: &str| text.nfkc().collect::<String>().to_lowercase();
-        let (address, name) = (
-            known(email.split('@').next().unwrap_or_default()),
-            known(name),
-        );
+        let (address, name) = (known(email), known(name));
+        let (before, domain) = address.split_once('@').unwrap_or((&address, ""));
         let mut left = lower;
-        for word in [&*address, &*name, "clowdermeet", "password"] {
+        // The whole address before its parts, or the @ would be left over.
+        for word in [&*address, &*name, before, domain, "clowdermeet", "password"] {
             if !word.is_empty() {
                 left = left.replace(word, "");
             }
@@ -450,12 +449,19 @@ mod tests {
             "sanka.a-password-2026",
             "Sanka.Aclowdermeetabcdefg1234567",
             "参加者a参加者Aねこといぬとと1",
+            "sanka.a@example.com",
+            "Sanka.A@Example.com2026",
+            "ｓａｎｋａ．ａ＠ｅｘａｍｐｌｅ．ｃｏｍ！",
+            "参加者a@example.com",
+            "password.example.com",
         ] {
             assert!(is_too_easy(text), "{text}");
         }
         for text in [
             "clowdermeet と 青い自転車と雨",
             "sanka.a rides a bike",
+            "sanka.a@example.com rides a bike",
+            "example.com と 青い自転車",
             "correct horse battery staple",
             "いつもの道で猫を三匹見かけた日",
         ] {

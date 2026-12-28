@@ -60,22 +60,54 @@ const withAccounts = {
     room-settings-co-add room-settings-add-narrow room-settings-add-h600 room-remove-open-add room-remove-ask-add
     room-remove-closed-add room-remove-invited-add room-login-add room-people-invited-add room-guest-menu-add`,
   settings: "settings settings-errors settings-changed settings-many settings-end-others settings-narrow",
-  accounts: `accounts accounts-link accounts-edit accounts-stop accounts-new-link accounts-menu accounts-error
-    accounts-narrow`,
+  accounts: "accounts accounts-stop accounts-menu accounts-error accounts-narrow",
   password: "password password-weak password-short password-used password-narrow",
   "app login": "app-login app-login-refused app-login-broken app-login-narrow",
 };
 
 for (const [screen, list] of Object.entries(withAccounts)) {
-  test(`with accounts, the views of ${screen} are there and fit into a window of 370 by 600`, async ({ page }) => {
-    for (const name of list.split(/\s+/)) {
-      await test.step(name, async () => {
-        expect.soft(await open(page, name, "?additions"), name).toEqual([]);
-        await page.setViewportSize({ width: 370, height: 600 });
-        expect.soft(await tooWide(page), name).toEqual([]);
-      });
-    }
-  });
+  test(`with accounts, the views of ${screen} are there and fit into a window of 370 by 600`, ({ page }) =>
+    fit(page, list, [[370, 600]]));
+}
+
+// What came with registering and with inviting by address, with the screens that it has changed.
+const withRegistering = {
+  login: "login login-closed login-dialog",
+  registering: `register register-link register-link-bad register-link-needed register-link-unusable register-closed
+    register-closed-contact register-domain register-no-mail register-no-address register-limit register-no-mail-limit
+    register-mail-away register-logged-in register-code register-code-again register-code-wrong register-code-over
+    register-late register-name register-name-errors register-taken register-busy`,
+  "a forgotten password": `forgot forgot-logged-in forgot-no-mail forgot-no-mail-contact forgot-code forgot-password
+    forgot-password-errors`,
+  "the own address": `settings settings-unproven settings-unproven-refused settings-email settings-email-errors
+    settings-email-code settings-email-no-mail`,
+  "the page for administrators": `accounts accounts-domains accounts-domains-empty accounts-nobody
+    accounts-anybody-question accounts-no-mail accounts-no-mail-domains accounts-links accounts-new-link
+    accounts-make-admin accounts-make-admin-wrong accounts-remove-admin accounts-menu accounts-many accounts-stop
+    accounts-stop-admin accounts-resumed accounts-error`,
+  "inviting people": `create create-people create-people-own create-people-again create-people-no-address
+    create-people-unknown create-people-limit create-people-failed meeting-moved meeting-co-host`,
+};
+
+for (const [screen, list] of Object.entries(withRegistering)) {
+  test(`with registering, the views of ${screen} are there and fit into small windows`, ({ page }) =>
+    fit(page, list, [[370, 600], [320, 600]]));
+}
+
+test("the login fits into a window that is only 480 high, on its page and in its dialog", ({ page }) =>
+  fit(page, "login login-dialog", [[640, 480]]));
+
+/** Every one of these views is there, and nothing in it is wider than the window has room for. */
+async function fit(page: Page, views: string, windows: [width: number, height: number][]) {
+  for (const name of views.split(/\s+/)) {
+    await test.step(name, async () => {
+      expect.soft(await open(page, name, "?additions"), name).toEqual([]);
+      for (const [width, height] of windows) {
+        await page.setViewportSize({ width, height });
+        expect.soft(await tooWide(page), `${name}, ${width} by ${height}`).toEqual([]);
+      }
+    });
+  }
 }
 
 /** Whatever scrolls sideways, or would if it could. */
@@ -87,6 +119,24 @@ function tooWide(page: Page): Promise<string[]> {
       .map(({ selector, element }) => `${selector}: ${element.scrollWidth} in ${element.clientWidth}`),
   );
 }
+
+test("the grey text of the field for an address can be read whole, however narrow the window is", async ({ page }) => {
+  for (const name of ["create", "meeting", "room-settings-add"]) {
+    for (const width of [1440, 655, 440, 430, 414, 390, 375, 360, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await open(page, name, "?additions");
+      const [text, room] = await page.getByRole("textbox", { name: "招待する人のメールアドレス" }).evaluate((field) => {
+        const input = field as HTMLInputElement;
+        const { font, paddingLeft, paddingRight } = getComputedStyle(input);
+        const ruler = Object.assign(new OffscreenCanvas(1, 1).getContext("2d")!, { font });
+        const room = input.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight);
+        return [ruler.measureText(input.placeholder).width, room];
+      });
+      expect.soft(text, `${name}, ${width} wide`).toBeGreaterThan(50);
+      expect.soft(text, `${name}, ${width} wide`).toBeLessThanOrEqual(room!);
+    }
+  }
+});
 
 test("the notice about old data keeps its distance from the line above it, however wide the window is", async ({ page }) => {
   await open(page, "home-stale");
@@ -181,4 +231,64 @@ test("a dialog keeps the focus and gives it back", async ({ page }) => {
     await expect(dialog).toHaveCount(0);
     await expect(button).toBeFocused();
   }
+});
+
+test("the field for the code has the focus, and another code is sent only when it can be", async ({ page }) => {
+  await open(page, "part-code");
+  const field = page.getByRole("textbox", { name: "確認コード" });
+  const again = page.getByRole("button", { name: "もう一度送る" });
+  await page.getByRole("button", { name: "別のメールアドレスにする" }).press("Enter");
+  await expect(field).toBeFocused();
+  await field.fill("0123 4567");
+  await again.press("Enter");
+  await expect(page.getByText("もう一度送りました。前の確認コードは使えません。")).toBeVisible();
+  await expect(field).toBeFocused();
+  // It keeps its place in the order of the keyboard, unlike a button that is switched off.
+  await expect(again).toHaveAttribute("aria-disabled", "true");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(again).toBeFocused();
+});
+
+test("a question with a password asks for it, and has its field ready after a wrong one", async ({ page }) => {
+  await open(page, "part-question");
+  const field = page.getByLabel("現在のパスワード", { exact: true });
+  await page.getByRole("button", { name: "やめる" }).press("Enter");
+  await page.getByRole("button", { name: "質問を開く" }).press("Enter");
+  await expect(field).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect(await field.evaluate((input: HTMLInputElement) => input.validity.valueMissing)).toBe(true);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await field.fill("not the right one");
+  await page.getByRole("button", { name: "管理者にする" }).click();
+  await expect(page.getByRole("alert")).toHaveText("現在のパスワードが違います。");
+  await expect(field).toBeFocused();
+  // It is selected, so typing replaces it.
+  await page.keyboard.type("x");
+  await expect(field).toHaveValue("x");
+});
+
+test("four choices stand in one line at 320 pixels, and one that is switched off cannot be chosen", async ({ page }) => {
+  await open(page, "part-segments");
+  await page.setViewportSize({ width: 320, height: 600 });
+  expect(await tooWide(page)).toEqual([]);
+  for (const group of await page.getByRole("radiogroup", { name: "登録できる人" }).all()) {
+    const boxes = await group.locator("label").evaluateAll((all) =>
+      all.map((label) => ({ top: label.getBoundingClientRect().top, spills: label.scrollWidth > label.clientWidth })),
+    );
+    expect(boxes).toHaveLength(4);
+    expect(new Set(boxes.map(({ top }) => top)).size).toBe(1);
+    expect(boxes.some(({ spills }) => spills)).toBe(false);
+    // Nor does the line go into the margin of its card.
+    const [line, room] = await group.evaluate((group) => {
+      const { paddingLeft, paddingRight } = getComputedStyle(group.parentElement!);
+      const room = group.parentElement!.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight);
+      return [group.querySelector(".choice")!.getBoundingClientRect().width, room];
+    });
+    expect(line).toBeLessThanOrEqual(room!);
+  }
+  const [first, second] = await page.getByRole("radiogroup", { name: "登録できる人" }).all();
+  await expect(second!.getByRole("radio", { name: "だれでも" })).toBeDisabled();
+  await first!.getByRole("radio", { name: "拒否" }).check();
+  await expect(first!.getByText(/^拒否：だれも登録できません。/)).toBeVisible();
 });

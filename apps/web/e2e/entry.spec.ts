@@ -411,7 +411,7 @@ test("logging in before asking changes the role and the button, and keeps the re
   await button(second, "参加をリクエスト").click();
   await openPeople(first);
   const request = first.getByRole("listitem").filter({ hasText: "参加者F" });
-  await expect(request).toContainText(`ログイン中のアカウント：${nameOf("D")}`);
+  await expect(request).toContainText(`ログイン中のアカウント（名前は本人が設定）：${nameOf("D")}`);
   await button(second, "別のアカウントでログイン").click();
   await expect(second.getByRole("dialog").getByLabel("メールアドレス")).toBeVisible();
 });

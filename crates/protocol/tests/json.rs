@@ -33,11 +33,18 @@ fn account() -> Account {
         email: "a@example.com".into(),
         display_name: "参加者A".into(),
         is_admin: true,
+        email_proven: true,
     }
 }
 
 fn account_json() -> Value {
-    json!({ "id": "a1", "email": "a@example.com", "display_name": "参加者A", "is_admin": true })
+    json!({
+        "id": "a1",
+        "email": "a@example.com",
+        "display_name": "参加者A",
+        "is_admin": true,
+        "email_proven": true,
+    })
 }
 
 #[test]
@@ -144,6 +151,7 @@ fn managing_accounts() {
         is_admin: false,
         disabled: true,
         has_password: false,
+        email_proven: false,
     };
     let managed_json = json!({
         "id": "a2",
@@ -152,6 +160,7 @@ fn managing_accounts() {
         "is_admin": false,
         "disabled": true,
         "has_password": false,
+        "email_proven": false,
     });
     round_trip(
         AccountList {
@@ -160,31 +169,15 @@ fn managing_accounts() {
         json!({ "accounts": [managed_json] }),
     );
     round_trip(
-        CreateAccountRequest {
-            email: "b@example.com".into(),
-            display_name: "参加者B".into(),
-        },
-        json!({ "email": "b@example.com", "display_name": "参加者B" }),
-    );
-    round_trip(
-        CreateAccountResponse {
-            account: managed(),
-            password_link: PasswordLink {
-                url: "http://web.test/password#t".into(),
-            },
+        UpdateAccountRequest {
+            disabled: Some(false),
+            is_admin: Some(true),
+            current_password: Some(Password("secret".into())),
+            mark: Some(DeviceMark("m".into())),
         },
         json!({
-            "account": managed_json,
-            "password_link": { "url": "http://web.test/password#t" },
+            "disabled": false, "is_admin": true, "current_password": "secret", "mark": "m",
         }),
-    );
-    round_trip(
-        UpdateAccountRequest {
-            email: "b@example.com".into(),
-            display_name: "参加者B".into(),
-            disabled: true,
-        },
-        json!({ "email": "b@example.com", "display_name": "参加者B", "disabled": true }),
     );
 }
 
@@ -192,10 +185,251 @@ fn managing_accounts() {
 fn people() {
     round_trip(
         PeopleList {
-            people: vec![person("a2", "参加者B")],
+            people: vec![
+                KnownPerson {
+                    email: "b@example.com".into(),
+                    display_name: Some("参加者B".into()),
+                },
+                KnownPerson {
+                    email: "c@example.com".into(),
+                    display_name: None,
+                },
+            ],
         },
-        json!({ "people": [{ "id": "a2", "display_name": "参加者B" }] }),
+        json!({
+            "people": [
+                { "email": "b@example.com", "display_name": "参加者B" },
+                { "email": "c@example.com", "display_name": null },
+            ],
+        }),
     );
+}
+
+#[test]
+fn what_the_login_page_knows() {
+    for (registering, name) in [
+        (RegisteringOffer::Link, "link"),
+        (RegisteringOffer::Free, "free"),
+        (RegisteringOffer::Closed, "closed"),
+    ] {
+        round_trip(
+            LoginOptions {
+                registering,
+                mail: true,
+                contact: Some("help@example.com".into()),
+            },
+            json!({ "registering": name, "mail": true, "contact": "help@example.com" }),
+        );
+    }
+    round_trip(
+        LoginOptions {
+            registering: RegisteringOffer::Link,
+            mail: false,
+            contact: None,
+        },
+        json!({ "registering": "link", "mail": false, "contact": null }),
+    );
+}
+
+#[test]
+fn registering() {
+    round_trip(
+        RegistrationLinkRequest {
+            link: RegistrationLinkToken("k".into()),
+        },
+        json!({ "link": "k" }),
+    );
+    round_trip(
+        RegistrationRequest {
+            email: "a@example.com".into(),
+            link: Some(RegistrationLinkToken("k".into())),
+        },
+        json!({ "email": "a@example.com", "link": "k" }),
+    );
+    round_trip(
+        FinishRegistrationRequest {
+            proof: ProofToken("p".into()),
+            display_name: "参加者A".into(),
+            password: Password("secret".into()),
+        },
+        json!({ "proof": "p", "display_name": "参加者A", "password": "secret" }),
+    );
+    round_trip(
+        AppFinishRegistrationRequest {
+            proof: ProofToken("p".into()),
+            display_name: "参加者A".into(),
+            password: Password("secret".into()),
+            mark: Some(DeviceMark("m".into())),
+        },
+        json!({ "proof": "p", "display_name": "参加者A", "password": "secret", "mark": "m" }),
+    );
+}
+
+#[test]
+fn proving_an_address() {
+    round_trip(
+        ProofStarted {
+            proof: ProofToken("p".into()),
+            needs_code: true,
+        },
+        json!({ "proof": "p", "needs_code": true }),
+    );
+    round_trip(
+        CodeRequest {
+            proof: ProofToken("p".into()),
+            code: MailCode("1234 5678".into()),
+        },
+        json!({ "proof": "p", "code": "1234 5678" }),
+    );
+    round_trip(
+        ProofRequest {
+            proof: ProofToken("p".into()),
+            mark: Some(DeviceMark("m".into())),
+        },
+        json!({ "proof": "p", "mark": "m" }),
+    );
+}
+
+#[test]
+fn a_new_password_by_mail() {
+    round_trip(
+        PasswordResetRequest {
+            email: "a@example.com".into(),
+            mark: Some(DeviceMark("m".into())),
+        },
+        json!({ "email": "a@example.com", "mark": "m" }),
+    );
+    round_trip(
+        FinishPasswordResetRequest {
+            proof: ProofToken("p".into()),
+            password: Password("secret".into()),
+        },
+        json!({ "proof": "p", "password": "secret" }),
+    );
+    round_trip(
+        AppFinishPasswordResetRequest {
+            proof: ProofToken("p".into()),
+            password: Password("secret".into()),
+            mark: Some(DeviceMark("m".into())),
+        },
+        json!({ "proof": "p", "password": "secret", "mark": "m" }),
+    );
+}
+
+#[test]
+fn a_new_address() {
+    round_trip(
+        NewEmailRequest {
+            email: "b@example.com".into(),
+            current_password: Some(Password("secret".into())),
+            mark: Some(DeviceMark("m".into())),
+        },
+        json!({ "email": "b@example.com", "current_password": "secret", "mark": "m" }),
+    );
+    round_trip(
+        FinishNewEmailRequest {
+            proof: ProofToken("p".into()),
+            code: Some(MailCode("12345678".into())),
+        },
+        json!({ "proof": "p", "code": "12345678" }),
+    );
+}
+
+#[test]
+fn who_may_register() {
+    for (who, name) in [
+        (WhoMayRegister::Link, "link"),
+        (WhoMayRegister::Domains, "domains"),
+        (WhoMayRegister::Anybody, "anybody"),
+        (WhoMayRegister::Nobody, "nobody"),
+    ] {
+        round_trip(who, json!(name));
+    }
+    round_trip(
+        RegisteringSettings {
+            who: WhoMayRegister::Domains,
+            domains: vec!["example.com".into()],
+            mail: true,
+        },
+        json!({ "who": "domains", "domains": ["example.com"], "mail": true }),
+    );
+    round_trip(
+        RegisteringChange {
+            who: WhoMayRegister::Nobody,
+            domains: Vec::new(),
+        },
+        json!({ "who": "nobody", "domains": [] }),
+    );
+}
+
+fn registration_link() -> RegistrationLinkEntry {
+    RegistrationLinkEntry {
+        id: RegistrationLinkId("k1".into()),
+        made_by: person("a1", "参加者A"),
+        created_at: UnixMillis(1_000),
+        expires_at: UnixMillis(2_000),
+        max_uses: 10,
+        uses: 3,
+        ending: "3f9a".into(),
+    }
+}
+
+#[test]
+fn registration_links() {
+    round_trip(
+        NewRegistrationLink { max_uses: 10 },
+        json!({ "max_uses": 10 }),
+    );
+    let link_json = json!({
+        "id": "k1",
+        "made_by": { "id": "a1", "display_name": "参加者A" },
+        "created_at": 1000,
+        "expires_at": 2000,
+        "max_uses": 10,
+        "uses": 3,
+        "ending": "3f9a",
+    });
+    round_trip(
+        RegistrationLinkList {
+            links: vec![registration_link()],
+        },
+        json!({ "links": [link_json] }),
+    );
+    round_trip(
+        RegistrationLinkCreated {
+            link: registration_link(),
+            url: "http://web.test/register#k".into(),
+        },
+        json!({ "link": link_json, "url": "http://web.test/register#k" }),
+    );
+}
+
+/// Whoever leaves something out that can be missing does not have to say so.
+#[test]
+fn what_can_be_missing_in_a_request() {
+    fn read<T: DeserializeOwned>(sent: Value) -> T {
+        serde_json::from_value(sent).unwrap()
+    }
+    let register: RegistrationRequest = read(json!({ "email": "a@example.com" }));
+    assert_eq!(register.link, None);
+    let reset: PasswordResetRequest = read(json!({ "email": "a@example.com" }));
+    assert_eq!(reset.mark, None);
+    let again: ProofRequest = read(json!({ "proof": "p" }));
+    assert_eq!(again.mark, None);
+    let sent = json!({ "proof": "p", "display_name": "参加者A", "password": "secret" });
+    let finish: AppFinishRegistrationRequest = read(sent);
+    assert_eq!(finish.mark, None);
+    let finish: AppFinishPasswordResetRequest = read(json!({ "proof": "p", "password": "secret" }));
+    assert_eq!(finish.mark, None);
+    let new: NewEmailRequest = read(json!({ "email": "a@example.com" }));
+    assert_eq!((new.current_password, new.mark), (None, None));
+    let finish: FinishNewEmailRequest = read(json!({ "proof": "p" }));
+    assert_eq!(finish.code, None);
+    // Whatever is not sent stays as it is.
+    let update: UpdateAccountRequest = read(json!({}));
+    assert_eq!(update, UpdateAccountRequest::default());
+    let update: UpdateAccountRequest = read(json!({ "disabled": true }));
+    assert_eq!((update.disabled, update.is_admin), (Some(true), None));
 }
 
 #[test]
@@ -273,12 +507,12 @@ fn create_room() {
         CreateRoomRequest {
             title: "定例ミーティング".into(),
             invited: vec![
-                InvitedAccount {
-                    account_id: AccountId("a2".into()),
+                InvitedAddress {
+                    email: "b@example.com".into(),
                     co_host: true,
                 },
-                InvitedAccount {
-                    account_id: AccountId("a3".into()),
+                InvitedAddress {
+                    email: "c@example.com".into(),
                     co_host: false,
                 },
             ],
@@ -288,8 +522,8 @@ fn create_room() {
         json!({
             "title": "定例ミーティング",
             "invited": [
-                { "account_id": "a2", "co_host": true },
-                { "account_id": "a3", "co_host": false },
+                { "email": "b@example.com", "co_host": true },
+                { "email": "c@example.com", "co_host": false },
             ],
             "guest_entry": "closed",
             "recording_access": "everyone",
@@ -313,10 +547,20 @@ fn meetings() {
     };
     let control = |link_replaced| MeetingControl {
         guest_entry: GuestEntry::Ask,
-        invited: vec![InvitedPerson {
-            person: person("a2", "参加者B"),
-            co_host: true,
-        }],
+        invited: vec![
+            InvitedPerson {
+                id: InvitedId("i1".into()),
+                email: Some("b@example.com".into()),
+                display_name: Some("参加者B".into()),
+                co_host: true,
+            },
+            InvitedPerson {
+                id: InvitedId("i2".into()),
+                email: None,
+                display_name: None,
+                co_host: false,
+            },
+        ],
         link_replaced,
         waiting: 2,
     };
@@ -342,7 +586,13 @@ fn meetings() {
         json!({
             "guest_entry": "ask",
             "invited": [
-                { "person": { "id": "a2", "display_name": "参加者B" }, "co_host": true },
+                {
+                    "id": "i1",
+                    "email": "b@example.com",
+                    "display_name": "参加者B",
+                    "co_host": true,
+                },
+                { "id": "i2", "email": null, "display_name": null, "co_host": false },
             ],
             "link_replaced": link_replaced,
             "waiting": 2,
@@ -729,28 +979,49 @@ fn manifest() {
 
 #[test]
 fn errors() {
+    // What does not belong to the code is not there, and not null either.
+    round_trip(
+        ApiError::new(ErrorCode::Forbidden, "guests cannot record"),
+        json!({ "code": "forbidden", "message": "guests cannot record" }),
+    );
     round_trip(
         ApiError {
-            code: ErrorCode::Forbidden,
-            message: "guests cannot record".into(),
+            wait_seconds: Some(60),
+            ..ApiError::new(ErrorCode::TooOften, "one mail a minute")
         },
-        json!({ "code": "forbidden", "message": "guests cannot record" }),
+        json!({ "code": "too_often", "message": "one mail a minute", "wait_seconds": 60 }),
+    );
+    round_trip(
+        ApiError {
+            email: Some("a@example.com".into()),
+            ..ApiError::new(ErrorCode::AddressUnknown, "nobody has it")
+        },
+        json!({ "code": "address_unknown", "message": "nobody has it", "email": "a@example.com" }),
     );
     for (code, name) in [
         (ErrorCode::InvalidRequest, "invalid_request"),
         (ErrorCode::WeakPassword, "weak_password"),
+        (ErrorCode::CodeWrong, "code_wrong"),
         (ErrorCode::Unauthorized, "unauthorized"),
         (ErrorCode::LoginRequired, "login_required"),
         (ErrorCode::LoginFailed, "login_failed"),
         (ErrorCode::Forbidden, "forbidden"),
         (ErrorCode::MustAsk, "must_ask"),
         (ErrorCode::EntryClosed, "entry_closed"),
+        (ErrorCode::RegisteringClosed, "registering_closed"),
+        (ErrorCode::LinkNeeded, "link_needed"),
+        (ErrorCode::AddressNotAllowed, "address_not_allowed"),
         (ErrorCode::NotFound, "not_found"),
+        (ErrorCode::AddressUnknown, "address_unknown"),
         (ErrorCode::Conflict, "conflict"),
         (ErrorCode::WaitingFull, "waiting_full"),
+        (ErrorCode::AddressTaken, "address_taken"),
+        (ErrorCode::CodeOver, "code_over"),
         (ErrorCode::TooManyAttempts, "too_many_attempts"),
+        (ErrorCode::TooOften, "too_often"),
         (ErrorCode::Internal, "internal"),
         (ErrorCode::Unavailable, "unavailable"),
+        (ErrorCode::MailUnavailable, "mail_unavailable"),
     ] {
         round_trip(code, json!(name));
     }
@@ -854,7 +1125,16 @@ fn secrets_stay_out_of_debug_output() {
         format!("{:?}", RequestToken(secret())),
         format!("{:?}", AppLoginCode(secret())),
         format!("{:?}", AppLoginVerifier(secret())),
-        format!("{:?}", PasswordLink { url: secret() }),
+        format!("{:?}", RegistrationLinkToken(secret())),
+        format!("{:?}", ProofToken(secret())),
+        format!("{:?}", MailCode(secret())),
+        format!(
+            "{:?}",
+            RegistrationLinkCreated {
+                link: registration_link(),
+                url: secret(),
+            }
+        ),
     ] {
         assert!(!shown.contains("letmein"), "{shown}");
     }
@@ -885,6 +1165,7 @@ fn what_cannot_be_an_invite_token_is_none() {
         "https://meet.example.com/".to_owned(),
         "https://meet.example.com/join/".to_owned(),
         format!("https://meet.example.com/password#{digits}"),
+        format!("https://meet.example.com/register#{digits}"),
         // Broken off, one digit too many, and with something behind it.
         format!("https://meet.example.com/join/{}", &digits[..63]),
         format!("https://meet.example.com/join/{digits}0"),
@@ -899,5 +1180,66 @@ fn what_cannot_be_an_invite_token_is_none() {
         "０".repeat(64),
     ] {
         assert_eq!(InviteToken::from_link(&pasted), None, "{pasted:?}");
+    }
+}
+
+#[test]
+fn registration_link_is_found_only_in_a_whole_link() {
+    let digits = "0123456789abcdef".repeat(4);
+    let token = Some(RegistrationLinkToken(digits.clone()));
+    for pasted in [
+        format!("https://meet.example.com/register#{digits}"),
+        format!(" http://127.0.0.1:5183/register#{digits}\n"),
+    ] {
+        assert_eq!(
+            RegistrationLinkToken::from_link(&pasted),
+            token,
+            "{pasted:?}"
+        );
+    }
+    for pasted in [
+        String::new(),
+        digits.clone(),
+        format!("#{digits}"),
+        "https://meet.example.com/register".to_owned(),
+        "https://meet.example.com/register#".to_owned(),
+        // Links of something else.
+        format!("https://meet.example.com/join/{digits}"),
+        format!("https://meet.example.com/password#{digits}"),
+        format!("https://meet.example.com/register/{digits}"),
+        // Broken off, one digit too many, and with something behind it.
+        format!("https://meet.example.com/register#{}", &digits[..63]),
+        format!("https://meet.example.com/register#{digits}0"),
+        format!("https://meet.example.com/register#{digits}。"),
+        format!(
+            "https://meet.example.com/register#{}",
+            digits.to_uppercase()
+        ),
+    ] {
+        assert_eq!(
+            RegistrationLinkToken::from_link(&pasted),
+            None,
+            "{pasted:?}"
+        );
+    }
+}
+
+#[test]
+fn a_code_can_be_typed_in_several_ways() {
+    for typed in [
+        "12345678",
+        "1234 5678",
+        " 1234-5678\n",
+        "１２３４５６７８",
+        "１２３４\u{3000}５６７８",
+        "1234ー5678",
+        "1234－5678",
+        "1 2 3 4 – 5 6 7 8",
+    ] {
+        assert_eq!(MailCode(typed.into()).digits(), "12345678", "{typed:?}");
+    }
+    // Nothing else is taken out, so it stays wrong.
+    for typed in ["", "1234", "1234.5678", "1234x5678", "123456789"] {
+        assert_eq!(MailCode(typed.into()).digits(), typed);
     }
 }

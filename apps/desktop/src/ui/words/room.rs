@@ -119,7 +119,7 @@ pub mod requests {
 
     pub const TYPED: &str = "ゲスト（名前は本人が入力）";
     /// The name of the account comes behind it.
-    pub const LOGGED_IN: &str = "ログイン中のアカウント：";
+    pub const LOGGED_IN: &str = "ログイン中のアカウント（名前は本人が設定）：";
     pub const ANSWER_FAILED: &str = "返事を送れませんでした。もう一度お試しください。";
 
     pub fn let_in(name: &str) -> String {

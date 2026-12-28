@@ -1,6 +1,7 @@
 //! The login of the app: where it is kept, how it begins and how it ends. `Login` is what all screens share, and `view`
-//! is what they show of it. `form` is where somebody logs in, on a page of its own or in `dialog`.
+//! is what they show of it. `form` is where somebody logs in, on a page of its own or in `dialog`, and `code` where they prove an address.
 
+pub mod code;
 pub mod dialog;
 pub mod form;
 mod login;

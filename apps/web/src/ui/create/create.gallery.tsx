@@ -1,25 +1,41 @@
 import { nothing, type GalleryViews } from "../../gallery/gallery";
 import { samples } from "../../gallery/samples";
-import { meetingText } from "../../logic/messages";
-import { account, everybody, hundred, invited, longName } from "../meeting/sample";
+import { addressText, invitedText, meetingText, tooOftenNoMail } from "../../logic/messages";
+import { account, hundred, invited, inviting, longName, unknown } from "../meeting/sample";
+import type { InvitedChanges } from "../parts/InvitedPeople";
 import { CreateView, firstDraft } from "./CreateView";
 
 const { people } = samples;
 
 type Changes = Partial<Parameters<typeof CreateView>[0]["draft"]> &
-  Partial<Pick<Parameters<typeof CreateView>[0], "people" | "creating" | "error">>;
+  Partial<Pick<Parameters<typeof CreateView>[0], "creating" | "error">> &
+  Partial<Pick<InvitedChanges, "people" | "typed" | "mail">> & {
+    /** What stands at the field for an address. */
+    wrong?: string;
+  };
 
-const create = ({ people: others = everybody, creating = false, error = null, ...draft }: Changes = {}) => (
+const create = ({
+  people: others = inviting.people,
+  typed = "",
+  mail = true,
+  wrong,
+  creating = false,
+  error = null,
+  ...draft
+}: Changes = {}) => (
   <CreateView
     account={account()}
     draft={{ ...firstDraft(people.A), ...draft }}
     onChange={nothing}
-    people={others}
+    inviting={{ ...inviting, people: others, typed, mail, problem: wrong ? { text: wrong } : null }}
     creating={creating}
     error={error}
     onCreate={nothing}
   />
 );
+
+/** Somebody who is known, and two whom nobody has met here yet. */
+const typedIn = [invited(people.B, true), unknown("c@example.com"), unknown("very.long.address.of.somebody@example.com")];
 
 const picked = [invited(people.B, true), invited(people.G), invited(longName)];
 
@@ -39,4 +55,19 @@ export const views: GalleryViews = {
   "create-alone": { node: create({ people: { kind: "list", people: [] } }), addition: true },
   "create-people-loading": { node: create({ people: { kind: "loading" } }), addition: true },
   "create-people-failed": { node: create({ people: { kind: "failed", onRetry: nothing } }), addition: true },
+  "create-people": { node: create({ invited: typedIn, typed: "d@example.com" }), addition: true },
+  "create-people-own": { node: create({ typed: "a@example.com", wrong: invitedText.own }), addition: true },
+  "create-people-again": {
+    node: create({ invited: typedIn, typed: "C@example.com", wrong: invitedText.already }),
+    addition: true,
+  },
+  "create-people-no-address": { node: create({ typed: "d@", wrong: addressText.wrong }), addition: true },
+  "create-people-unknown": {
+    node: create({ typed: "d@example.com", mail: false, wrong: invitedText.unknown("d@example.com") }),
+    addition: true,
+  },
+  "create-people-limit": {
+    node: create({ typed: "d@example.com", mail: false, wrong: tooOftenNoMail.hour }),
+    addition: true,
+  },
 };

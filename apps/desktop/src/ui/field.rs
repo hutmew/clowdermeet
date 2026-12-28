@@ -50,6 +50,19 @@ pub fn field(
     .child(face(id, name.into(), input, state, window, cx))
 }
 
+/// The same without its name in sight, for a place where everybody sees what belongs there. `name` is for those who do
+/// not.
+pub fn unlabelled(
+    id: &'static str,
+    name: &'static str,
+    input: &Entity<InputState>,
+    state: State,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    face(id, name.into(), input, state, window, cx)
+}
+
 /// The same for something else that takes what is typed.
 pub fn framed(
     name: &'static str,

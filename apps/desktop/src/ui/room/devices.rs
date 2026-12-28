@@ -224,6 +224,7 @@ impl DevicesDialog {
             title: DEVICES.into(),
             content: content.into_any_element(),
             foot: Some(foot.into_any_element()),
+            stays_open: false,
         };
         sheet
             .render(&self.opened, close, window, cx)

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import type * as Playwright from "@playwright/test";
 import type { JoinResponse } from "../../apps/web/src/generated/protocol.ts";
 import type { Line } from "./line.ts";
+import { codeIn } from "./mail.ts";
 import { readPeople, readText, type Box, type Picture, type Read } from "./reading.ts";
 import {
   chordHertz,
@@ -87,15 +88,15 @@ export class WebPerson implements Signal {
   joined: JoinResponse | null = null;
   readonly said: Signal["said"] = [];
   readonly drawn: number[] = [];
-  private readonly folder: string;
+  private readonly stack: Stack;
 
-  private constructor(name: string, look: Look, folder: string) {
-    [this.name, this.look, this.folder] = [name, look, folder];
+  private constructor(name: string, look: Look, stack: Stack) {
+    [this.name, this.look, this.stack] = [name, look, stack];
   }
 
   static async open(stack: Stack, name: string, look: Look): Promise<WebPerson> {
     const browser = await chromium.launch({ channel: "chromium", args: quiet });
-    const person = new WebPerson(name, look, stack.folder);
+    const person = new WebPerson(name, look, stack);
     stack.beforeStop(async () => {
       // For whoever has kept the recordings and wants to compare.
       writeFileSync(join(stack.folder, `${name}-${process.hrtime.bigint()}.json`), JSON.stringify(person));
@@ -120,7 +121,7 @@ export class WebPerson implements Signal {
     page.on("response", async (response) => {
       if (/\/api\/.*\/(re)?join$/.test(response.url()) && response.ok()) this.joined = await response.json();
     });
-    const log = join(this.folder, `${this.name}.log`);
+    const log = join(this.stack.folder, `${this.name}.log`);
     page.on("console", (message) => appendFileSync(log, `${message.type()} ${message.text()}\n`));
     page.on("pageerror", (error) => appendFileSync(log, `${error.stack}\n`));
   }
@@ -170,14 +171,50 @@ export class WebPerson implements Signal {
     await this.page.getByText("名前を変更しました。").waitFor();
   }
 
-  /** As the administrator. Returns the link with which that person sets their password. */
-  async makeAccount(name: string, { email }: Login): Promise<string> {
+  /** As the administrator. Returns the link with which one person makes an account. */
+  async makeRegistrationLink(): Promise<string> {
     await this.page.goto("/accounts");
+    await this.press("リンクを作る");
+    return this.page.getByRole("textbox", { name: "登録用リンク", exact: true }).inputValue();
+  }
+
+  /** With the link that somebody has sent. Whoever has made an account is logged in. */
+  async register(link: string, { email, password }: Login) {
+    await this.page.goto(link);
     await this.page.getByLabel("メールアドレス").fill(email);
-    await this.page.getByLabel("名前", { exact: true }).fill(name);
-    await this.press("作成してリンクを発行");
-    const link = this.page.getByRole("textbox", { name: `${name}さんのパスワード設定用リンク`, exact: true });
-    return link.inputValue();
+    if (this.stack.sendsMail) await this.prove(this.page, email);
+    else await this.press("次へ");
+    await this.page.getByLabel("名前", { exact: true }).fill(this.name);
+    await this.page.getByLabel("パスワード", { exact: true }).fill(password);
+    await this.press("登録してログイン");
+    await this.isHome();
+  }
+
+  /**
+   * Somebody has forgotten the password, and gives the account another one. In a tab of its own, so that a call goes on.
+   * Both the form for logging in and the settings of somebody who is logged in lead there.
+   */
+  async resetPassword({ email, password }: Login) {
+    const page = await this.page.context().newPage();
+    await page.goto("/settings");
+    await page.getByRole("link", { name: "パスワードを忘れた方はこちら" }).click();
+    await page.getByRole("heading", { name: "パスワードの再設定" }).waitFor();
+    await page.getByLabel("メールアドレス").fill(email);
+    await this.prove(page, email);
+    await page.getByLabel("新しいパスワード", { exact: true }).fill(password);
+    await page.getByRole("button", { name: "設定してログイン", exact: true }).click();
+    // Where it has begun.
+    await page.getByRole("heading", { name: "設定", exact: true }).waitFor();
+    await page.close();
+  }
+
+  /** Has a code sent to this address, and types the one that is in the mail. */
+  private async prove(page: Playwright.Page, email: string) {
+    const { mail } = this.stack;
+    const number = mail.to(email).length + 1;
+    await page.getByRole("button", { name: "確認コードを送る", exact: true }).click();
+    await page.getByLabel("確認コード", { exact: true }).fill(codeIn(await mail.wait(email, number)));
+    await page.getByRole("button", { name: "次へ", exact: true }).click();
   }
 
   async join(link: string) {
@@ -492,7 +529,7 @@ export class WebPerson implements Signal {
     for (const [colour, value] of Object.entries(clocks) as [Colour, number | null][]) {
       late[colour] = value === null ? NaN : Math.round(now - fullTime(value, now));
     }
-    const path = join(this.folder, `${this.name}-${Math.round(second * 1000)}.png`);
+    const path = join(this.stack.folder, `${this.name}-${Math.round(second * 1000)}.png`);
     writeFileSync(path, png.slice(png.indexOf(",") + 1), "base64");
     const picture: Picture = { path, width, height };
     const read: Read = { ...picture, words: await readText(picture) };
@@ -830,6 +867,38 @@ export class DesktopPerson {
     // These fields are called what stands above them.
     await this.fill("パスワード", password);
     await this.press("log-in");
+  }
+
+  /** Presses what sends a code to this address, and types the one that is in the mail. */
+  async prove(email: string, send: string) {
+    const { mail } = this.stack;
+    const number = mail.to(email).length + 1;
+    await this.press(send);
+    await this.fill("code", codeIn(await mail.wait(email, number)));
+    await this.press("code-next");
+  }
+
+  /** From the page for logging in, with the link that somebody has sent. If the server sends mail, a code comes next. */
+  async startRegistering(link: string, email: string) {
+    await this.press("register");
+    await this.fill("register-link", link);
+    await this.fill("register-email", email);
+    await this.press("register-send");
+  }
+
+  async finishRegistering(name: string, { password }: Login) {
+    await this.fill("register-name", name);
+    await this.fill("パスワード", password);
+    await this.press("register-finish");
+  }
+
+  /** From the page for logging in. */
+  async resetPassword({ email, password }: Login) {
+    await this.press("forgot");
+    await this.fill("forgot-email", email);
+    await this.prove(email, "forgot-send");
+    await this.fill("新しいパスワード", password);
+    await this.press("forgot-set");
   }
 
   /** With the account of whoever is logged in in this browser, before the call or during it. */

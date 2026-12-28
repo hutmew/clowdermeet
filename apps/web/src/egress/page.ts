@@ -30,7 +30,8 @@ const repairMs = 250;
 /** A whole picture has come so long after the first one that cannot be shown. */
 const wholeMs = 700;
 /** Whole pictures cost everybody in the call some quality, and a camera that is far away and loses packets seems to
- * need one again and again. */
+ * need one again and again. So the page asks twice at most in this time. Once would be too little: the start of a
+ * track often takes one, and pictures that are lost soon after it need another. */
 const askAgainMs = 30_000;
 const subscribeAgainMs = 10_000;
 /** Without a new picture for so long, a camera that moved has lost its network. */
@@ -102,7 +103,8 @@ class Picture {
   private movingSince = 0;
   /** When the pictures came that are newer than what is shown. */
   private waiting: number[] = [];
-  private askedAt = -Infinity;
+  /** When the page has asked for a whole picture, the last two times. */
+  private asked: [before: number, last: number] = [-Infinity, -Infinity];
   /** How long ago what is shown has arrived, in ms, for the pictures of about the last second. */
   private readonly delays: number[] = [];
 
@@ -136,9 +138,12 @@ class Picture {
       this.waiting.push(now);
       // Word of a picture can come after it is shown, and the next one of a screen much later.
       if (this.waiting.length < 4) return;
-      const waited = now - this.waiting[0]!;
-      if (waited > repairMs && now - this.askedAt > askAgainMs) {
-        this.askedAt = now;
+      const [since] = this.waiting as [number];
+      const waited = now - since;
+      const [before, last] = this.asked;
+      // Only once for the same pictures.
+      if (waited > repairMs && last < since && now - before > askAgainMs) {
+        this.asked = [last, now];
         port.postMessage(null);
       } else if (waited > wholeMs) onHeldBack();
     };

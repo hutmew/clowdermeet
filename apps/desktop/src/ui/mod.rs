@@ -6,15 +6,16 @@ pub mod assistant;
 mod backdrop;
 pub mod button;
 pub mod captions;
-mod choice;
+pub mod choice;
 mod clause;
 pub mod create;
 mod dates;
 pub mod devices;
-mod dialog;
+pub mod dialog;
 pub mod ended;
 mod field;
 pub mod files;
+pub mod forgot;
 mod frame;
 mod gate;
 mod go;
@@ -37,6 +38,7 @@ pub mod popup;
 pub mod prejoin;
 pub mod recording;
 pub mod records;
+pub mod register;
 pub mod returning;
 pub mod room;
 pub mod secret;
@@ -51,8 +53,8 @@ pub mod words;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyView, App, Bounds, Context, Entity, EventEmitter, Subscription, Task, Window, WindowBounds,
-    WindowId, WindowOptions,
+    AnyView, AnyWindowHandle, App, Bounds, Context, Entity, EventEmitter, Subscription, Task,
+    Window, WindowBounds, WindowId, WindowOptions,
 };
 
 use crate::call::EndReason;
@@ -61,7 +63,7 @@ use ended::Ended;
 pub use frame::first_size;
 use frame::{Frame, least_size, titlebar};
 use gate::{Gate, Wanted};
-pub use go::{Ending, Entered, Go, Pace, Prefill};
+pub use go::{Ending, Entered, First, Go, Pace, Prefill};
 use link::LinkPage;
 use prejoin::Prejoin;
 use records::{Records, RecordsFrom};
@@ -71,7 +73,12 @@ use shared::Shared;
 use toast::Toast;
 
 /// Opens a window that begins with this: see `AppView::new`.
-pub fn open(shared: Shared, start: Prefill, cx: &mut App) -> Task<anyhow::Result<Entity<AppView>>> {
+pub fn open(
+    shared: Shared,
+    start: impl Into<First>,
+    cx: &mut App,
+) -> Task<anyhow::Result<Entity<AppView>>> {
+    let start = start.into();
     let in_sight = shared.outside.in_sight;
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -112,10 +119,9 @@ pub struct AppView {
 }
 
 impl AppView {
-    /// With a link it begins on the page before joining, whoever is logged in, and otherwise on the first page.
     pub fn new(
         shared: Shared,
-        start: Prefill,
+        start: impl Into<First>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -140,21 +146,42 @@ impl AppView {
             let toast = &this.shared.toast;
             toast.update(cx, |toast, cx| toast.say(text, cx));
         });
+        let start = start.into();
+        let name = match &start {
+            First::Prefill(prefill) => prefill.name.clone(),
+            First::Register | First::Forgot => None,
+        };
         let mut view = Self {
             shared,
             window: window.window_handle().window_id(),
             screen: cx.new(|_| gpui_kit::Empty).into(),
             in_call: false,
-            name: start.name.clone(),
+            name,
             _goes: Subscription::new(|| {}),
             _savings: savings,
         };
-        let first = match start.link.is_empty() {
-            true => Go::Home,
-            false => Go::prejoin(start),
-        };
-        view.go(first, window, cx);
+        let email = String::new();
+        match start {
+            First::Prefill(prefill) if prefill.link.is_empty() => view.go(Go::Home, window, cx),
+            First::Prefill(prefill) => view.go(Go::Prejoin(prefill), window, cx),
+            First::Register => {
+                let link = None;
+                view.begin_aside(&Go::Register { link, email }, window, cx);
+            }
+            First::Forgot => view.begin_aside(&Go::Forgot { email }, window, cx),
+        }
         view
+    }
+
+    /// One of the pages that lead to a login, and after it the first page.
+    fn begin_aside(&mut self, go: &Go, window: &mut Window, cx: &mut Context<Self>) {
+        let shared = self.shared.clone();
+        let gate = cx.new(|cx| {
+            let mut gate = Gate::new(Wanted::Home, shared, window, cx);
+            gate.go(go, window, cx);
+            gate
+        });
+        self.show(gate, window, cx);
     }
 
     fn go(&mut self, go: Go, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,6 +209,10 @@ impl AppView {
             }
             Go::Settings => self.open_gate(Wanted::Settings, window, cx),
             Go::Accounts => self.open_gate(Wanted::Accounts, window, cx),
+            // Every other page has a `Gate` around it, which does not let these three out.
+            Go::Register { .. } => self.open_aside(First::Register, cx),
+            Go::Forgot { .. } => self.open_aside(First::Forgot, cx),
+            Go::LogIn => self.go(Go::Home, window, cx),
             Go::LogOut => {
                 // The next page is there because of this, so it does not have to ask for a login.
                 shared.login.update(cx, |login, cx| login.log_out(cx));
@@ -274,17 +305,52 @@ impl AppView {
     /// Everything outside the call works in the other window. The call goes on in this one.
     fn open_beside(&self, cx: &mut Context<Self>) {
         let mut windows = cx.windows().into_iter();
-        let Some(other) = windows.find(|other| other.window_id() != self.window) else {
+        let asides = self.shared.asides.read(cx);
+        let other = windows.find(|other| {
+            let window = other.window_id();
+            // Somebody is about to get a login there, and that is not the first page.
+            window != self.window && !asides.has(window)
+        });
+        let Some(other) = other else {
             let start = Prefill {
                 name: self.name.clone(),
                 ..Prefill::default()
             };
             return open(self.shared.clone(), start, cx).detach_and_log_err(cx);
         };
+        self.bring_to_front(other, cx);
+    }
+
+    /// Somebody wants an account, or a new password, in a dialog over the page before joining or over the call. Nothing
+    /// changes in this window.
+    fn open_aside(&self, first: First, cx: &mut Context<Self>) {
+        let asides = &self.shared.asides;
+        if let Some(there) = asides.read(cx).last() {
+            // As it is: something may be half typed in it.
+            let mut windows = cx.windows().into_iter();
+            if let Some(there) = windows.find(|other| other.window_id() == there) {
+                self.bring_to_front(there, cx);
+            }
+            return;
+        }
+        if !asides.update(cx, |asides, _| asides.begin_to_open()) {
+            return;
+        }
+        let asides = asides.clone();
+        let opening = open(self.shared.clone(), first, cx);
+        cx.spawn(async move |_, cx| {
+            let opened = opening.await;
+            cx.update(|cx| asides.update(cx, |asides, _| asides.opened()));
+            opened.map(drop)
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn bring_to_front(&self, window: AnyWindowHandle, cx: &mut Context<Self>) {
         if self.shared.outside.in_sight {
             // Not while this window is still being worked on.
             cx.defer(move |cx| {
-                let _ = other.update(cx, |_, window, _| window.activate_window());
+                let _ = window.update(cx, |_, window, _| window.activate_window());
             });
         }
     }

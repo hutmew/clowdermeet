@@ -1,5 +1,4 @@
-//! What the pages and dialogs about accounts share: an input for an address or a name, and the cards below the
-//! headings of the pages.
+//! What the pages and dialogs about accounts share: an input for one line, and the cards below the headings of the pages.
 
 use std::future::Future;
 
@@ -7,15 +6,17 @@ use clowdermeet_protocol::Account;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Role, SharedString, Subscription,
-    TestSupportExt as _, Window, div, px,
+    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Pixels, Role, SharedString,
+    Subscription, TestSupportExt as _, Window, div, px,
 };
 
 use crate::api::Failure;
 use crate::backend::{Backend, Reply};
 use crate::ui::Go;
-use crate::ui::field::{State, field, first_chars, keep_within};
-use crate::ui::page::{Page, home_button, problem};
+use crate::ui::button::Button;
+use crate::ui::field::{State, field, first_chars, keep_within, unlabelled};
+use crate::ui::icon::Icon;
+use crate::ui::page::{Page, home_button, problem, sentences};
 use crate::ui::space::Space;
 use crate::ui::text::spaced;
 use crate::ui::theme::{self, Type, Typed as _};
@@ -30,8 +31,14 @@ pub struct TextField {
     input: Entity<InputState>,
     /// Somebody wanted to go on without it.
     missing: bool,
+    /// False if the label is only for those who do not see the field.
+    shows_label: bool,
+    hints: Vec<SharedString>,
     _input: Subscription,
 }
+
+/// The server takes no longer address than this.
+pub const MOST_EMAIL: usize = 254;
 
 /// Return: the form is done.
 pub struct Send;
@@ -40,15 +47,27 @@ impl EventEmitter<Send> for TextField {}
 
 impl TextField {
     pub fn email(id: &'static str, text: &str, window: &mut Window, cx: &mut App) -> Entity<Self> {
-        cx.new(|cx| Self::new(id, EMAIL, 254, text, window, cx))
+        Self::new(id, EMAIL, MOST_EMAIL, text, window, cx)
     }
 
     /// Of an account.
     pub fn name(id: &'static str, text: &str, window: &mut Window, cx: &mut App) -> Entity<Self> {
-        cx.new(|cx| Self::new(id, NAME, 64, text, window, cx))
+        Self::new(id, NAME, 64, text, window, cx)
     }
 
-    fn new(
+    /// For everything else. `most` is how many characters the server takes.
+    pub fn new(
+        id: &'static str,
+        label: &'static str,
+        most: usize,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|cx| Self::made(id, label, most, text, window, cx))
+    }
+
+    fn made(
         id: &'static str,
         label: &'static str,
         most: usize,
@@ -76,20 +95,43 @@ impl TextField {
             most,
             input,
             missing: false,
+            shows_label: true,
+            hints: Vec::new(),
             _input: subscription,
         }
     }
 
+    /// What to know about it, below the field.
+    pub fn hint(&mut self, hint: impl Into<SharedString>) {
+        self.hints.push(hint.into());
+    }
+
+    /// It stands in the field as long as that is empty, and not above it.
+    pub fn hide_label(&mut self, window: &mut Window, cx: &mut App) {
+        self.shows_label = false;
+        let label = self.label;
+        self.input
+            .update(cx, |input, cx| input.set_placeholder(label, window, cx));
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// As it is now, without the spaces around it.
+    pub fn text(&self, cx: &App) -> String {
+        self.input.read(cx).value().trim().to_owned()
+    }
+
     /// Without the spaces around it. If nothing is left, it says that it has to be filled in and takes the keyboard.
     pub fn filled_in(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        let input = self.input.read(cx);
-        let text = input.value().trim().to_owned();
-        if input.is_composing() {
+        if self.input.read(cx).is_composing() {
             return None;
         }
+        let text = self.text(cx);
         if text.is_empty() {
             self.missing = true;
-            self.input.update(cx, |input, cx| input.focus(window, cx));
+            self.focus(window, cx);
             cx.notify();
             return None;
         }
@@ -97,7 +139,7 @@ impl TextField {
     }
 
     pub fn is_blank(&self, cx: &App) -> bool {
-        self.input.read(cx).value().trim().is_empty()
+        self.text(cx).is_empty()
     }
 
     pub fn set(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,7 +154,23 @@ impl TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = State::missing(self.missing);
-        field(self.id, self.label, &self.input, state, window, cx)
+        let field = match self.shows_label {
+            true => field(self.id, self.label, &self.input, state, window, cx),
+            false => {
+                let field = unlabelled(self.id, self.label, &self.input, state, window, cx);
+                div().flex().flex_col().gap(px(7.)).child(field)
+            }
+        };
+        let hints = (!self.hints.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .typed(theme::HELPER)
+                .text_color(theme::QUIET)
+                .children(self.hints.iter().cloned())
+        });
+        field.children(hints)
     }
 }
 
@@ -123,6 +181,28 @@ pub fn with_account<T: 'static>(
 ) -> impl Future<Output = Result<(Account, T), Failure>> + use<T> {
     let account = backend.account();
     async move { Ok((account.await?, answer.await?)) }
+}
+
+/// Below the title of a page on which somebody gets a login: what it is for, and what becomes of the login that is there,
+/// if there is one.
+pub fn lead(text: impl IntoElement, replaced: Option<String>) -> Div {
+    let replaced = replaced.map(|text| {
+        let text = SharedString::from(text);
+        div()
+            .id("logged-in-as")
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .test_support()
+            .mt(px(10.))
+            .max_w_full()
+            .child(sentences(&text))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(text)
+        .children(replaced)
 }
 
 /// The heading of a page, and the way home beside it.
@@ -227,3 +307,113 @@ pub fn row(id: SharedString, is_first: bool, space: Space) -> impl Card {
 
 /// The smaller line in it.
 pub const BELOW: Type = Type::new(11., 400., 1.6);
+
+/// One line about something that somebody can end: what it is, and smaller lines below that. Its caller adds what stands
+/// at the end, for instance `end_button`.
+pub fn entry(
+    id: SharedString,
+    is_first: bool,
+    icon: Icon,
+    title: SharedString,
+    below: Vec<String>,
+    space: Space,
+) -> impl Card {
+    let symbol = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(symbol_size(space))
+        .rounded(px(10.))
+        .bg(theme::SOFT)
+        .child(icon.view(px(18.), theme::ACCENT));
+    let said = [title.as_ref()].into_iter();
+    let said = said.chain(below.iter().map(String::as_str));
+    let said = said.collect::<Vec<_>>().join(" ");
+    let about = div()
+        .flex_1()
+        .min_w_0()
+        .child(div().truncate().typed(theme::PART).child(title))
+        .child(
+            div()
+                .typed(BELOW)
+                .text_color(theme::QUIET)
+                .children(below.into_iter().map(|line| div().child(line))),
+        );
+    row(id, is_first, space)
+        .aria_label(said)
+        .child(symbol)
+        .child(about)
+}
+
+/// The button at the end of such a line. In a small window it stands below the words, and as far from the left as they
+/// are.
+pub fn end_button(line: impl Card, button: Button, space: Space) -> AnyElement {
+    let button = button.min_h(px(38.)).px(px(15.));
+    match space.is_small() {
+        true => {
+            let below = div().flex().w_full().pl(symbol_size(space) + px(6.));
+            line.flex_wrap()
+                .child(below.child(button))
+                .into_any_element()
+        }
+        false => line.child(button).into_any_element(),
+    }
+}
+
+fn symbol_size(space: Space) -> Pixels {
+    px(if space.is_small() { 30. } else { 36. })
+}
+
+/// The places for the keyboard at the buttons that end something, for a list from which a line goes away by that. `Id`
+/// tells the lines apart.
+pub struct Enders<Id>(Vec<(Id, Option<FocusHandle>)>);
+
+impl<Id> Default for Enders<Id> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<Id: PartialEq> Enders<Id> {
+    /// `lines` stand there from now on, each with whether it has such a button. If the line with the keyboard is gone, the
+    /// one that has come into its place gets it, or else the one before, or else `otherwise`.
+    pub fn show(
+        &mut self,
+        lines: impl IntoIterator<Item = (Id, bool)>,
+        otherwise: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let before = std::mem::take(&mut self.0);
+        let has_keyboard = |(_, ender): &(Id, Option<FocusHandle>)| {
+            ender.as_ref().is_some_and(|ender| ender.is_focused(window))
+        };
+        let place = before.iter().position(has_keyboard);
+        let lines = lines.into_iter().map(|(id, has_button)| {
+            let known = before.iter().find(|(known, _)| *known == id);
+            let known = known.and_then(|(_, ender)| ender.clone());
+            let ender = has_button.then(|| known.unwrap_or_else(|| cx.focus_handle()));
+            (id, ender)
+        });
+        self.0 = lines.collect();
+        let Some(place) = place.filter(|place| self.get(&before[*place].0).is_none()) else {
+            return;
+        };
+        let place = place.min(self.0.len());
+        let mut near = self.0[place..].iter().chain(self.0[..place].iter().rev());
+        let next = near.find_map(|(_, ender)| ender.as_ref());
+        next.unwrap_or(otherwise).focus(window, cx);
+    }
+
+    /// None for a line without such a button.
+    pub fn get(&self, id: &Id) -> Option<&FocusHandle> {
+        let line = self.0.iter().find(|(known, _)| known == id);
+        line.and_then(|(_, ender)| ender.as_ref())
+    }
+
+    /// No line has one.
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|(_, ender)| ender.is_none())
+    }
+}

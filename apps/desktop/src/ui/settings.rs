@@ -1,15 +1,18 @@
 //! The link of a meeting and who may do what in it. The same parts stand on the page of a meeting and in a dialog
 //! during the call. Every change is saved at once.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
-use clowdermeet_protocol::{ErrorCode, InvitedPerson, Meeting, RecordingAccess};
+use clowdermeet_protocol::{
+    ErrorCode, InvitedId, InvitedPerson, KnownPerson, Meeting, RecordingAccess,
+};
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, SharedString, Task, Window, div, px,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, SharedString, Subscription, Task,
+    Window, div, px,
 };
 
 use super::button::{Button, Skin};
@@ -19,7 +22,9 @@ use super::dialog::{Opened, Question};
 use super::field::link_field;
 use super::icon::{self, Icon};
 use super::page::{hint, problem};
-use super::people_picker::{Keep, OnStep, People, Step, invited_people};
+use super::people_picker::{
+    Invite, Keep, OnStep, People, Step, first_id, invited_people, refused_address,
+};
 use super::shared::Shared;
 use super::theme::{self, Typed as _};
 use super::toast::Toast;
@@ -48,7 +53,11 @@ pub struct MeetingSettings {
     link: Entity<InputState>,
     question: Option<NewLink>,
     keep: Keep,
+    /// What stood in the field for those who were invited with it, by the address that it gave. The server may not take
+    /// them.
+    typed: HashMap<String, String>,
     new_link: FocusHandle,
+    _address: [Subscription; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +90,13 @@ impl MeetingSettings {
         cx: &mut Context<Self>,
     ) -> Self {
         let link = cx.new(|cx| InputState::new(window, cx).default_value(meeting.url.clone()));
+        let keep = Keep::new(&shared, window, cx);
+        let address = [
+            cx.subscribe_in(&keep.address, window, |this, _, Invite, window, cx| {
+                this.invite_typed(window, cx);
+            }),
+            cx.observe(&keep.address, |_, _, cx| cx.notify()),
+        ];
         let mut settings = Self {
             shared,
             toast,
@@ -94,8 +110,10 @@ impl MeetingSettings {
             looking: Task::ready(()),
             link,
             question: None,
-            keep: Keep::new(cx),
+            keep,
+            typed: HashMap::new(),
             new_link: cx.focus_handle(),
+            _address: address,
         };
         if settings.may_change_all() {
             settings.ask_for_people(cx);
@@ -240,6 +258,14 @@ impl MeetingSettings {
             }
             return;
         };
+        let change = match change {
+            MeetingChange::CoHost { id, co_host } => {
+                let id = self.id_now(id);
+                MeetingChange::CoHost { id, co_host }
+            }
+            MeetingChange::Uninvite(id) => MeetingChange::Uninvite(self.id_now(id)),
+            change => change,
+        };
         let room = self.meeting.room_id.clone();
         let answer = self.shared.backend.change(room, change);
         self.saving = cx.spawn_in(window, async move |this, cx| {
@@ -249,6 +275,9 @@ impl MeetingSettings {
                 let is_new_link = change == Some(MeetingChange::NewLink);
                 match answer {
                     Ok(meeting) => {
+                        if let Some(MeetingChange::Invite { email, .. }) = &change {
+                            this.typed.remove(email);
+                        }
                         this.take(meeting, window, cx);
                         if is_new_link {
                             this.close_question(window, cx);
@@ -256,7 +285,17 @@ impl MeetingSettings {
                         this.save(window, cx);
                     }
                     Err(failure) => {
+                        if this.refuse_address(change.as_ref(), &failure, window, cx) {
+                            this.hear(&failure, cx);
+                            if let Some(MeetingChange::Invite { email, .. }) = &change {
+                                this.forget_changes_of(&first_id(email));
+                            }
+                            // What was changed since then has nothing to do with it.
+                            this.save(window, cx);
+                            return cx.notify();
+                        }
                         this.changes.clear();
+                        this.typed.clear();
                         match &mut this.question {
                             Some(question) if is_new_link => question.failed = true,
                             _ => this.failed = change,
@@ -270,16 +309,83 @@ impl MeetingSettings {
         });
     }
 
+    /// What was changed about somebody whom the server has not taken goes nowhere: they are on no list, and the field for
+    /// the address says why. If they were invited once more since then, what comes after that is about the next try.
+    fn forget_changes_of(&mut self, id: &InvitedId) {
+        let is_next = |change: &MeetingChange| match change {
+            MeetingChange::Invite { email, .. } => first_id(email) == *id,
+            _ => false,
+        };
+        let next = self.changes.iter().position(is_next);
+        let later = self.changes.split_off(next.unwrap_or(self.changes.len()));
+        self.changes.retain(|change| match change {
+            MeetingChange::CoHost { id: one, .. } | MeetingChange::Uninvite(one) => one != id,
+            _ => true,
+        });
+        self.changes.extend(later);
+    }
+
+    /// Says at the field for an address why nobody could be invited by this one. False if the failure is not about that.
+    fn refuse_address(
+        &mut self,
+        change: Option<&MeetingChange>,
+        failure: &Failure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(MeetingChange::Invite { email, .. }) = change else {
+            return false;
+        };
+        let typed = self.typed.remove(email);
+        let why = refused_address(failure);
+        let is_refused = why.is_some();
+        self.keep.address.update(cx, |address, cx| {
+            if let Some(typed) = typed {
+                address.put_back(&typed, window, cx);
+            }
+            address.refuse(why, cx);
+        });
+        is_refused
+    }
+
+    /// Whoever has the address in the field.
+    fn invite_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let control = self.meeting().control;
+        let invited = control.map(|control| control.invited).unwrap_or_default();
+        let (typed, person) = self.keep.address.update(cx, |address, cx| {
+            let typed = address.typed(cx);
+            (typed, address.take(&invited, &self.people, window, cx))
+        });
+        if let Some(KnownPerson { email, .. }) = person {
+            // The field goes away with the last one.
+            self.keep.go_on(invited.len() + 1, false, window, cx);
+            self.typed.insert(email.clone(), typed);
+            let co_host = false;
+            self.change(MeetingChange::Invite { email, co_host }, window, cx);
+        }
+    }
+
+    /// Somebody may have been changed before the server had said which id they got.
+    fn id_now(&self, id: InvitedId) -> InvitedId {
+        let control = self.meeting.control.as_ref();
+        let mut invited = control.into_iter().flat_map(|control| &control.invited);
+        let one = invited.find(|one| is_meant(one, &id));
+        one.map_or(id, |one| one.id.clone())
+    }
+
     fn step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
         let change = match step {
             Step::Add(person) => MeetingChange::Invite {
-                account: person.id,
+                email: person.email,
                 co_host: false,
             },
-            Step::CoHost(account, co_host) => MeetingChange::Invite { account, co_host },
-            Step::Remove(account) => MeetingChange::Uninvite(account),
+            Step::CoHost(id, co_host) => MeetingChange::CoHost { id, co_host },
+            Step::Remove(id) => MeetingChange::Uninvite(id),
             Step::Retry => return self.ask_for_people(cx),
         };
+        // It was about the list as it was.
+        let address = &self.keep.address;
+        address.update(cx, |address, cx| address.refuse(None, cx));
         self.change(change, window, cx);
     }
 
@@ -313,6 +419,7 @@ impl MeetingSettings {
             problem: question
                 .failed
                 .then(|| words::meeting::CHANGE_FAILED.into()),
+            password: None,
             opened: &question.opened,
         };
         let shown = shown.render(
@@ -338,10 +445,18 @@ impl Part {
         match change {
             MeetingChange::NewLink => Self::Link,
             MeetingChange::GuestEntry(_) => Self::GuestEntry,
-            MeetingChange::Invite { .. } | MeetingChange::Uninvite(_) => Self::Invited,
+            MeetingChange::Invite { .. }
+            | MeetingChange::CoHost { .. }
+            | MeetingChange::Uninvite(_) => Self::Invited,
             MeetingChange::RecordingAccess(_) => Self::Access,
         }
     }
+}
+
+/// By the id that the server has given them, or by the one that they had here before that.
+fn is_meant(one: &InvitedPerson, id: &InvitedId) -> bool {
+    let first = one.email.as_deref().map(first_id);
+    one.id == *id || first.as_ref() == Some(id)
 }
 
 /// What the server will make of the change.
@@ -352,19 +467,26 @@ fn apply(meeting: &mut Meeting, change: &MeetingChange, people: &People) {
     match change {
         MeetingChange::GuestEntry(guest_entry) => control.guest_entry = *guest_entry,
         MeetingChange::RecordingAccess(access) => meeting.recording_access = *access,
-        MeetingChange::Uninvite(account) => {
-            control.invited.retain(|one| one.person.id != *account);
-        }
-        MeetingChange::Invite { account, co_host } => {
-            let invited = &mut control.invited;
-            if let Some(one) = invited.iter_mut().find(|one| one.person.id == *account) {
+        MeetingChange::Uninvite(id) => control.invited.retain(|one| !is_meant(one, id)),
+        MeetingChange::CoHost { id, co_host } => {
+            if let Some(one) = control.invited.iter_mut().find(|one| is_meant(one, id)) {
                 one.co_host = *co_host;
-            } else if let People::Here(people) = people {
-                let person = people.iter().find(|person| person.id == *account).cloned();
-                invited.extend(person.map(|person| InvitedPerson {
-                    person,
+            }
+        }
+        MeetingChange::Invite { email, co_host } => {
+            let invited = &mut control.invited;
+            // Whoever is there keeps their mark.
+            if !invited.iter().any(|one| one.email.as_ref() == Some(email)) {
+                let known = match people {
+                    People::Here(people) => people.iter().find(|person| person.email == *email),
+                    People::Loading | People::Failed => None,
+                };
+                invited.push(InvitedPerson {
+                    id: first_id(email),
+                    email: Some(email.clone()),
+                    display_name: known.and_then(|person| person.display_name.clone()),
                     co_host: *co_host,
-                }));
+                });
             }
         }
         // Nobody knows it before the server says it.
@@ -409,7 +531,7 @@ impl Render for MeetingSettings {
             .child(helper(words::meeting::SAME_LINK))
             .children(replaced)
             .child(
-                Button::new("new-link", NEW_LINK, PLAIN)
+                Button::new("new-link", NEW_LINK, Skin::PLAIN)
                     .track_focus(&self.new_link)
                     .self_start()
                     .min_h(px(32.))
@@ -486,11 +608,3 @@ impl Render for MeetingSettings {
 }
 
 const NEW_LINK: &str = "招待リンクを作り直す";
-
-/// Only its words, for what few people need.
-const PLAIN: Skin = Skin {
-    face_hover: theme::CLEAR,
-    ink: theme::ACCENT,
-    ink_hover: theme::ACCENT,
-    ..Skin::BARE
-};

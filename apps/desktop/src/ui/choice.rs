@@ -14,11 +14,13 @@ use super::words;
 
 pub type OnChoice<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 
-/// Each has the id that it is found by, and what stands on it.
-struct Segment<T> {
-    id: &'static str,
-    name: &'static str,
-    value: T,
+/// One of a few. Each has the id that it is found by, and what stands on it.
+pub struct Segment<T> {
+    pub id: &'static str,
+    pub name: SharedString,
+    pub value: T,
+    /// Nobody can choose the others now.
+    pub enabled: bool,
 }
 
 /// How people come in who are neither the host nor invited.
@@ -35,8 +37,9 @@ pub fn guest_entry(
     ]
     .map(|(id, value)| Segment {
         id,
-        name: words::guest_entry_name(value),
+        name: words::guest_entry_name(value).into(),
         value,
+        enabled: true,
     });
     part("ゲストの参加")
         .child(switch(
@@ -65,8 +68,9 @@ pub fn recording_access(
     ]
     .map(|(id, value)| Segment {
         id,
-        name: words::access_name(value),
+        name: words::access_name(value).into(),
         value,
+        enabled: true,
     });
     part(RECORDING_ACCESS)
         .child(switch(
@@ -100,9 +104,9 @@ pub fn helper(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// It looks like the choice between the two layouts of a call. For the keyboard it is one stop, and the arrows
-/// choose.
-fn switch<T: Copy + PartialEq + 'static, const N: usize>(
+/// A few that stand beside each other, below `name`, which this only says to those who do not see it. It looks like the
+/// choice between the two layouts of a call. For the keyboard it is one stop, and the arrows choose.
+pub fn switch<T: Copy + PartialEq + 'static, const N: usize>(
     id: &'static str,
     name: &'static str,
     options: [Segment<T>; N],
@@ -115,6 +119,19 @@ fn switch<T: Copy + PartialEq + 'static, const N: usize>(
         .use_keyed_state(id, cx, |_, cx| [(); N].map(|()| cx.focus_handle()))
         .read(cx)
         .clone();
+    switch_with(focus, id, name, options, chosen, choose, window)
+}
+
+/// The same for whoever gives the keyboard to one of them. `focus` has a handle for each.
+pub fn switch_with<T: Copy + PartialEq + 'static, const N: usize>(
+    focus: [FocusHandle; N],
+    id: &'static str,
+    name: &'static str,
+    options: [Segment<T>; N],
+    chosen: T,
+    choose: OnChoice<T>,
+    window: &Window,
+) -> impl IntoElement + use<T, N> {
     let shows_ring = window.last_input_was_keyboard();
     let mut group = RadioGroup::new(SharedString::from(format!("{id}-choice")))
         .axis(Axis::Horizontal)
@@ -127,7 +144,12 @@ fn switch<T: Copy + PartialEq + 'static, const N: usize>(
         .border_color(theme::LINE)
         .bg(theme::SWITCH);
     for (at, (option, focus)) in options.into_iter().zip(focus).enumerate() {
-        let Segment { id, name, value } = option;
+        let Segment {
+            id,
+            name,
+            value,
+            enabled,
+        } = option;
         let is_chosen = value == chosen;
         let choose = choose.clone();
         let (words, ink) = match is_chosen {
@@ -138,8 +160,9 @@ fn switch<T: Copy + PartialEq + 'static, const N: usize>(
         group = group.child(
             Radio::new(id)
                 .checked(is_chosen)
+                .disabled(!enabled)
                 .set_position(at + 1, N)
-                .accessibility_label(name)
+                .accessibility_label(name.clone())
                 .track_focus(&focus)
                 .on_change(move |_, _, window, cx| choose(value, window, cx))
                 .relative()
@@ -151,12 +174,14 @@ fn switch<T: Copy + PartialEq + 'static, const N: usize>(
                 .min_h(px(32.))
                 .px(px(10.))
                 .rounded(px(18.))
-                .cursor_pointer()
                 .text_center()
                 .typed(words)
                 .text_color(ink)
                 .when(is_chosen, |radio| radio.bg(theme::ACTION))
-                .when(!is_chosen, |radio| {
+                .when(enabled, |radio| radio.cursor_pointer())
+                // As faded as a button that is off.
+                .when(!enabled, |radio| radio.opacity(0.52))
+                .when(enabled && !is_chosen, |radio| {
                     radio.hover(|style| style.bg(theme::OVER))
                 })
                 .child(name)

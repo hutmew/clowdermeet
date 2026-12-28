@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use clowdermeet_protocol::*;
+use clowdermeet_server::limits::TrustedProxies;
 use clowdermeet_server::media::backends::{MediaServer, Recorder};
 use clowdermeet_server::media::egress::Egress;
 use clowdermeet_server::media::livekit::LiveKit;
@@ -21,6 +23,7 @@ use livekit_api::services::room::RoomClient;
 use livekit_protocol::TrackType;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -68,6 +71,9 @@ impl Stack {
             web_dir: var("WEB_DIR").into(),
             login_ttl: Duration::from_secs(600),
             session_ttl: Duration::from_secs(600),
+            mail: None,
+            trusted_proxies: TrustedProxies::default(),
+            contact: None,
             timing: Timing::default(),
         };
         let egress = Egress::new(
@@ -78,15 +84,16 @@ impl Stack {
             &var("EGRESS_PAGE_URL"),
         );
         // Not that of the stack, because each of several servers needs its own.
-        let store = Store::open(&new_database().await).await.unwrap();
+        let database = new_database().await;
+        let store = Store::open(&database).await.unwrap();
         let (audio, video) = (Arc::new(Recorder), Arc::new(egress));
-        let app = App::new(config, store.clone(), media, audio, video);
+        let app = App::new(config, store, media, audio, video, None);
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .unwrap_or_else(|error| panic!("{address}: {error}"));
         let api = Api::new(format!("http://{}", listener.local_addr().unwrap()));
         tokio::spawn(serve(app.clone(), listener, std::future::pending()));
-        Server { app, api, store }
+        Server { app, api, database }
     }
 }
 
@@ -273,19 +280,26 @@ impl Client {
 pub struct Server {
     pub app: Arc<App>,
     api: Api,
-    store: Store,
+    database: String,
 }
 
 impl Server {
     /// Somebody with a new account, logged in.
     pub async fn account(&self, name: &str) -> Somebody {
-        account(&self.store, name).await
+        account(&self.database, name).await
     }
 }
 
-pub async fn account(store: &Store, name: &str) -> Somebody {
-    let email = format!("{}@example.com", name.to_lowercase());
-    new_account(store, &email, name, Duration::from_secs(3600)).await
+/// The same for the server with this database, with an address that nobody else has.
+pub async fn account(database: &str, name: &str) -> Somebody {
+    static ACCOUNTS: AtomicUsize = AtomicUsize::new(1);
+    let number = ACCOUNTS.fetch_add(1, SeqCst);
+    let email = format!("sanka{number}.{}@example.com", std::process::id());
+    let store = Store::open(database).await.unwrap();
+    let pool = PgPool::connect(database).await.unwrap();
+    let account = new_account(&pool, &store, &email, name, Duration::from_secs(3600)).await;
+    pool.close().await;
+    account
 }
 
 impl Deref for Server {
@@ -347,7 +361,7 @@ impl Api {
         &self,
         host: &Somebody,
         access: RecordingAccess,
-        invited: &[InvitedAccount],
+        invited: &[InvitedAddress],
     ) -> (Meeting, InviteToken) {
         let body = json!({
             "title": "Live test", "invited": invited, "guest_entry": "open",

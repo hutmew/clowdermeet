@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use clowdermeet_protocol::RecordingFile;
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, WindowId};
+use gpui_kit::{App, Context, Entity, Task, WindowId};
 
 use super::account::Login;
 use super::outside::Outside;
 use super::toast::Toast;
+use crate::api::Failure;
 use crate::backend::{Backend, FileOf};
 use crate::call::DeviceChoice;
 use crate::playback::{Opening, Player, SoundSink};
@@ -28,6 +29,7 @@ pub struct Shared {
     pub login: Entity<Login>,
     pub savings: Entity<Savings>,
     pub calls: Entity<Calls>,
+    pub(super) asides: Entity<Asides>,
     /// Of this window: `AppView` gives each its own. The screen that is there draws it.
     pub(super) toast: Entity<Toast>,
 }
@@ -55,8 +57,25 @@ impl Shared {
             login,
             savings,
             calls: cx.new(|_| Calls::default()),
+            asides: cx.new(|_| Asides::default()),
             toast: cx.new(|_| Toast::new()),
         }
+    }
+
+    /// Opens a page of the web client in the browser, for what this app does not do itself.
+    pub(super) fn open_on_the_web(
+        &self,
+        path: &'static str,
+        cx: &mut App,
+    ) -> Task<Result<(), Failure>> {
+        let answer = self.backend.web_address();
+        let browse = self.outside.browse.clone();
+        cx.spawn(async move |cx| {
+            let mut address = answer.await?;
+            address.set_path(path);
+            cx.update(|cx| browse("page", &address, cx));
+            Ok(())
+        })
     }
 
     /// Plays a file from its beginning. During a call it is heard through that, and otherwise on the speakers, if
@@ -73,6 +92,44 @@ impl Shared {
             mute: calls.is_on() || !self.outside.aloud,
             app: cx.to_async(),
         })
+    }
+}
+
+/// Which windows have one of the pages on which somebody gets a login by proving their address: `Go::Register` and
+/// `Go::Forgot`. Nobody needs two of them.
+#[derive(Default)]
+pub(super) struct Asides {
+    /// The one that has it since the shortest time is the last.
+    windows: Vec<WindowId>,
+    /// A window for one is on its way, and has nothing in it yet.
+    is_opening: bool,
+}
+
+impl Asides {
+    pub fn claim(&mut self, window: WindowId) {
+        self.release(window);
+        self.windows.push(window);
+    }
+
+    pub fn release(&mut self, window: WindowId) {
+        self.windows.retain(|one| *one != window);
+    }
+
+    pub fn has(&self, window: WindowId) -> bool {
+        self.windows.contains(&window)
+    }
+
+    pub fn last(&self) -> Option<WindowId> {
+        self.windows.last().copied()
+    }
+
+    /// False if somebody else does it already.
+    pub fn begin_to_open(&mut self) -> bool {
+        !std::mem::replace(&mut self.is_opening, true)
+    }
+
+    pub fn opened(&mut self) {
+        self.is_opening = false;
     }
 }
 

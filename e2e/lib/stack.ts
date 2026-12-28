@@ -4,12 +4,22 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, createWriteStream, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import {
+  closeSync,
+  createWriteStream,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { MailServer } from "./mail.ts";
 
 export const root = fileURLToPath(new URL("../..", import.meta.url));
 export const run = promisify(execFile);
@@ -89,6 +99,9 @@ export class Stack {
   readonly folder: string;
   readonly recordings: string;
   server: ChildProcess | null = null;
+  /** Our server knows it if it was started with `start`, and until `withoutMail`. */
+  readonly mail = new MailServer();
+  sendsMail = false;
   private port: number;
   private claim: Server | null = null;
   private readonly project: string;
@@ -108,6 +121,8 @@ export class Stack {
     this.folder = mkdtempSync(join(tmpdir(), `${this.project}-`));
     this.recordings = join(this.folder, "recordings");
     mkdirSync(this.recordings);
+    // Our server runs here. Without this one it would look for an .env in the folders above.
+    writeFileSync(join(this.folder, ".env"), "");
   }
 
   /** Where the server is. Its addresses are known once the stack has been started. */
@@ -133,7 +148,24 @@ export class Stack {
       EGRESS_PAGE_URL: `http://host.docker.internal:${this.port + 3}/egress/`,
       RECORDINGS_DIR: this.recordings,
       EGRESS_RECORDINGS_DIR: "/recordings",
+      ...this.mailSettings,
+      TRUSTED_PROXIES: "",
       NO_COLOR: "1",
+    };
+  }
+
+  /** All of them are there, so that none is ever taken from whoever runs this. Empty counts as not set. */
+  private get mailSettings() {
+    const [host, port] = this.sendsMail ? ["127.0.0.1", `${this.mail.port}`] : ["", ""];
+    return {
+      MAIL_HOST: host,
+      MAIL_PORT: port,
+      MAIL_SECURITY: "none",
+      MAIL_USER: "",
+      MAIL_PASSWORD: "",
+      MAIL_FROM: "meet@example.com",
+      MAIL_FROM_NAME: "",
+      CONTACT: "",
     };
   }
 
@@ -155,8 +187,10 @@ export class Stack {
     return compose;
   }
 
+  /** With a server that sends mail to `mail`. */
   async start() {
-    await this.startMedia();
+    await Promise.all([this.startMedia(), this.mail.start()]);
+    this.sendsMail = true;
     await this.startServer();
   }
 
@@ -175,14 +209,31 @@ export class Stack {
   }
 
   async startServer() {
-    // In a folder without .env, so that it can only use what we give to it.
+    // In a folder with an empty .env, so that it can only use what we give to it.
     this.server = this.spawn("server", serverProgram, [], { cwd: this.folder });
     await this.answers(this.server, `${this.api}/api/invites/none`);
   }
 
-  /** Makes an administrator with this address, as whoever runs a server does. Returns the page for their password. */
-  async account(address: string): Promise<string> {
-    const { stdout } = await run(serverProgram, ["admin-link", address], { cwd: this.folder, env: this.env });
+  /** Another start, after which it sends no mail any more. */
+  async withoutMail() {
+    await this.endServer("SIGTERM");
+    this.sendsMail = false;
+    await this.startServer();
+  }
+
+  /** One more in the same PostgreSQL, with nothing in it. Returns its address. */
+  async anotherDatabase(name: string): Promise<string> {
+    const create = ["createdb", "--username", "clowdermeet", name];
+    await run("docker", ["exec", await this.container("postgres"), ...create]);
+    return this.env.DATABASE_URL!.replace(/[^/]+$/, name);
+  }
+
+  /**
+   * What whoever runs a server can do for this address: make an administrator, or help somebody who has forgotten the
+   * password. Returns the page where that person sets one.
+   */
+  async command(command: "admin-link" | "password-link", address: string): Promise<string> {
+    const { stdout } = await run(serverProgram, [command, address], { cwd: this.folder, env: this.env });
     return stdout.trim();
   }
 
@@ -271,10 +322,15 @@ export class Stack {
   async nextDay() {
     await this.endServer("SIGTERM");
     const dates = {
-      accounts: ["created_at"],
+      accounts: ["created_at", "email_proven_at"],
+      former_addresses: ["proven_at", "left_at"],
       password_links: ["expires_at"],
+      registration_links: ["created_at", "expires_at"],
+      proofs: ["proven_at", "created_at", "expires_at"],
       logins: ["created_at", "last_used_at", "expires_at"],
+      known_browsers: ["last_used_at"],
       rooms: ["created_at", "last_used_at", "invite_replaced_at"],
+      invited: ["added_at", "came_at"],
       participants: ["joined_at", "seen_at"],
       sessions: ["expires_at"],
       entry_requests: ["asked_at", "seen_at", "decided_at"],
@@ -300,6 +356,7 @@ export class Stack {
 
   private stopNow() {
     process.off("exit", this.atExit);
+    void this.mail.stop();
     for (const child of this.children) child.kill("SIGKILL");
     try {
       if (this.claim && process.env.KEEP) for (const service of ["livekit", "egress"] as const) this.keepLogs(service);

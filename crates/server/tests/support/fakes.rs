@@ -9,9 +9,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use clowdermeet_protocol::*;
 use clowdermeet_recorder::RecorderConfig;
+use clowdermeet_server::limits::TrustedProxies;
+use clowdermeet_server::mail::{Mail, MailSecurity, MailSettings, Mailer, SendFailure};
 use clowdermeet_server::media::backends::*;
 use clowdermeet_server::media::livekit::LiveKit;
 use clowdermeet_server::{App, Config, Store, Timing, serve};
+use futures_util::future::BoxFuture;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -20,6 +23,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::database::new_database;
+use super::mail::code_in;
 pub use super::people::*;
 
 pub const KEY: &str = "test-key";
@@ -382,6 +386,65 @@ impl VideoRecorder for FakeVideo {
     }
 }
 
+/// Keeps every mail and sends none.
+#[derive(Default)]
+pub struct FakeMail {
+    pub kept: Mutex<Vec<Mail>>,
+    /// What it answers instead of taking a mail. For `check` too if it is `SendFailure::Server`.
+    pub fails: Mutex<Option<SendFailure>>,
+}
+
+impl FakeMail {
+    pub fn count(&self) -> usize {
+        self.kept.lock().unwrap().len()
+    }
+
+    /// The mails to this address, the oldest first.
+    pub fn to(&self, address: &str) -> Vec<Mail> {
+        let kept = self.kept.lock().unwrap();
+        let mails = kept.iter().filter(|mail| mail.to == address);
+        mails.cloned().collect()
+    }
+
+    /// Waits until so many have gone to this address, and gives the last of them. No answer waits for its mail.
+    pub async fn wait_for(&self, address: &str, number: usize) -> Mail {
+        for _ in 0..500 {
+            if let Some(mail) = self.to(address).into_iter().nth(number - 1) {
+                return mail;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no such mail");
+    }
+
+    /// The same for the code in it.
+    pub async fn code_for(&self, address: &str, number: usize) -> MailCode {
+        let mail = self.wait_for(address, number).await;
+        MailCode(code_in(&mail.text).expect("no code in it"))
+    }
+}
+
+impl Mailer for FakeMail {
+    fn send(&self, mail: &Mail) -> BoxFuture<'_, Result<String, SendFailure>> {
+        let answer = match self.fails.lock().unwrap().clone() {
+            Some(failure) => Err(failure),
+            None => {
+                self.kept.lock().unwrap().push(mail.clone());
+                Ok("taken".to_owned())
+            }
+        };
+        Box::pin(async { answer })
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<(), SendFailure>> {
+        let answer = match self.fails.lock().unwrap().clone() {
+            Some(failure @ SendFailure::Server(_)) => Err(failure),
+            _ => Ok(()),
+        };
+        Box::pin(async { answer })
+    }
+}
+
 pub struct Server {
     /// Shuts it down. `ended` resolves when that is done.
     pub shutdown: Arc<Notify>,
@@ -392,6 +455,8 @@ pub struct Server {
     pub media: Arc<FakeMedia>,
     pub audio: Arc<AudioLog>,
     pub video: Arc<FakeVideo>,
+    /// Nothing comes here if `Config::mail` is None.
+    pub mail: Arc<FakeMail>,
     pub dir: Arc<TempDir>,
     pub web_dir: Arc<TempDir>,
     pub database: String,
@@ -440,6 +505,17 @@ pub async fn start(change: impl FnOnce(&mut Config), database: String) -> Server
         web_dir: web_dir.path().to_owned(),
         login_ttl: HOUR,
         session_ttl: HOUR,
+        // Only that it is there counts. `FakeMail` stands in for the mail server.
+        mail: Some(MailSettings {
+            host: "mail.test".into(),
+            security: MailSecurity::StartTls,
+            port: 587,
+            login: None,
+            from: "no-reply@example.com".into(),
+            from_name: "clowdermeet".into(),
+        }),
+        trusted_proxies: TrustedProxies::default(),
+        contact: None,
         timing: Timing {
             poll: Duration::from_millis(20),
             empty_grace: GRACE,
@@ -494,12 +570,15 @@ async fn start_with(
         fail_remove: AtomicBool::new(false),
     });
     let store = Store::open(&database).await.unwrap();
+    let mail = Arc::new(FakeMail::default());
+    let has_mail = config.mail.is_some();
     let app = App::new(
         config.clone(),
         store.clone(),
         media.clone(),
         Arc::new(FakeAudio(audio.clone())),
         video.clone(),
+        has_mail.then(|| mail.clone() as Arc<dyn Mailer>),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -518,6 +597,7 @@ async fn start_with(
         media,
         audio,
         video,
+        mail,
         dir,
         web_dir,
         pool: PgPool::connect(&database).await.unwrap(),
@@ -630,14 +710,15 @@ impl Server {
         tokio::join!(asking, change).0
     }
 
-    /// A new account, logged in, with a name that is not taken.
+    /// A new account, logged in, with an address and a name that nobody else has.
     pub async fn account(&self) -> Somebody {
         let number = self.accounts.fetch_add(1, SeqCst) + 1;
         let (email, name) = (
             format!("sanka{number}@example.com"),
             format!("参加者{number}"),
         );
-        new_account(&self.store, &email, &name, self.config.login_ttl).await
+        let ttl = self.config.login_ttl;
+        new_account(&self.pool, &self.store, &email, &name, ttl).await
     }
 
     /// Another login of an account that has logged in before.
@@ -670,6 +751,19 @@ impl Server {
             body[name] = value.clone();
         }
         self.ask(Method::POST, "/api/rooms", host, Some(body)).await
+    }
+
+    /// Puts an address on the list of invited people. One that is there keeps its mark.
+    pub async fn invite(
+        &self,
+        host: impl Into<Caller>,
+        room: &RoomId,
+        email: &str,
+        co_host: bool,
+    ) -> (StatusCode, Value) {
+        let path = format!("/api/rooms/{room}/invited");
+        let body = json!({"email": email, "co_host": co_host});
+        self.call(Method::POST, &path, host, Some(body)).await
     }
 
     pub async fn try_to_join(
@@ -709,8 +803,8 @@ impl Server {
     pub async fn room(&self) -> Room {
         let (host, co_host, invited) = tokio::join!(self.account(), self.account(), self.account());
         let list = json!({"invited": [
-            {"account_id": co_host.id(), "co_host": true},
-            {"account_id": invited.id(), "co_host": false},
+            {"email": co_host.account.email, "co_host": true},
+            {"email": invited.account.email, "co_host": false},
         ]});
         let meeting = self.create(&host, list).await;
         let invite = InviteToken::from_link(&meeting.url).unwrap();

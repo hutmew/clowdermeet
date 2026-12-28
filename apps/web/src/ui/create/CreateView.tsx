@@ -6,7 +6,7 @@ import { AccountButton, type AccountMenu } from "../parts/AccountButton";
 import { SubmitButton } from "../parts/Button";
 import { Field, refuseBlank } from "../parts/Field";
 import { GuestEntryChoice } from "../parts/GuestEntryChoice";
-import { InvitedPeople, type PeopleToInvite } from "../parts/InvitedPeople";
+import { InvitedPeople, type InvitedChanges } from "../parts/InvitedPeople";
 import { Landing } from "../parts/Landing";
 import { Notice } from "../parts/Notice";
 import { Outside } from "../parts/Outside";
@@ -14,6 +14,7 @@ import { Sentences } from "../parts/Sentences";
 
 export type RoomDraft = {
   title: string;
+  /** Here the id of somebody is their address. The server gives them another one. */
   invited: InvitedPerson[];
   guestEntry: GuestEntry;
   access: RecordingAccess;
@@ -31,19 +32,24 @@ type Props = {
   account: AccountMenu;
   draft: RoomDraft;
   onChange: (draft: RoomDraft) => void;
-  /** Creating works without them. */
-  people: PeopleToInvite;
+  /** What there is for changing `draft.invited`. Creating works without `people`. */
+  inviting: InvitedChanges;
   creating: boolean;
   error: string | null;
+  /** Also invites whoever has the address that still stands in the field. */
   onCreate: () => void;
 };
 
-export function CreateView({ account, draft, onChange, people, creating, error, onCreate }: Props) {
+export function CreateView({ account, draft, onChange, inviting, creating, error, onCreate }: Props) {
   const { title, invited, guestEntry, access } = draft;
   const change = (part: Partial<RoomDraft>) => onChange({ ...draft, ...part });
   const form = useRef<HTMLFormElement>(null);
   // Somebody types another name over the one that is there, or goes on. The heading has had the focus before.
   useEffect(() => form.current?.querySelector("input")?.select(), []);
+  // The same with the address that keeps the meeting from being made.
+  useEffect(() => {
+    if (inviting.problem) form.current?.querySelector<HTMLInputElement>("input[type=email]")?.focus();
+  }, [inviting.problem]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -67,16 +73,7 @@ export function CreateView({ account, draft, onChange, people, creating, error, 
             placeholder="例　プロダクトデザイン定例"
             required
           />
-          <InvitedPeople
-            invited={invited}
-            changes={{
-              people,
-              onAdd: (person) => change({ invited: [...invited, { person, co_host: false }] }),
-              onRemove: (id) => change({ invited: invited.filter(({ person }) => person.id !== id) }),
-              onCoHost: (id, co_host) =>
-                change({ invited: invited.map((one) => (one.person.id === id ? { ...one, co_host } : one)) }),
-            }}
-          />
+          <InvitedPeople invited={invited} changes={inviting} />
           <GuestEntryChoice value={guestEntry} onChange={(entry) => change({ guestEntry: entry })} />
           <AccessChoice value={access} onChange={(next) => change({ access: next })} />
           {error && <Notice problem>{error}</Notice>}

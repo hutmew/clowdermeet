@@ -22,6 +22,7 @@ const failed = (code: "login_failed" | "too_many_attempts") => apiMessage({ kind
 
 export const views: GalleryViews = {
   login: { node: <LoginView {...form()} />, addition: true },
+  "login-closed": { node: <LoginView {...form({ closed: true })} />, addition: true },
   "login-narrow": { node: <LoginView {...form()} />, addition: true },
   "login-error": {
     node: <LoginView {...form({ ...typed, problem: failed("login_failed") })} />,

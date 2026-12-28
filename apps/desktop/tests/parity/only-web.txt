@@ -1,12 +1,15 @@
 # The page that a password link opens. It is an address that somebody has received, so it stays with the browser.
 パスワードの設定
 {}さん（{}）
-設定しています…
-設定してログイン
 このリンクは使えません
-使用済みか、期限が切れています。管理者に新しいリンクを頼んでください。
+使用済みか、期限が切れています。このリンクをくれた人に、新しいリンクを頼んでください。
 POST /password-links/read
 POST /password-links/use
+
+# A link for registering is an address too. The app takes one in a field, and says below it that it does not work.
+この登録用リンクは使えません
+期限が切れたか、使える人数に達したか、取り消されています。送ってくれた人に確認してください。
+POST /registration-links/read
 
 # The page in the browser that lets the app in to an account. The app is the other end of it.
 アプリへのログイン
@@ -22,6 +25,8 @@ POST /app-logins
 # These give the browser its login as a cookie. The app has routes of its own, which answer with the login.
 POST /login
 PUT /account/password
+POST /registrations/finish
+POST /password-resets/finish
 
 # The app has no addresses.
 ページが見つかりません

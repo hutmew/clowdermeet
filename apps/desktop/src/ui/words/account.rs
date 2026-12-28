@@ -30,7 +30,6 @@ pub const NAME_IS_SEEN: &str = "ほかの人にも表示されます。";
 pub const CHECKING: &str = "確認しています…";
 pub const NOT_NEEDED: &str =
     "ミーティングに参加するだけなら、ログインは要りません。受け取った招待リンクを開いてください。";
-pub const HELP: &str = "パスワードを忘れた人と、アカウントがない人は、管理者に連絡してください。";
 
 // The web client has no place for the next two.
 pub const IN_THE_BROWSER: &str = "ブラウザでログイン";
@@ -39,9 +38,32 @@ pub const GO_ON: &str = "ブラウザでログインを続けてください。"
 /// What somebody changes about their own account.
 pub mod own {
     pub const NAME_SAVED: &str = "名前を変更しました。";
-    pub const NAME_TAKEN: &str = "この名前はほかの人が使っています。別の名前にしてください。";
-    pub const CHANGING_EMAIL: &str = "メールアドレスの変更は、管理者に頼んでください。";
 
+    /// Beside the address, until a mail has reached the person there.
+    pub const UNPROVEN: &str = "未確認";
+    pub const UNPROVEN_TEXT: &str =
+        "まだ確認されていません。確認するまで、パスワードを忘れたときにメールで再設定できません。";
+    pub const PROVE: &str = "確認する";
+    pub const CHANGE: &str = "変更";
+    pub const CHANGE_EMAIL: &str = "メールアドレスを変更";
+    pub const NEW_EMAIL: &str = "新しいメールアドレス";
+    pub const CHANGE_IT: &str = "変更する";
+    pub const EMAIL_WITHOUT_MAIL: &str = "このサーバーはメールを送れないため、確認はありません。間違えると、このアカウントにログインできなくなることがあります。";
+
+    pub fn sent_to_new_email(address: &str) -> String {
+        format!(
+            "{address} にメールを送りました。メールにある8桁の確認コードを入力してください。変更するまでは、今のメールアドレスのままです。"
+        )
+    }
+
+    pub const EMAIL_CHANGED: &str = "メールアドレスを変更しました。";
+    pub const EMAIL_REFUSED: &str =
+        "このメールアドレスは使えません。別のメールアドレスにしてください。";
+    pub const PROVE_EMAIL: &str = "メールアドレスを確認";
+    pub const EMAIL_PROVEN: &str = "メールアドレスを確認しました。";
+
+    pub const CURRENT_PASSWORD: &str = "現在のパスワード";
+    pub const NEW_PASSWORD: &str = "新しいパスワード";
     pub const CHANGE_PASSWORD: &str = "パスワードを変更";
     pub const PASSWORD_HINT: &str =
         "15文字以上。関係のない言葉をいくつか並べると、覚えやすく、推測されにくくなります。";
@@ -71,40 +93,54 @@ pub mod own {
 
 /// What an administrator does about all accounts.
 pub mod managed {
-    pub const CREATE: &str = "アカウントを作成";
-    pub const TAKEN: &str = "同じメールアドレスか名前のアカウントがあります。";
-
-    pub fn password_link_of(name: &str) -> String {
-        format!("{name}さんのパスワード設定用リンク")
-    }
-
-    pub const PASSWORD_LINK_ONCE: &str = "このリンクを本人だけに送ってください。使えるのは一度だけで、期限は3日です。この画面を離れると、もう一度表示することはできません。";
-
     pub const LIST: &str = "アカウント";
+    /// Beside somebody whom no mail has reached yet.
+    pub const UNPROVEN: &str = "メール未確認";
+    pub const OWN_ELSEWHERE: &str = "自分の名前やメールアドレスは「設定」で変えられます。";
 
-    pub fn actions_for(name: &str) -> String {
-        format!("{name}さんの操作")
+    // Names can be the same, addresses cannot. So all of these say both.
+
+    pub fn actions_for(name: &str, email: &str) -> String {
+        format!("{name}さん（{email}）の操作")
     }
 
-    pub const CHANGE: &str = "変更";
-    pub const CHANGE_ACCOUNT: &str = "アカウントを変更";
-    pub const NEW_LINK: &str = "パスワード設定用リンクを発行";
+    pub const MAKE_ADMINISTRATOR: &str = "管理者にする";
 
-    /// For an account that has a password.
-    pub fn new_link_text(name: &str) -> String {
+    pub fn make_administrator_text(name: &str, email: &str) -> String {
         format!(
-            "{name}さんの今のパスワードはすぐに使えなくなり、すべての端末がログアウトします。参加中のミーティングではゲストになります。リンクを発行しますか？"
+            "{name}さん（{email}）は、登録できる人を決めたり、ほかの人のアカウントを停止したりできるようになります。管理者にしますか？"
+        )
+    }
+
+    pub const TAKE_ROLE_AWAY: &str = "管理者から外す";
+    pub const TAKE_AWAY: &str = "外す";
+
+    pub fn take_role_away_text(name: &str, email: &str) -> String {
+        format!(
+            "{name}さん（{email}）は、このページを開けなくなります。{name}さんが作った登録用リンクも使えなくなります。管理者から外しますか？"
         )
     }
 
     pub const STOP_ACCOUNT: &str = "アカウントを停止";
     pub const STOP: &str = "停止する";
 
-    pub fn stop_text(name: &str) -> String {
-        format!(
-            "{name}さんはログインできなくなり、参加中のミーティングではゲストになります。ミーティングと録画は残ります。停止しますか？"
-        )
+    pub fn stop_text(name: &str, email: &str, is_admin: bool) -> String {
+        match is_admin {
+            true => format!(
+                "{name}さん（{email}）はログインできなくなり、参加中のミーティングではゲストになります。今のパスワードは、再開したあとも使えません。管理者からも外れます。{name}さんが作った登録用リンクも使えなくなります。ミーティングと録画は残ります。停止しますか？"
+            ),
+            false => format!(
+                "{name}さん（{email}）はログインできなくなり、参加中のミーティングではゲストになります。今のパスワードは、再開したあとも使えません。ミーティングと録画は残ります。停止しますか？"
+            ),
+        }
     }
 
     pub const RESUME: &str = "再開する";
+    pub const RESUMED: &str = "再開しました。本人が「パスワードを忘れた方はこちら」から、新しいパスワードを決められます。";
+    /// Without mail, or while no mail has reached the person.
+    pub const RESUMED_WITHOUT_MAIL: &str =
+        "再開しました。ログインするには、サーバーのコマンド password-link で作るリンクが要ります。";
+    /// Below the list.
+    pub const ABOUT_UNPROVEN: &str = "「メール未確認」の人は、パスワードを忘れても、メールでは再設定できません。本人が「設定」の「確認する」で確認できます。";
+    pub const ABOUT_NO_MAIL: &str = "このサーバーはメールを送れないため、パスワードを忘れた人は、自分では再設定できません。サーバーのコマンド password-link で、本人に渡すリンクを作れます。";
 }

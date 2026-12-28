@@ -7,11 +7,13 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use clowdermeet_protocol::{
-    Account, AccountId, CreateAccountRequest, CreateAccountResponse, CreateRoomRequest, DeviceMark,
-    EntryAnswer, EntryDecision, EntryRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken,
-    JoinResponse, LoginEntry, LoginId, LoginToken, ManagedAccount, Meeting, MeetingList, Password,
-    PasswordLink, Person, RecordingAccess, RecordingList, RecordingMode, RecordingState,
-    RemovalRequest, RequestToken, Role, RoomId, SessionToken, UpdateAccountRequest,
+    Account, AccountId, CreateRoomRequest, DeviceMark, EntryAnswer, EntryDecision, EntryRequest,
+    ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedAddress, InvitedId, JoinResponse,
+    KnownPerson, LoginEntry, LoginId, LoginOptions, LoginToken, MailCode, ManagedAccount, Meeting,
+    MeetingList, Password, ProofStarted, ProofToken, RecordingAccess, RecordingList, RecordingMode,
+    RecordingState, RegisteringChange, RegisteringSettings, RegistrationLinkCreated,
+    RegistrationLinkEntry, RegistrationLinkId, RegistrationLinkToken, RemovalRequest, RequestToken,
+    Role, RoomId, SessionToken, UpdateAccountRequest,
 };
 use futures_util::future::LocalBoxFuture;
 use reqwest::Url;
@@ -65,22 +67,60 @@ pub trait Backend {
     /// Where the pages for the browser are. It is always http or https.
     fn web_address(&self) -> Reply<Url>;
 
-    /// All accounts. This and the next three are for administrators, and `forbidden` for everybody else.
+    /// What the pages for people without a login have to know about the server.
+    fn login_options(&self) -> Reply<LoginOptions>;
+    /// The first step of a new account. The answer is the same for every address, whether somebody has it or not. Where
+    /// it says `needs_code`, a mail with a code is under way, and `prove` comes before `register`.
+    fn start_registering(
+        &self,
+        email: String,
+        link: Option<RegistrationLinkToken>,
+    ) -> Reply<ProofStarted>;
+    /// The first step for whoever has forgotten their password. `reset_password` is the last one.
+    fn start_password_reset(&self, email: String) -> Reply<ProofStarted>;
+    /// Refused with `code_wrong`, the fifth time and after it with `code_over`, and with `not_found` when the proof is
+    /// over.
+    fn prove(&self, proof: ProofToken, code: MailCode) -> Reply<()>;
+    /// Another mail with a new code. The one before it stops working.
+    fn send_code_again(&self, proof: ProofToken) -> Reply<()>;
+    /// Makes the account. This and the next one log in, as `log_in` does, and `new_logins` tells about them as about
+    /// every other login.
+    fn register(
+        &self,
+        proof: ProofToken,
+        display_name: String,
+        password: Password,
+    ) -> Reply<Account>;
+    fn reset_password(&self, proof: ProofToken, password: Password) -> Reply<Account>;
+    /// The first step of another address for the own account. With the present address it proves that one, and only then
+    /// `current` may be missing.
+    fn start_new_email(&self, email: String, current: Option<Password>) -> Reply<ProofStarted>;
+    /// `code` is missing only if `start_new_email` has said that none is needed.
+    fn finish_new_email(&self, proof: ProofToken, code: Option<MailCode>) -> Reply<Account>;
+
+    /// All accounts. This and the next six are for administrators, and `forbidden` for everybody else.
     fn accounts(&self) -> Reply<Vec<ManagedAccount>>;
-    fn create_account(&self, account: CreateAccountRequest) -> Reply<CreateAccountResponse>;
-    /// The change has all three values, also those that stay.
+    /// `by` is the present password of whoever asks. It is needed for making somebody an administrator, and refused with
+    /// `login_failed` if it is wrong.
     fn change_account(
         &self,
         account: AccountId,
-        change: UpdateAccountRequest,
+        change: AccountChange,
+        by: Option<Password>,
     ) -> Reply<ManagedAccount>;
-    /// A link that sets a password. The password of the account and all its logins end.
-    fn password_link(&self, account: AccountId) -> Reply<PasswordLink>;
+    /// Who may register.
+    fn registering(&self) -> Reply<RegisteringSettings>;
+    fn set_registering(&self, change: RegisteringChange) -> Reply<RegisteringSettings>;
+    /// Those that work, the newest first.
+    fn registration_links(&self) -> Reply<Vec<RegistrationLinkEntry>>;
+    /// `max_uses` is 1, 10 or 100. Nobody can ask for the address of the link again.
+    fn make_registration_link(&self, max_uses: u32) -> Reply<RegistrationLinkCreated>;
+    fn end_registration_link(&self, link: RegistrationLinkId) -> Reply<()>;
 
     /// Those of the account, the last used first, `MOST_MEETINGS` at most.
     fn meetings(&self, count: usize) -> Reply<MeetingList>;
-    /// Everybody whom the account can invite.
-    fn people(&self) -> Reply<Vec<Person>>;
+    /// Whom the account has invited before, the last one first. It can invite everybody else too, by their address.
+    fn people(&self) -> Reply<Vec<KnownPerson>>;
     fn create(&self, meeting: CreateRoomRequest) -> Reply<Meeting>;
     fn meeting(&self, room: RoomId) -> Reply<Meeting>;
     /// Returns the meeting as it is afterwards. After a failure ask for it again: the change may have been saved.
@@ -135,16 +175,49 @@ pub struct LoginAttempt {
     pub login: Reply<Account>,
 }
 
+/// One change of an account of somebody else. Each is saved by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountChange {
+    /// Nobody can log in to it, and its logins and its password end.
+    Stop,
+    Resume,
+    MakeAdministrator,
+    TakeRoleAway,
+}
+
+impl AccountChange {
+    fn request(self, by: Option<Password>) -> UpdateAccountRequest {
+        let (disabled, is_admin) = match self {
+            Self::Stop => (Some(true), None),
+            Self::Resume => (Some(false), None),
+            Self::MakeAdministrator => (None, Some(true)),
+            Self::TakeRoleAway => (None, Some(false)),
+        };
+        UpdateAccountRequest {
+            disabled,
+            is_admin,
+            current_password: by,
+            mark: None,
+        }
+    }
+}
+
 /// One change of a meeting. Each is saved by itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MeetingChange {
     GuestEntry(GuestEntry),
-    /// Puts somebody on the list of invited people, or changes their mark.
+    /// Puts somebody on the list of invited people. Refused with `Failure::AddressUnknown` if nobody has the address and
+    /// the server sends no mail.
     Invite {
-        account: AccountId,
+        email: String,
         co_host: bool,
     },
-    Uninvite(AccountId),
+    /// The mark of somebody on the list.
+    CoHost {
+        id: InvitedId,
+        co_host: bool,
+    },
+    Uninvite(InvitedId),
     RecordingAccess(RecordingAccess),
     /// The old link stops working.
     NewLink,
@@ -425,6 +498,60 @@ impl Backend for Online {
         self.run(async move { api.log_in(email, password).await })
     }
 
+    fn login_options(&self) -> Reply<LoginOptions> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.login_options().await })
+    }
+
+    fn start_registering(
+        &self,
+        email: String,
+        link: Option<RegistrationLinkToken>,
+    ) -> Reply<ProofStarted> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.start_registering(email, link).await })
+    }
+
+    fn start_password_reset(&self, email: String) -> Reply<ProofStarted> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.start_password_reset(email).await })
+    }
+
+    fn prove(&self, proof: ProofToken, code: MailCode) -> Reply<()> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.prove(proof, code).await })
+    }
+
+    fn send_code_again(&self, proof: ProofToken) -> Reply<()> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.send_code_again(proof).await })
+    }
+
+    fn register(
+        &self,
+        proof: ProofToken,
+        display_name: String,
+        password: Password,
+    ) -> Reply<Account> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.register(proof, display_name, password).await })
+    }
+
+    fn reset_password(&self, proof: ProofToken, password: Password) -> Reply<Account> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.reset_password(proof, password).await })
+    }
+
+    fn start_new_email(&self, email: String, current: Option<Password>) -> Reply<ProofStarted> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.start_new_email(email, current).await })
+    }
+
+    fn finish_new_email(&self, proof: ProofToken, code: Option<MailCode>) -> Reply<Account> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.finish_new_email(proof, code).await })
+    }
+
     fn log_out(&self) -> Reply<()> {
         let Some(login) = self.api.log_out() else {
             return Box::pin(ready(Ok(())));
@@ -473,23 +600,39 @@ impl Backend for Online {
         self.run(async move { api.accounts().await })
     }
 
-    fn create_account(&self, account: CreateAccountRequest) -> Reply<CreateAccountResponse> {
-        let api = self.api.as_of_now();
-        self.run(async move { api.create_account(&account).await })
-    }
-
     fn change_account(
         &self,
         account: AccountId,
-        change: UpdateAccountRequest,
+        change: AccountChange,
+        by: Option<Password>,
     ) -> Reply<ManagedAccount> {
         let api = self.api.as_of_now();
-        self.run(async move { api.change_account(&account, &change).await })
+        self.run(async move { api.change_account(&account, change.request(by)).await })
     }
 
-    fn password_link(&self, account: AccountId) -> Reply<PasswordLink> {
+    fn registering(&self) -> Reply<RegisteringSettings> {
         let api = self.api.as_of_now();
-        self.run(async move { api.password_link(&account).await })
+        self.run(async move { api.registering().await })
+    }
+
+    fn set_registering(&self, change: RegisteringChange) -> Reply<RegisteringSettings> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.set_registering(&change).await })
+    }
+
+    fn registration_links(&self) -> Reply<Vec<RegistrationLinkEntry>> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.registration_links().await })
+    }
+
+    fn make_registration_link(&self, max_uses: u32) -> Reply<RegistrationLinkCreated> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.make_registration_link(max_uses).await })
+    }
+
+    fn end_registration_link(&self, link: RegistrationLinkId) -> Reply<()> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.end_registration_link(&link).await })
     }
 
     fn meetings(&self, count: usize) -> Reply<MeetingList> {
@@ -497,7 +640,7 @@ impl Backend for Online {
         self.run(async move { api.meetings(count.min(MOST_MEETINGS)).await })
     }
 
-    fn people(&self) -> Reply<Vec<Person>> {
+    fn people(&self) -> Reply<Vec<KnownPerson>> {
         let api = self.api.as_of_now();
         self.run(async move { api.people().await })
     }
@@ -519,10 +662,12 @@ impl Backend for Online {
                 MeetingChange::GuestEntry(guest_entry) => {
                     api.set_guest_entry(&room, guest_entry).await
                 }
-                MeetingChange::Invite { account, co_host } => {
-                    api.invite_account(&room, &account, co_host).await
+                MeetingChange::Invite { email, co_host } => {
+                    let address = InvitedAddress { email, co_host };
+                    api.invite_address(&room, &address).await
                 }
-                MeetingChange::Uninvite(account) => api.uninvite_account(&room, &account).await,
+                MeetingChange::CoHost { id, co_host } => api.set_co_host(&room, &id, co_host).await,
+                MeetingChange::Uninvite(id) => api.uninvite(&room, &id).await,
                 MeetingChange::RecordingAccess(access) => {
                     api.set_recording_access(&room, access).await?;
                     // The only change whose answer is not the meeting.

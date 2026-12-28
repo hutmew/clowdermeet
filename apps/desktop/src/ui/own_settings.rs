@@ -1,33 +1,33 @@
-//! What somebody changes about their own account: the name, the password, and where they are logged in.
+//! What somebody changes about their own account: the name, the address, the password, and where they are logged in.
 
-use std::collections::HashMap;
+mod email;
 
 use clowdermeet_protocol::{Account, ErrorCode, LoginEntry, LoginId, LoginKind};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Role, SharedString,
-    Subscription, Task, TestSupportExt as _, Window, div, px,
+    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, SharedString, Subscription,
+    Task, Window, div, px,
 };
-use objc2_foundation::NSString;
 
 use super::account::parts::{
-    BELOW, Send, TextField, card_heading, list_card, row, top, with_account,
+    Enders, Send, TextField, card_heading, end_button, entry, list_card, top, with_account,
 };
 use super::backdrop::Behind;
 use super::button::{Button, Skin};
-use super::choice::{helper, part};
+use super::choice::helper;
 use super::dates::date_and_time;
 use super::dialog::{Opened, Question};
 use super::icon::{self, Icon};
 use super::page::{Page, column, hint, problem};
 use super::parts::tag;
-use super::secret::{PasswordEvent, PasswordField};
+use super::secret::{PasswordEvent, PasswordField, is_too_short};
 use super::shared::Shared;
 use super::space::Space;
-use super::theme::{self, Type, Typed as _};
-use super::words::account::{EMAIL, NAME_IS_SEEN, SETTINGS, own as words};
+use super::theme::{self, Type};
+use super::words::account::{NAME_IS_SEEN, SETTINGS, own as words};
 use super::{Go, page_state};
 use crate::api::Failure;
+use email::{OwnEmail, below, forgotten};
 
 pub struct OwnSettings {
     shared: Shared,
@@ -36,12 +36,13 @@ pub struct OwnSettings {
     name: Entity<TextField>,
     renaming: bool,
     name_problem: Option<SharedString>,
+    email: OwnEmail,
     /// None if passwords are not typed into the app.
     password: Option<NewPassword>,
     password_problem: Option<SharedString>,
     logins_problem: Option<SharedString>,
     /// The buttons that end the login in their line. The keyboard goes on from a line that has gone.
-    enders: HashMap<LoginId, FocusHandle>,
+    enders: Enders<LoginId>,
     /// The one that ends all others.
     others: FocusHandle,
     /// The place for the keyboard when no such button is left.
@@ -88,6 +89,7 @@ impl OwnSettings {
             cx.observe(&shared.login, |_, _, cx| cx.notify()),
         ];
         let mut settings = Self {
+            email: OwnEmail::new(&shared, cx),
             password: NewPassword::new(&shared, window, cx),
             shared,
             content: Content::Loading,
@@ -97,7 +99,7 @@ impl OwnSettings {
             name_problem: None,
             password_problem: None,
             logins_problem: None,
-            enders: HashMap::new(),
+            enders: Enders::default(),
             others: cx.focus_handle(),
             list: cx.focus_handle(),
             question: None,
@@ -153,30 +155,10 @@ impl OwnSettings {
     }
 
     fn show(&mut self, logins: Vec<LoginEntry>, window: &mut Window, cx: &mut Context<Self>) {
-        let mut known = std::mem::take(&mut self.enders);
-        let before = match &self.content {
-            Content::Here(before) => before.as_slice(),
-            _ => &[],
-        };
-        // The line in which somebody has just pressed the button.
-        let place = before.iter().position(|login| {
-            let ender = known.get(&login.id);
-            ender.is_some_and(|ender| ender.is_focused(window))
-        });
-        let had_keyboard = place.map(|place| before[place].id.clone());
-        for login in logins.iter().filter(|login| !login.current) {
-            let ender = known.remove(&login.id);
-            let ender = ender.unwrap_or_else(|| cx.focus_handle());
-            self.enders.insert(login.id.clone(), ender);
-        }
-        let is_gone = had_keyboard.is_some_and(|id| !self.enders.contains_key(&id));
-        if let (Some(place), true) = (place, is_gone) {
-            // To the one that has come into its place, or else to the one before.
-            let place = place.min(logins.len());
-            let mut near = logins[place..].iter().chain(logins[..place].iter().rev());
-            let next = near.find_map(|login| self.enders.get(&login.id));
-            next.unwrap_or(&self.list).focus(window, cx);
-        }
+        let lines = logins
+            .iter()
+            .map(|login| (login.id.clone(), !login.current));
+        self.enders.show(lines, &self.list, window, cx);
         if self.enders.is_empty() && self.others.is_focused(window) {
             self.list.focus(window, cx);
         }
@@ -220,10 +202,7 @@ impl OwnSettings {
                     }
                     Err(failure) => {
                         this.heard(&failure, cx);
-                        this.name_problem = Some(match failure {
-                            Failure::Refused(ErrorCode::Conflict) => words::NAME_TAKEN.into(),
-                            failure => failure.to_string().into(),
-                        });
+                        this.name_problem = Some(failure.to_string().into());
                     }
                 }
                 cx.notify();
@@ -242,7 +221,7 @@ impl OwnSettings {
             return empty.update(cx, |field, cx| field.refuse_empty(window, cx));
         }
         let [current, new] = fields.map(|field| field.read(cx).read(cx));
-        let is_too_short = is_too_short(&new.0);
+        let is_too_short = is_too_short(&new);
         let answer = self.shared.backend.change_password(current, new);
         password.changing = true;
         password.changed = false;
@@ -281,20 +260,21 @@ impl OwnSettings {
         cx.notify();
     }
 
-    /// The same page on the web, where passwords are typed if they are not typed here.
-    fn show_on_the_web(&mut self, cx: &mut Context<Self>) {
-        self.password_problem = None;
-        let answer = self.shared.backend.web_address();
+    /// The same page on the web, where passwords are typed if they are not typed here. `problem` is the place that says
+    /// why it did not open.
+    fn show_on_the_web(
+        &mut self,
+        problem: fn(&mut Self) -> &mut Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        *problem(self) = None;
+        let opening = self.shared.open_on_the_web("settings", cx);
         cx.spawn(async move |this, cx| {
-            let answer = answer.await;
+            let Err(failure) = opening.await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
-                match answer {
-                    Ok(mut address) => {
-                        address.set_path("settings");
-                        (this.shared.outside.browse)("page", &address, cx);
-                    }
-                    Err(failure) => this.password_problem = Some(failure.to_string().into()),
-                }
+                *problem(this) = Some(failure.to_string().into());
                 cx.notify();
             });
         })
@@ -373,9 +353,6 @@ impl OwnSettings {
     }
 
     fn render_profile(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
-        let login = self.shared.login.read(cx);
-        let email = login.account().map(|account| account.email.clone());
-        let email = SharedString::from(email.unwrap_or_default());
         let name = div()
             .flex()
             .flex_col()
@@ -392,17 +369,10 @@ impl OwnSettings {
                     .busy(self.renaming)
                     .on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))),
             );
-        let email = part(EMAIL)
-            .child(
-                div()
-                    .id("own-email")
-                    .role(Role::Label)
-                    .aria_label(email.clone())
-                    .test_support()
-                    .child(email),
-            )
-            .child(helper(words::CHANGING_EMAIL));
-        [name.into_any_element(), email.into_any_element()]
+        [
+            name.into_any_element(),
+            self.render_email(cx).into_any_element(),
+        ]
     }
 
     fn render_password(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -414,7 +384,9 @@ impl OwnSettings {
                 words::CHANGE_PASSWORD,
                 Some(Icon::Link),
             )
-            .on_click(cx.listener(|this, _, _, cx| this.show_on_the_web(cx)));
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_on_the_web(|this| &mut this.password_problem, cx);
+            }));
             let button = button.into_any_element();
             return failed.into_iter().chain([button]).collect();
         };
@@ -422,14 +394,19 @@ impl OwnSettings {
         let changed = password
             .changed
             .then(|| hint("password-changed", words::PASSWORD_CHANGED).into_any_element());
-        let fields = [&password.current, &password.new];
+        let forgotten =
+            forgotten("forgot").on_click(cx.listener(|this, _, _, cx| this.forget_password(cx)));
+        let fields = [
+            below(password.current.clone(), forgotten).into_any_element(),
+            password.new.clone().into_any_element(),
+        ];
         let button = fit("change-password", "パスワードを変更する", None)
             .busy(password.changing)
             .on_click(cx.listener(|this, _, window, cx| this.change_password(window, cx)));
         [heading.into_any_element()]
             .into_iter()
             .chain(changed)
-            .chain(fields.map(|field| field.clone().into_any_element()))
+            .chain(fields)
             .chain(failed)
             .chain([button.into_any_element()])
             .collect()
@@ -443,8 +420,9 @@ impl OwnSettings {
         cx: &mut Context<Self>,
     ) -> Div {
         let rows = logins.iter().enumerate().map(|(at, login)| {
-            self.render_login(login, at == 0, space, cx)
-                .into_any_element()
+            // The heading has a line below it, and what went wrong has none.
+            let is_first = at == 0 && self.logins_problem.is_none();
+            self.render_login(login, is_first, space, cx)
         });
         let rows: Vec<_> = rows.collect();
         let card = list_card(
@@ -474,62 +452,31 @@ impl OwnSettings {
         is_first: bool,
         space: Space,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let small = space.is_small();
+    ) -> AnyElement {
         let icon = match login.kind {
             LoginKind::App => Icon::Stage,
             LoginKind::Browser => Icon::Grid,
         };
-        let size = px(if small { 30. } else { 36. });
-        let symbol = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(size)
-            .rounded(px(10.))
-            .bg(theme::SOFT)
-            .child(icon.view(px(18.), theme::ACCENT));
-        let label = SharedString::from(login.label.clone());
         let dates = words::login_dates(
             &date_and_time(login.last_used_at),
             &date_and_time(login.created_at),
         );
-        let about = div()
-            .flex_1()
-            .min_w_0()
-            .child(div().truncate().typed(theme::PART).child(label.clone()))
-            .child(
-                div()
-                    .typed(BELOW)
-                    .text_color(theme::QUIET)
-                    .child(dates.clone()),
-            );
-        let line = row(format!("entry-{}", login.id).into(), is_first, space)
-            .aria_label(format!("{label} {dates}"))
-            .child(symbol)
-            .child(about);
+        let id = SharedString::from(format!("entry-{}", login.id));
+        let label = SharedString::from(login.label.clone());
+        let line = entry(id, is_first, icon, label, vec![dates], space);
         let Some(ender) = self.enders.get(&login.id) else {
-            return line.child(tag("この端末"));
+            return line.child(tag("この端末")).into_any_element();
         };
         let id = login.id.clone();
         let button = Button::new(
             SharedString::from(format!("end-{id}")),
-            words::end_login(&label),
+            words::end_login(&login.label),
             Skin::NORMAL,
         )
         .track_focus(ender)
-        .min_h(px(38.))
-        .px(px(15.))
         .child(words::END)
         .on_click(cx.listener(move |this, _, window, cx| this.end(id.clone(), window, cx)));
-        match small {
-            // Below the words, and as far from the left as they are.
-            true => line
-                .flex_wrap()
-                .child(div().flex().w_full().pl(size + px(6.)).child(button)),
-            false => line.child(button),
-        }
+        end_button(line, button, space)
     }
 
     fn render_question(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -542,6 +489,7 @@ impl OwnSettings {
             cancel: "end-others-cancel",
             busy: question.busy,
             problem: question.problem.clone(),
+            password: None,
             opened: &question.opened,
         };
         let shown = shown.render(
@@ -560,8 +508,8 @@ impl NewPassword {
         let secrets = shared.outside.secrets;
         let card = theme::blend(theme::FORM, theme::BG, theme::FORM.a);
         let mut field = |id, label| PasswordField::new(id, label, secrets, card, window, cx);
-        let current = field("current-password", "現在のパスワード")?;
-        let new = field("new-password", "新しいパスワード")?;
+        let current = field("current-password", words::CURRENT_PASSWORD)?;
+        let new = field("new-password", words::NEW_PASSWORD)?;
         new.update(cx, |new, _| {
             new.hint(words::PASSWORD_HINT);
             new.hint(words::ENDS_OTHERS);
@@ -608,18 +556,8 @@ impl Render for OwnSettings {
             .render("settings-page", account, content, window, cx)
             .track_focus(&self.page.focus)
             .children(self.render_question(window, cx))
+            .children(self.email.dialog())
     }
-}
-
-/// The server counts what was typed, and also what is left when different spellings of a character are made one.
-fn is_too_short(password: &str) -> bool {
-    const SHORTEST: usize = 15;
-    // In one step macOS leaves the marks of narrow kana beside their letters.
-    let in_one_spelling = NSString::from_str(password)
-        .decomposedStringWithCompatibilityMapping()
-        .precomposedStringWithCanonicalMapping();
-    let count = |text: &str| text.chars().count();
-    count(password).min(count(&in_one_spelling.to_string())) < SHORTEST
 }
 
 /// Only as wide as its words.
@@ -637,20 +575,3 @@ const WIDE: Skin = Skin {
     words: Type::new(14., 550., 1.4),
     ..Skin::NORMAL
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_password_is_as_long_as_its_shortest_spelling() {
-        assert!(is_too_short("fourteen chars"));
-        assert!(!is_too_short("fifteen letters"));
-        // Letters of double width are one each, and so is a mark that belongs to the letter before it.
-        assert!(!is_too_short(&"ａ".repeat(15)));
-        assert!(is_too_short(&"ｶﾞ".repeat(14)));
-        assert!(!is_too_short(&"ｶﾞ".repeat(15)));
-        // This one is four letters afterwards, but what was typed counts too.
-        assert!(is_too_short(&"㍿".repeat(14)) && !is_too_short(&"㍿".repeat(15)));
-    }
-}

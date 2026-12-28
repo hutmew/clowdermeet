@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { listPeople, type ApiFailure } from "../../api";
 import type { PeopleToInvite } from "../parts/InvitedPeople";
 
-/** The accounts that somebody can invite. They are asked for once, and only while `wanted`. */
+/** Whom somebody has invited before. They are asked for once, and only while `wanted`. */
 export function usePeople(wanted: boolean, toFailure: (error: unknown) => ApiFailure): PeopleToInvite {
   const [people, setPeople] = useState<PeopleToInvite>({ kind: "loading" });
   const latest = useRef(toFailure);

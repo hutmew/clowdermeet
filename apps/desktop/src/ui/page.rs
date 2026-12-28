@@ -98,6 +98,16 @@ impl Page {
         self.leads(button, Go::Home).into_any_element()
     }
 
+    /// For the right end of the bar on the pages where somebody gets a login by proving their address. It leads back to what
+    /// they wanted, or to the form for as long as nobody is logged in.
+    pub fn way_to_login(&self, cx: &App) -> Button {
+        if self.shared.login.read(cx).is_logged_in() {
+            return self.leads(beside("home", words::GO_HOME, Icon::Left), Go::Home);
+        }
+        let button = beside("to-login", words::account::LOG_IN, Icon::People);
+        self.leads(button, Go::LogIn)
+    }
+
     /// The button leads there.
     pub fn leads(&self, button: Button, go: Go) -> Button {
         let leave = self.go.clone();
@@ -189,7 +199,7 @@ impl Page {
                     .relative()
                     .flex()
                     .flex_col()
-                    .gap(px(if width <= px(1100.) { 18. } else { 22. }))
+                    .gap(form_gap(window))
                     .px(px(padding_x))
                     .py(px(padding_y))
                     .rounded(radius)
@@ -199,6 +209,29 @@ impl Page {
                     .children(parts),
             )
     }
+}
+
+/// Between the parts of a form on a page.
+pub fn form_gap(window: &Window) -> Pixels {
+    match window.viewport_size().width <= px(1100.) {
+        true => px(18.),
+        false => px(22.),
+    }
+}
+
+/// For the right end of the bar on a page where somebody gets a login. The form is the first thing to look at there.
+pub fn beside(id: &'static str, word: &'static str, icon: Icon) -> Button {
+    const BESIDE: Skin = Skin {
+        words: Type::new(13., 400., 1.6),
+        ..Skin::QUIET
+    };
+    Button::new(id, word, BESIDE)
+        .min_h(px(38.))
+        .px(px(12.))
+        // Its words end where the page does, as the name of an account does there.
+        .mr(px(-12.))
+        .icon(icon, icon::SMALL)
+        .child(word)
 }
 
 const SOURCE: Skin = Skin {
@@ -291,9 +324,15 @@ pub fn sentences(text: &str) -> Div {
         let clauses = clauses.map(|clause| {
             let end = clause.ends_with(['、', '。']).then_some(THIN_SPACE);
             let clause: String = clause.chars().chain(end).collect();
-            div().child(SharedString::from(clause))
+            // An address can be longer than a line, and breaks anywhere then.
+            div().max_w_full().child(SharedString::from(clause))
         });
-        div().flex().flex_wrap().justify_center().children(clauses)
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .max_w_full()
+            .children(clauses)
     };
     div()
         .flex()

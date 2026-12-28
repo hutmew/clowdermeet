@@ -1,5 +1,6 @@
 // What breaks during a recording: the media server, the network and the pictures of one person, the video recorder
-// and our own server. And while the app shares its screen, plays a file and saves one. scripts/e2e.sh failure
+// and our own server. And while the app shares its screen, plays a file and saves one. At the end the mail server is
+// away. scripts/e2e.sh failure
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -8,7 +9,8 @@ import type { Cable } from "./lib/cable.ts";
 import { round, say, talkIsRight, videoIsRight } from "./lib/finished.ts";
 import { Line } from "./lib/line.ts";
 import { allAreTold, Files, gather, heardBetween, logins, notices, recordings } from "./lib/meeting.ts";
-import { DesktopPerson, WebPerson } from "./lib/people.ts";
+import { codeIn } from "./lib/mail.ts";
+import { DesktopPerson, newLogin, WebPerson } from "./lib/people.ts";
 import { chordHertz, fullTime } from "./lib/signal.ts";
 import { run, sleep, Stack, until } from "./lib/stack.ts";
 import { shown, watch } from "./lib/video.ts";
@@ -20,6 +22,8 @@ let coHost: WebPerson;
 let desktop: DesktopPerson;
 let link: string;
 let cable: Cable;
+/** Of somebody who registers after the mail server was away. */
+const newcomer = newLogin("newcomer");
 
 /** Prints what each client shows whenever it changes. */
 function follow(since: number) {
@@ -389,5 +393,78 @@ describe("something breaks during a recording", () => {
     await until("the desktop client to be in the room", () => app.shows("leave"));
     await until("the host to hear the visitor", async () => (await host.hears([820]))[820]! > 0.05);
     assert.equal((await host.peopleListed()).length, 5);
+  });
+
+  it("the mail server is away: both clients say so, and it works again without a restart of ours", async () => {
+    const isTold =
+      "サーバーが今メールを送れません。しばらく待ってから、もう一度お試しください。続くときは、サーバーの管理者に連絡してください。";
+    const { mail } = stack;
+    await host.leave();
+    const registrationLink = await host.makeRegistrationLink();
+    const { page } = await WebPerson.open(stack, "参加者E", { hertz: 1200, colour: "yellow" });
+    const [address, code, alert] = [
+      page.getByLabel("メールアドレス"),
+      page.getByLabel("確認コード", { exact: true }),
+      page.getByRole("alert"),
+    ];
+    const send = () => page.getByRole("button", { name: "確認コードを送る", exact: true }).click();
+    await mail.stop();
+
+    // Our server notices it when it cannot pass this mail on. The mail waits, and nobody is told whether there is one.
+    await page.goto("/forgot");
+    await address.fill(logins.相方.email);
+    const waiting = mail.to(logins.相方.email).length + 1;
+    await send();
+    await code.waitFor();
+
+    const forgetful = await page.context().newPage();
+    const isRefused = async (email: string) => {
+      const refusal = forgetful.getByRole("alert").getByText(isTold);
+      await forgetful.goto("/forgot");
+      await forgetful.getByLabel("メールアドレス").fill(email);
+      await forgetful.getByRole("button", { name: "確認コードを送る", exact: true }).click();
+      await refusal.or(forgetful.getByLabel("確認コード", { exact: true })).waitFor();
+      return refusal.isVisible();
+    };
+    // Until it has noticed, it takes what people ask for, from each address once a minute.
+    let asked = 0;
+    await until("our server to notice", () => isRefused(newLogin(`nobody-${++asked}`).email));
+    // It is the same for an address that has an account, and here no mail waits.
+    const mailsBefore = mail.to(logins.司会.email).length;
+    assert.equal(await isRefused(logins.司会.email), true);
+    const app = new DesktopPerson(stack, "参加者F");
+    await app.startRegistering(registrationLink, newcomer.email);
+    await app.waitForWords("register-problem", isTold);
+
+    await mail.start();
+    broke = Date.now();
+    // Our server looks for it at most every ten seconds, and only if somebody wants a mail.
+    await until("the app to go on", async () => {
+      await app.press("register-send");
+      await until("an answer", async () => (await app.shows("code")) || (await app.shows("register-problem")));
+      return app.shows("code");
+    }, 30);
+    say(`a mail goes out again ${round((Date.now() - broke) / 1000)} s after the mail server is back`);
+    await app.fill("code", codeIn(await mail.wait(newcomer.email, 1)));
+    await app.press("code-next");
+    await app.finishRegistering("参加者F", newcomer);
+    await app.waitFor("home-page");
+    await app.quit();
+
+    // The one that has waited comes too, and is still good.
+    await code.fill(codeIn(await mail.wait(logins.相方.email, waiting, 60)));
+    say(`the mail that has waited is there ${round((Date.now() - broke) / 1000)} s after the mail server is back`);
+    await page.getByRole("button", { name: "次へ", exact: true }).click();
+    await page.getByRole("heading", { name: "新しいパスワードを決める" }).waitFor();
+    assert.equal(await alert.count(), 0);
+    assert.equal(mail.to(logins.司会.email).length, mailsBefore, "nothing was kept of what was refused");
+  });
+
+  it("everybody got the mails that they should have, and no other", () => {
+    assert.deepEqual(stack.mail.subjects(), {
+      [logins.司会.email]: ["【clowdermeet】パスワードが変更されました"],
+      [logins.相方.email]: ["【clowdermeet】登録の確認コード", "【clowdermeet】パスワード再設定の確認コード"],
+      [newcomer.email]: ["【clowdermeet】登録の確認コード"],
+    });
   });
 });

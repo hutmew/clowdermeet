@@ -1,15 +1,19 @@
-//! The pages outside of the call, and the way from each to the others.
+//! The pages outside of the call, and the way from each to the others. The ways to an account and to a new password have a
+//! file of their own.
+
+mod aside;
 
 use std::rc::Rc;
 
-use clowdermeet_desktop::api::Failure;
+use clowdermeet_desktop::api::{Failure, Wait};
 use clowdermeet_desktop::backend::{Backend as _, LostCall, MeetingChange};
 use clowdermeet_desktop::call::{CallError, Choices, EndReason, Equipment};
 use clowdermeet_desktop::ui::create::Create;
 use clowdermeet_desktop::ui::outside::Outside;
+use clowdermeet_desktop::ui::words::registering::{start, too_often_without_mail};
 use clowdermeet_desktop::ui::{AppView, Prefill, first_size, home, menu, words};
 use clowdermeet_protocol::{
-    AccountId, CreateRoomRequest, EntryAnswer, ErrorCode, GuestEntry, InvitedAccount,
+    CreateRoomRequest, EntryAnswer, ErrorCode, GuestEntry, InvitedAddress, InvitedId,
     InvitedPerson, ParticipantId, RecordingAccess, RecordingMode, Role, RoomId,
 };
 use futures_util::FutureExt as _;
@@ -19,9 +23,7 @@ use gpui_kit::{
     SharedString, TestAppContext, point, px,
 };
 
-use super::support::fake::{
-    FakeServer, Question, access, link, managed, meeting, person, token_in,
-};
+use super::support::fake::{FakeServer, Question, access, invited, known, link, meeting, token_in};
 use super::support::mac::Mac;
 use super::support::rules::Seat;
 use super::*;
@@ -98,6 +100,8 @@ fn the_app_menu_leads_to_the_source(cx: &mut TestAppContext) {
 fn every_page_leads_to_the_source(cx: &mut TestAppContext) {
     let server = FakeServer::new(Role::Host);
     let (window, mac) = open_home(cx, &server);
+    // It stands at the end of the page.
+    cx.simulate_window_resize(window, size(px(1440.), px(1200.)));
     for way in [
         "home",
         "new-meeting",
@@ -687,7 +691,11 @@ fn a_meeting_is_created_with_everything_that_was_chosen(cx: &mut TestAppContext)
     click(cx, window, "new-meeting");
     // The title that stands there is selected, so typing replaces it.
     type_text(cx, window, "企画会議");
-    for id in ["add-account-b", "add-account-c", "add-account-d"] {
+    for id in [
+        "add-b@example.com",
+        "add-c@example.com",
+        "add-d@example.com",
+    ] {
         click(cx, window, "add-person");
         click(cx, window, id);
     }
@@ -695,11 +703,12 @@ fn a_meeting_is_created_with_everything_that_was_chosen(cx: &mut TestAppContext)
         label(cx, window, "invited-count").as_deref(),
         Some("3 / 100")
     );
-    click(cx, window, "co-host-account-c");
-    click(cx, window, "uninvite-account-b");
+    click(cx, window, "co-host-c@example.com");
+    click(cx, window, "uninvite-b@example.com");
     // Whoever is on the list is not offered again, and whoever is taken off is.
     click(cx, window, "add-person");
-    assert!(is_shown(cx, window, "add-account-b") && !is_shown(cx, window, "add-account-c"));
+    assert!(is_shown(cx, window, "add-b@example.com"));
+    assert!(!is_shown(cx, window, "add-c@example.com"));
     press(cx, window, "escape");
     assert!(is_on(cx, window, "guest-entry-ask"));
     click(cx, window, "guest-entry-closed");
@@ -709,15 +718,18 @@ fn a_meeting_is_created_with_everything_that_was_chosen(cx: &mut TestAppContext)
     assert!(has_focus(cx, window, "create"));
     press(cx, window, "enter");
 
-    let invited = |letter: &str, co_host| InvitedAccount {
-        account_id: AccountId(format!("account-{letter}")),
+    let invited = |email: &str, co_host| InvitedAddress {
+        email: email.into(),
         co_host,
     };
     assert_eq!(
         *server.created.borrow(),
         [CreateRoomRequest {
             title: "企画会議".into(),
-            invited: vec![invited("c", true), invited("d", false)],
+            invited: vec![
+                invited("c@example.com", true),
+                invited("d@example.com", false),
+            ],
             guest_entry: GuestEntry::Closed,
             recording_access: RecordingAccess::Everyone,
         }]
@@ -725,7 +737,7 @@ fn a_meeting_is_created_with_everything_that_was_chosen(cx: &mut TestAppContext)
     assert!(is_shown(cx, window, "meeting-page") && is_shown(cx, window, "created"));
     assert_eq!(label(cx, window, "title").as_deref(), Some("企画会議"));
     assert!(is_on(cx, window, "guest-entry-closed"));
-    assert!(is_on(cx, window, "co-host-account-c"));
+    assert!(is_on(cx, window, "co-host-c"));
     click(cx, window, "home");
     assert!(is_shown(cx, window, "meeting-created-1"));
     // The hint about sending the link was for the moment after creating.
@@ -781,12 +793,15 @@ fn nothing_is_lost_when_creating_does_not_work(cx: &mut TestAppContext) {
     let server = FakeServer::new(Role::Host);
     server.fails(Question::People, Failure::Unreachable);
     let (window, _mac) = open_home(cx, &server);
+    cx.simulate_window_resize(window, size(px(1440.), px(1200.)));
     click(cx, window, "new-meeting");
     assert!(is_shown(cx, window, "people-problem") && !is_shown(cx, window, "add-person"));
+    // Somebody whose address they know can still be invited.
+    assert!(is_shown(cx, window, "invite-email"));
     server.answers_again(Question::People);
     click(cx, window, "people-again");
     click(cx, window, "add-person");
-    click(cx, window, "add-account-b");
+    click(cx, window, "add-b@example.com");
 
     let failures = [
         (
@@ -801,16 +816,21 @@ fn nothing_is_lost_when_creating_does_not_work(cx: &mut TestAppContext) {
             Failure::Refused(ErrorCode::Forbidden),
             "この操作は許可されていません。",
         ),
-        (
-            Failure::Refused(ErrorCode::InvalidRequest),
-            "入力内容を確認してください。",
-        ),
     ];
     for (failure, text) in failures {
         server.fails(Question::Create, failure);
         click(cx, window, "create");
         assert_eq!(label(cx, window, "create-problem").as_deref(), Some(text));
     }
+    // The server does not say which one it is, and only an address can be wrong.
+    let invalid = Failure::Refused(ErrorCode::InvalidRequest);
+    server.fails(Question::Create, invalid);
+    click(cx, window, "create");
+    assert_eq!(
+        label(cx, window, "invite-problem").as_deref(),
+        Some(start::NO_ADDRESS)
+    );
+    assert!(!is_shown(cx, window, "create-problem"));
     server.answers_again(Question::Create);
     click(cx, window, "create");
     let created = server.created.borrow();
@@ -821,34 +841,292 @@ fn nothing_is_lost_when_creating_does_not_work(cx: &mut TestAppContext) {
     assert!(is_shown(cx, window, "meeting-page"));
 }
 
+fn invite(cx: &mut TestAppContext, window: AnyWindowHandle, address: &str) {
+    type_into(cx, window, "invite-email", address);
+    press(cx, window, "enter");
+}
+
+#[gpui_kit::test]
+fn people_are_invited_by_their_address(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    let (window, _mac) = open_home(cx, &server);
+    cx.simulate_window_resize(window, size(px(1440.), px(1400.)));
+    click(cx, window, "new-meeting");
+    assert_eq!(
+        label(cx, window, "invite-about").as_deref(),
+        Some(words::meeting::NO_ACCOUNT_NEEDED)
+    );
+    // Nothing is typed yet, and Return does not make the meeting.
+    click(cx, window, "invite-email");
+    press(cx, window, "enter");
+    click(cx, window, "invite-add");
+    assert!(has_focus(cx, window, "invite-email") && !is_shown(cx, window, "invite-problem"));
+    assert_eq!(server.times(Question::Create), 0);
+
+    invite(cx, window, " New@Example.com ");
+    assert_eq!(
+        label(cx, window, "invited-new@example.com").as_deref(),
+        Some("new@example.com")
+    );
+    // The field is there for the next one.
+    assert_eq!(value(cx, window, "invite-email"), "");
+    assert!(has_focus(cx, window, "invite-email"));
+    // Whoever was invited before has a name.
+    type_text(cx, window, "b@example.com");
+    click(cx, window, "invite-add");
+    assert_eq!(
+        label(cx, window, "invited-b@example.com").as_deref(),
+        Some("参加者B　b@example.com")
+    );
+    for (typed, why) in [
+        ("A@example.com", words::meeting::OWN_ADDRESS),
+        ("NEW@example.com", words::meeting::INVITED_ALREADY),
+        ("d@", start::NO_ADDRESS),
+    ] {
+        invite(cx, window, typed);
+        assert_eq!(label(cx, window, "invite-problem").as_deref(), Some(why));
+        assert_eq!(value(cx, window, "invite-email"), typed);
+        // It was about another one.
+        type_text(cx, window, "x");
+        assert!(!is_shown(cx, window, "invite-problem"));
+    }
+    invite(cx, window, "new@example.com");
+    click(cx, window, "uninvite-b@example.com");
+    assert!(!is_shown(cx, window, "invite-problem"));
+    // Somebody from before can have an address that no mail reaches.
+    invite(cx, window, "参加者@example.com");
+    assert!(!is_shown(cx, window, "invite-problem"));
+    assert_eq!(value(cx, window, "invite-email"), "");
+    assert_eq!(
+        label(cx, window, "invited-count").as_deref(),
+        Some("2 / 100")
+    );
+}
+
+/// Otherwise there would be a meeting without somebody who was typed, and nothing would say so.
+#[gpui_kit::test]
+fn an_address_that_is_still_in_the_field_is_invited(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    let (window, _mac) = open_home(cx, &server);
+    cx.simulate_window_resize(window, size(px(1440.), px(1400.)));
+    click(cx, window, "new-meeting");
+    type_into(cx, window, "invite-email", "new@");
+    click(cx, window, "create");
+    assert_eq!(server.times(Question::Create), 0);
+    assert_eq!(
+        label(cx, window, "invite-problem").as_deref(),
+        Some(start::NO_ADDRESS)
+    );
+    assert!(has_focus(cx, window, "invite-email"));
+    type_into(cx, window, "invite-email", "new@example.com");
+    click(cx, window, "create");
+    let created = server.created.borrow();
+    assert_eq!(created.len(), 1);
+    let expected = InvitedAddress {
+        email: "new@example.com".into(),
+        co_host: false,
+    };
+    assert_eq!(created[0].invited, [expected]);
+}
+
+#[gpui_kit::test]
+fn without_mail_only_accounts_can_be_invited(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    server.sends_mail.set(false);
+    let (window, _mac) = open_home(cx, &server);
+    cx.simulate_window_resize(window, size(px(1440.), px(1400.)));
+    click(cx, window, "new-meeting");
+    assert_eq!(
+        label(cx, window, "invite-about").as_deref(),
+        Some(words::meeting::ONLY_ACCOUNTS)
+    );
+    type_into(cx, window, "invite-email", "new@example.com");
+    click(cx, window, "create");
+    let unknown = words::meeting::unknown_person("new@example.com");
+    assert_eq!(label(cx, window, "invite-problem"), Some(unknown));
+    assert!(!is_shown(cx, window, "create-problem") && !is_shown(cx, window, "meeting-page"));
+    assert!(has_focus(cx, window, "invite-email"));
+    // It is on the list, and the meeting can be made without it.
+    click(cx, window, "uninvite-new@example.com");
+    assert!(!is_shown(cx, window, "invite-problem"));
+    click(cx, window, "create");
+    assert!(is_shown(cx, window, "meeting-page"));
+}
+
+#[gpui_kit::test]
+fn a_refused_address_goes_back_into_the_field(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    server.set_guest_entry(GuestEntry::Ask);
+    let (window, _mac) = open_home(cx, &server);
+    cx.simulate_window_resize(window, size(px(1440.), px(1400.)));
+    click(cx, window, "settings-room");
+    invite(cx, window, "new@example.com");
+    let invited_now = || {
+        let meetings = server.meetings.borrow();
+        let control = meetings[0].control.as_ref().unwrap();
+        let emails = control.invited.iter().map(|one| one.email.clone().unwrap());
+        emails.collect::<Vec<_>>()
+    };
+    assert_eq!(invited_now(), ["new@example.com"]);
+    assert_eq!(
+        label(cx, window, "invited-count").as_deref(),
+        Some("1 / 100")
+    );
+
+    server.sends_mail.set(false);
+    server.holds_back(Question::Change);
+    invite(cx, window, "Other@example.com");
+    // What was changed since then has nothing to do with it.
+    click(cx, window, "guest-entry-closed");
+    assert_eq!(
+        label(cx, window, "invited-count").as_deref(),
+        Some("2 / 100")
+    );
+    server.lets_go();
+    let unknown = words::meeting::unknown_person("other@example.com");
+    assert_eq!(label(cx, window, "invite-problem"), Some(unknown));
+    server.lets_go();
+    assert_eq!(value(cx, window, "invite-email"), "Other@example.com");
+    assert_eq!(
+        label(cx, window, "invited-count").as_deref(),
+        Some("1 / 100")
+    );
+    assert!(is_on(cx, window, "guest-entry-closed") && !is_shown(cx, window, "change-problem"));
+    assert_eq!(server.guest_entry(), GuestEntry::Closed);
+    assert_eq!(invited_now(), ["new@example.com"]);
+
+    // Something else is wrong now, and that is said where all of it is said.
+    type_into(cx, window, "invite-email", "b@example.com");
+    server.fails(Question::Change, Failure::Unreachable);
+    press(cx, window, "enter");
+    assert!(is_shown(cx, window, "change-problem") && !is_shown(cx, window, "invite-problem"));
+    assert_eq!(value(cx, window, "invite-email"), "b@example.com");
+    // Whoever was chosen from the list was not typed.
+    type_into(cx, window, "invite-email", " ");
+    let wait_seconds = 50;
+    server.fails(Question::Change, Failure::TooOften { wait_seconds });
+    click(cx, window, "add-person");
+    click(cx, window, "add-b@example.com");
+    assert_eq!(
+        label(cx, window, "invite-problem").as_deref(),
+        Some(too_often_without_mail(Wait::Minute))
+    );
+    assert_eq!(value(cx, window, "invite-email"), " ");
+}
+
+/// The server knows nobody by the address that stands in place of an id until it has given one.
+#[gpui_kit::test]
+fn what_was_changed_about_a_refused_person_goes_nowhere(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    server.sends_mail.set(false);
+    let (window, _mac) = open_home(cx, &server);
+    cx.simulate_window_resize(window, size(px(1440.), px(1400.)));
+    click(cx, window, "settings-room");
+    for change in ["co-host-new@example.com", "uninvite-new@example.com"] {
+        server.holds_back(Question::Change);
+        let before = server.times(Question::Change);
+        invite(cx, window, "new@example.com");
+        click(cx, window, change);
+        click(cx, window, "guest-entry-closed");
+        server.lets_go();
+        let unknown = words::meeting::unknown_person("new@example.com");
+        assert_eq!(label(cx, window, "invite-problem"), Some(unknown));
+        assert!(!is_shown(cx, window, "change-problem"), "{change}");
+        assert!(is_on(cx, window, "guest-entry-closed"));
+        assert_eq!(server.times(Question::Change), before + 2, "{change}");
+        click(cx, window, "guest-entry-open");
+    }
+}
+
+/// Somebody else may have the address that was typed for them.
+#[gpui_kit::test]
+fn whoever_has_changed_their_address_stays_on_the_list(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    let moved = |letter: &str, display_name| InvitedPerson {
+        id: InvitedId(format!("moved-{letter}")),
+        email: None,
+        display_name,
+        co_host: false,
+    };
+    let control = |server: &FakeServer, invited| {
+        let mut meetings = server.meetings.borrow_mut();
+        meetings[0].control.as_mut().unwrap().invited = invited;
+    };
+    let people = vec![moved("c", Some("参加者C".into())), moved("d", None)];
+    control(&server, people);
+    let (window, _mac) = open_home(cx, &server);
+    click(cx, window, "settings-room");
+    assert_eq!(
+        label(cx, window, "invited-moved-c").as_deref(),
+        Some("参加者C　今は別のメールアドレスを使っています")
+    );
+    assert_eq!(
+        label(cx, window, "invited-moved-d").as_deref(),
+        Some(words::meeting::MOVED_PERSON)
+    );
+    assert_eq!(
+        label(cx, window, "uninvite-moved-d").as_deref(),
+        Some("メールアドレスを変更した人を外す")
+    );
+    // Their old address is free for somebody else.
+    invite(cx, window, "c@example.com");
+    assert!(!is_shown(cx, window, "invite-problem"));
+    assert_eq!(
+        label(cx, window, "invited-count").as_deref(),
+        Some("3 / 100")
+    );
+    click(cx, window, "uninvite-moved-d");
+    assert!(!is_shown(cx, window, "invited-moved-d"));
+}
+
+/// Whatever had the keyboard is gone.
+#[gpui_kit::test]
+fn the_keyboard_goes_on_where_people_are_added(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Host);
+    server.known.replace(vec![known("b")]);
+    let (window, _mac) = open_home(cx, &server);
+    cx.simulate_window_resize(window, size(px(1440.), px(1400.)));
+    click(cx, window, "new-meeting");
+    click(cx, window, "add-person");
+    click(cx, window, "add-b@example.com");
+    assert!(!is_shown(cx, window, "add-person") && has_focus(cx, window, "invite-email"));
+    type_text(cx, window, "new@example.com");
+    press(cx, window, "enter");
+    click(cx, window, "uninvite-new@example.com");
+    assert!(has_focus(cx, window, "invite-email"));
+    click(cx, window, "uninvite-b@example.com");
+    assert!(has_focus(cx, window, "add-person"));
+}
+
 #[gpui_kit::test]
 fn nobody_can_be_invited_beyond_the_most(cx: &mut TestAppContext) {
     let server = FakeServer::new(Role::Host);
-    let everybody = (0..101).map(|at| person(&format!("f-{at}")));
-    *server.others.borrow_mut() = everybody.clone().map(managed).collect();
-    let invited = everybody.take(100).enumerate().map(|(at, person)| {
-        let co_host = at < 10;
-        InvitedPerson { person, co_host }
-    });
+    let everybody = (0..101).map(|at| format!("f-{at}"));
+    *server.known.borrow_mut() = everybody.clone().map(|letter| known(&letter)).collect();
+    let everybody = everybody.take(100).enumerate();
+    let everybody = everybody.map(|(at, letter)| invited(&letter, at < 10));
     let control = server.meetings.borrow_mut()[0]
         .control
         .as_mut()
         .map(|control| {
-            control.invited = invited.collect();
+            control.invited = everybody.collect();
         });
     assert!(control.is_some());
     let (window, _mac) = open_home(cx, &server);
     click(cx, window, "settings-room");
     assert!(is_shown(cx, window, "invited-full") && is_shown(cx, window, "co-hosts-full"));
+    assert!(!is_shown(cx, window, "invite-email") && !is_shown(cx, window, "add-person"));
     // Another mark would be one too many. Those that are there can be taken away.
-    click(cx, window, "co-host-account-f-0");
+    click(cx, window, "co-host-f-0");
     assert!(!is_shown(cx, window, "co-hosts-full"));
-    click(cx, window, "uninvite-account-f-1");
+    click(cx, window, "uninvite-f-1");
     assert!(!is_shown(cx, window, "invited-full"));
     assert_eq!(
         label(cx, window, "invited-count").as_deref(),
         Some("99 / 100")
     );
+    invite(cx, window, "new@example.com");
+    assert!(is_shown(cx, window, "invited-full") && !is_shown(cx, window, "invite-email"));
 }
 
 #[gpui_kit::test]
@@ -859,20 +1137,22 @@ fn the_host_changes_the_meeting_on_its_page(cx: &mut TestAppContext) {
     click(cx, window, "guest-entry-closed");
     assert!(is_on(cx, window, "guest-entry-closed"));
     click(cx, window, "add-person");
-    click(cx, window, "add-account-b");
-    click(cx, window, "co-host-account-b");
-    click(cx, window, "uninvite-account-b");
+    click(cx, window, "add-b@example.com");
+    click(cx, window, "co-host-b");
+    click(cx, window, "uninvite-b");
     click(cx, window, "recording-access-everyone");
-    let account = AccountId("account-b".into());
-    let invite = |co_host| MeetingChange::Invite {
-        account: account.clone(),
-        co_host,
-    };
+    let id = InvitedId("b".into());
     let expected = [
         MeetingChange::GuestEntry(GuestEntry::Closed),
-        invite(false),
-        invite(true),
-        MeetingChange::Uninvite(account.clone()),
+        MeetingChange::Invite {
+            email: "b@example.com".into(),
+            co_host: false,
+        },
+        MeetingChange::CoHost {
+            id: id.clone(),
+            co_host: true,
+        },
+        MeetingChange::Uninvite(id),
         MeetingChange::RecordingAccess(RecordingAccess::Everyone),
     ];
     let room = RoomId("room".into());
@@ -913,17 +1193,36 @@ fn a_co_host_changes_only_who_comes_in(cx: &mut TestAppContext) {
         .control
         .as_mut()
         .unwrap()
-        .invited = vec![InvitedPerson {
-        person: person("a"),
-        co_host: true,
-    }];
+        .invited = vec![
+        InvitedPerson {
+            email: None,
+            ..invited("a", true)
+        },
+        // Has never been in a meeting here. The server says that somebody is there, and nothing about them.
+        InvitedPerson {
+            email: None,
+            display_name: None,
+            ..invited("d", false)
+        },
+    ];
     let (window, _mac) = open_home(cx, &server);
     click(cx, window, "settings-room");
-    assert!(is_shown(cx, window, "invited-account-a") && is_shown(cx, window, "new-link"));
+    assert!(is_shown(cx, window, "invited-a") && is_shown(cx, window, "new-link"));
+    assert_eq!(
+        label(cx, window, "invited-a").as_deref(),
+        Some("参加者A　共同ホスト")
+    );
+    assert!(!is_shown(cx, window, "invited-d"));
+    assert_eq!(
+        label(cx, window, "not-yet-here"),
+        Some(words::meeting::not_yet_here(1))
+    );
     for id in [
+        "invite-email",
+        "invite-add",
         "add-person",
-        "co-host-account-a",
-        "uninvite-account-a",
+        "co-host-a",
+        "uninvite-a",
         "recording-access-everyone",
     ] {
         assert!(!is_shown(cx, window, id), "{id}");

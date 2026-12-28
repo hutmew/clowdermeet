@@ -4,15 +4,17 @@ use gpui_kit::base::{Dialog, DialogPopup};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, FocusHandle, Role, ScrollHandle, SharedString, TestSupportExt as _, Window,
-    div, px,
+    AnyElement, App, Entity, FocusHandle, Role, ScrollHandle, SharedString, TestSupportExt as _,
+    Window, div, px,
 };
 
 use super::button::{Button, Skin};
 use super::icon::{self, Icon};
 use super::parts::{Tone, notice};
+use super::secret::{PasswordField, Secrets};
 use super::space::Space;
 use super::theme::{self, Type, Typed as _};
+use super::words::account::own::CURRENT_PASSWORD;
 
 /// What there is of a dialog while it is open. It takes the keyboard when it opens.
 pub struct Opened {
@@ -59,10 +61,13 @@ pub struct Sheet {
     pub content: AnyElement,
     /// Its buttons.
     pub foot: Option<AnyElement>,
+    /// Not after a click beside it, where a slip of the hand would lose something. The keyboard and the button in its
+    /// corner close it as always.
+    pub stays_open: bool,
 }
 
 impl Sheet {
-    /// `close` runs after Escape, after a click beside it, and after the button in its corner.
+    /// `close` runs after Escape, after a click beside it unless it stays open, and after the button in its corner.
     pub fn render(
         self,
         opened: &Opened,
@@ -75,6 +80,7 @@ impl Sheet {
             title,
             content,
             foot,
+            stays_open,
         } = self;
         let space = Space::of(window, cx);
         let padding = px(if space.is_small() { 18. } else { 23. });
@@ -152,6 +158,7 @@ impl Sheet {
         Dialog::new(cx)
             .open(true)
             .focus_handle(opened.focus.clone())
+            .close_on_backdrop_press(!stays_open)
             .accessibility_label(title)
             .backdrop(div().absolute().inset_0().bg(theme::VEIL))
             .popup(DialogPopup::new().child(paper))
@@ -161,7 +168,7 @@ impl Sheet {
     }
 }
 
-/// Asks before something that takes something away from somebody.
+/// Asks before something that takes something away from somebody, or lets them do much.
 pub struct Question<'a> {
     pub id: &'static str,
     pub title: SharedString,
@@ -172,7 +179,19 @@ pub struct Question<'a> {
     pub busy: bool,
     /// Why it did not work.
     pub problem: Option<SharedString>,
+    /// From `present_password`. It stands below the text, and whoever asks listens to it.
+    pub password: Option<Entity<PasswordField>>,
     pub opened: &'a Opened,
+}
+
+/// For a question that not everybody at this computer may answer. None if no password is typed into the app.
+pub fn present_password(
+    secrets: Secrets,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<PasswordField>> {
+    let id = "question-password";
+    PasswordField::new(id, CURRENT_PASSWORD, secrets, theme::PAPER, window, cx)
 }
 
 impl Question<'_> {
@@ -200,12 +219,16 @@ impl Question<'_> {
                     .child("やめる")
                     .on_click(move |_, window, cx| cancel(window, cx)),
             );
-        let content = said().child(content).children(self.problem.map(problem_in));
+        let content = said()
+            .child(content)
+            .children(self.password)
+            .children(self.problem.map(problem_in));
         let sheet = Sheet {
             id: self.id,
             title: self.title,
             content: content.into_any_element(),
             foot: Some(foot.into_any_element()),
+            stays_open: false,
         };
         sheet.render(self.opened, close, window, cx)
     }

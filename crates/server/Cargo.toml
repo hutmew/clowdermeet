@@ -17,6 +17,9 @@ async-trait = "0.1"
 axum.workspace = true
 dotenvy.workspace = true
 futures-util.workspace = true
+ipnet = "2"
+# aws-lc-rs and not ring, whose provider is deprecated in rustls. The certificates to trust are those of the system.
+lettre = { version = "0.11.26", default-features = false, features = ["aws-lc-rs", "builder", "rustls-native-certs", "smtp-transport", "tokio1-rustls"] }
 livekit-api.workspace = true
 livekit-protocol.workspace = true
 rand.workspace = true
@@ -37,6 +40,9 @@ base64 = "0.22"
 hound.workspace = true
 # The test against the local LiveKit server joins it as a participant with synthetic media.
 livekit.workspace = true
+# Certificates and TLS for the mail server that the tests start themselves.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 reqwest.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["io-util", "net", "process"] }
+tokio-rustls = { version = "0.26.6", default-features = false }

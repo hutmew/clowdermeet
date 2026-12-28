@@ -53,6 +53,15 @@ id!(
     /// Names a request to come in, for the host and the co-hosts. It is not its secret and gives nothing.
     EntryRequestId
 );
+id!(
+    /// Names an entry in the list of a meeting's invited people. It stays the same when its account changes its
+    /// address.
+    InvitedId
+);
+id!(
+    /// Names a link with which people register, to take it back. It is not its secret and gives nothing.
+    RegistrationLinkId
+);
 
 secret!(
     /// The last part of a meeting's link. With it people come in as guests, or ask to, and it gives no
@@ -88,6 +97,18 @@ secret!(
     PasswordLinkToken
 );
 secret!(
+    /// The part after `#` in the link with which people register.
+    RegistrationLinkToken
+);
+secret!(
+    /// Belongs to the client that has begun to prove an address. With it and the code from the mail they finish.
+    ProofToken
+);
+secret!(
+    /// The code from a mail, as it was typed. Spaces, hyphens and full-width digits do not matter.
+    MailCode
+);
+secret!(
     /// Belongs to whoever asks to come in. With it they learn the answer, take the request back, and join once.
     /// It works only together with the link of the meeting.
     RequestToken
@@ -112,6 +133,12 @@ impl Drop for Password {
     }
 }
 
+/// Whether the server could have made it: this many hex digits in lower case.
+fn is_hex(token: &str, length: usize) -> bool {
+    let is_digit = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    token.len() == length && token.bytes().all(is_digit)
+}
+
 impl InviteToken {
     /// Accepts what people paste: a whole invite link or only the token. Everything that cannot be a token is
     /// `None`. The server makes them of 64 hex digits in lower case, and meetings from before there were
@@ -119,9 +146,37 @@ impl InviteToken {
     pub fn from_link(link: &str) -> Option<Self> {
         let path = link.trim().split(['?', '#']).next()?;
         let token = path.trim_end_matches('/').rsplit('/').next()?;
-        let is_digit = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
-        let is_token = matches!(token.len(), 32 | 64) && token.bytes().all(is_digit);
+        let is_token = is_hex(token, 32) || is_hex(token, 64);
         is_token.then(|| Self(token.to_owned()))
+    }
+}
+
+impl RegistrationLinkToken {
+    /// Accepts only a whole link, `{WEB_ORIGIN}/register#{token}`. A token alone could be one of something else,
+    /// such as a meeting.
+    pub fn from_link(link: &str) -> Option<Self> {
+        let (_, token) = link.trim().split_once("/register#")?;
+        is_hex(token, 64).then(|| Self(token.to_owned()))
+    }
+}
+
+impl MailCode {
+    /// The form in which codes are compared: full-width digits as plain ones, and without spaces and hyphens,
+    /// also those that a Japanese keyboard types in their place.
+    pub fn digits(&self) -> String {
+        let is_between = |c: &char| {
+            let is_hyphen = matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FF0D}');
+            c.is_whitespace() || is_hyphen || matches!(c, 'ー' | 'ｰ')
+        };
+        let plain = |c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            c => c,
+        };
+        self.0
+            .chars()
+            .filter(|c| !is_between(c))
+            .map(plain)
+            .collect()
     }
 }
 

@@ -5,11 +5,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
+use clowdermeet_server::mail::smtp::Smtp;
+use clowdermeet_server::mail::{self, MailSettings, Mailer, mail_test};
 use clowdermeet_server::media::backends::Recorder;
 use clowdermeet_server::media::egress::Egress;
 use clowdermeet_server::media::livekit::LiveKit;
-use clowdermeet_server::{App, Config, Store, Timing, admin_link, serve, web_origin};
+use clowdermeet_server::{
+    App, Config, Store, Timing, admin_link, password_link, serve, set_address, trusted_proxies,
+    web_origin,
+};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
@@ -23,17 +28,34 @@ const LAST_BREATH: Duration = Duration::from_secs(5);
 const LOG: &str = "info,sqlx::postgres::notice=warn";
 const AGAIN: Duration = Duration::from_millis(100);
 const HELP: &str = "\
-usage: clowdermeet-server [admin-link ADDRESS]
+usage: clowdermeet-server [COMMAND]
 
-Without arguments it runs the server.
+Without a command it runs the server. The commands also work while it runs.
 
-admin-link prints a link that sets the password of the account with this mail address. If there is no such
-account, it makes one. If there is, its password and its logins stop working at once.
-Every account made with it is an administrator, and one that was there before becomes one.
-An administrator makes all other accounts on the page /accounts (アカウント管理).";
+admin-link ADDRESS
+    Prints a link that sets the password of the account with this mail address. If there is no such account, it
+    makes one. If there is, its password and its logins stop working at once, and it is started again if it was
+    stopped. The account is an administrator from then on. This is how the first person gets in. An administrator
+    makes links for registering for everybody else, on the page /accounts (アカウント管理).
+
+password-link ADDRESS
+    Prints such a link for an account that is there, for somebody who has forgotten the password and cannot get a
+    mail. Its password and its logins stop working at once. It makes no account and nobody an administrator.
+
+set-address PRESENT NEW
+    Gives the account with the mail address PRESENT the address NEW. Its password and its logins stop working at
+    once. For somebody who has lost the mailbox, or whose address somebody else has changed.
+
+mail-test ADDRESS
+    Sends one mail with the settings MAIL_... and prints what the mail server has said.";
 
 fn var(name: &str) -> anyhow::Result<String> {
     env::var(name).with_context(|| format!("{name} is not set, run scripts/setup-env.sh"))
+}
+
+/// For what the server can do without. In .env it is there and empty then.
+fn optional(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
 #[tokio::main]
@@ -42,8 +64,7 @@ async fn main() -> anyhow::Result<()> {
     let dotenv = match dotenvy::dotenv() {
         Ok(path) => Some(path),
         Err(error) if error.not_found() => None,
-        // The error has the line in it, which may be a secret.
-        Err(_) => bail!(".env has a line that is not NAME=value"),
+        Err(error) => return Err(cannot_read(error)),
     };
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| LOG.into()))
@@ -55,8 +76,25 @@ async fn main() -> anyhow::Result<()> {
     match arguments[..] {
         [] => {}
         ["admin-link", address] => return print_admin_link(address).await,
+        ["password-link", address] => return print_password_link(address).await,
+        ["set-address", present, new] => return change_address(present, new).await,
+        ["mail-test", address] => return test_mail(address).await,
         _ => bail!(HELP),
     }
+
+    // Before anything is locked or opened, so that a wrong setting stops nothing that runs.
+    let web_origin = exact_web_origin()?;
+    let mail = MailSettings::read(optional)?;
+    let mailer = match &mail {
+        Some(settings) => Some(Arc::new(Smtp::new(settings, &web_origin)?) as Arc<dyn Mailer>),
+        None => {
+            tracing::info!("this server sends no mail, because MAIL_HOST is not set");
+            None
+        }
+    };
+    let contact = mail::contact(optional("CONTACT"))?;
+    let proxies = optional("TRUSTED_PROXIES").unwrap_or_default();
+    let trusted_proxies = trusted_proxies(&web_origin, &proxies)?;
 
     // Relative folders are relative to the folder of .env, wherever this is run from.
     let root = dotenv.as_deref().and_then(Path::parent);
@@ -79,7 +117,6 @@ async fn main() -> anyhow::Result<()> {
         &var("EGRESS_RECORDINGS_DIR")?,
         &var("EGRESS_PAGE_URL")?,
     );
-    let web_origin = exact_web_origin()?;
     let store = open_store().await?;
     let _claim = store
         .claim()
@@ -97,6 +134,9 @@ async fn main() -> anyhow::Result<()> {
         web_dir: root.join(var("WEB_DIR")?),
         login_ttl: LOGIN_TTL,
         session_ttl: SESSION_TTL,
+        mail,
+        trusted_proxies,
+        contact,
         timing: Timing::default(),
     };
     let app = App::new(
@@ -105,6 +145,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(livekit),
         Arc::new(Recorder),
         Arc::new(egress),
+        mailer,
     );
 
     let address = var("SERVER_ADDR")?;
@@ -122,6 +163,36 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     (serve(app, listener, shutdown).await).context("cannot look for unfinished recordings")
+}
+
+/// Says which line of `.env` it is, and nothing of what stands there, because that may be a secret. The error has it.
+fn cannot_read(error: dotenvy::Error) -> anyhow::Error {
+    let dotenvy::Error::LineParse(..) = error else {
+        return anyhow!("cannot read .env: {error}");
+    };
+    // The same file that was found before: the nearest one.
+    let folder = env::current_dir().unwrap_or_default();
+    let mut files = folder.ancestors().map(|folder| folder.join(".env"));
+    let text = files.find(|file| file.is_file()).map(fs::read_to_string);
+    let line = match text {
+        Some(Ok(text)) => format!("line {}", first_wrong_line(&text)),
+        _ => "a line".to_owned(),
+    };
+    anyhow!(
+        "{line} of .env is not NAME=value. A value with a space, a quote or a # in it stands between single quotes"
+    )
+}
+
+/// Where the text stops being variables. A value can go over several lines, so that is the line after the longest
+/// beginning that can be read.
+fn first_wrong_line(text: &str) -> usize {
+    let text = text.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let can_be_read = |count: &usize| {
+        let beginning = lines[..*count].concat();
+        dotenvy::from_read_iter(beginning.as_bytes()).all(|variable| variable.is_ok())
+    };
+    (0..lines.len()).rfind(can_be_read).unwrap_or_default() + 1
 }
 
 /// Waits until no other server uses the folder. Others are kept out until the answer is dropped.
@@ -145,10 +216,39 @@ async fn open_store() -> anyhow::Result<Store> {
     store.context("cannot use the database")
 }
 
-/// Also works while the server runs. Only the address goes to stdout.
+fn has_mail() -> bool {
+    optional("MAIL_HOST").is_some()
+}
+
+/// Only the address of the page goes to stdout.
 async fn print_admin_link(address: &str) -> anyhow::Result<()> {
     let web_origin = exact_web_origin()?;
     let store = open_store().await?;
-    println!("{}", admin_link(&store, &web_origin, address).await?);
+    let link = admin_link(&store, &web_origin, address, has_mail()).await?;
+    println!("{link}");
+    Ok(())
+}
+
+/// Only the address of the page goes to stdout.
+async fn print_password_link(address: &str) -> anyhow::Result<()> {
+    let web_origin = exact_web_origin()?;
+    let store = open_store().await?;
+    println!("{}", password_link(&store, &web_origin, address).await?);
+    Ok(())
+}
+
+async fn change_address(present: &str, new: &str) -> anyhow::Result<()> {
+    let store = open_store().await?;
+    println!("{}", set_address(&store, present, new, has_mail()).await?);
+    Ok(())
+}
+
+/// Needs no database.
+async fn test_mail(address: &str) -> anyhow::Result<()> {
+    let web_origin = exact_web_origin()?;
+    let settings = MailSettings::read(optional)?;
+    let contact = mail::contact(optional("CONTACT"))?;
+    let said = mail_test(settings.as_ref(), &web_origin, contact.as_deref(), address).await?;
+    println!("{said}");
     Ok(())
 }

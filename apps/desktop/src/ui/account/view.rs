@@ -8,7 +8,7 @@ use gpui_kit::{AnyElement, App, Div, Role, SharedString, TestSupportExt as _, Wi
 use crate::api::Failure;
 use crate::ui::Go;
 use crate::ui::button::{Button, Skin};
-use crate::ui::icon::Icon;
+use crate::ui::icon::{self, Icon};
 use crate::ui::page::OnGo;
 use crate::ui::parts::avatar;
 use crate::ui::popup::{Choice, menu};
@@ -58,6 +58,16 @@ pub fn small(id: &'static str, name: &'static str) -> Button {
     Button::new(id, name, Skin::NORMAL)
         .min_h(px(38.))
         .px(px(15.))
+        .child(name)
+}
+
+/// Below a form, for whoever does not get on with it. `icon` stands there if it leads out of the app.
+pub fn way(id: &'static str, name: &'static str, icon: Option<Icon>) -> Button {
+    Button::new(id, name, Skin::PLAIN)
+        .self_start()
+        .min_h(px(32.))
+        .py(px(8.))
+        .when_some(icon, |button, icon| button.icon(icon, icon::SMALL))
         .child(name)
 }
 

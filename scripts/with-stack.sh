@@ -9,8 +9,9 @@
 #   scripts/with-stack.sh --server pnpm --filter @clowdermeet/web e2e
 #
 # The command finds the copy in the variables of .env.example. With --server our own server runs too, with
-# the built web client. Its address is in CLOWDERMEET_SERVER and the path of its program in E2E_SERVER. KEEP=1
-# keeps the recordings and logs, see scripts/e2e.sh.
+# the built web client. Its address is in CLOWDERMEET_SERVER and the path of its program in E2E_SERVER. It sends no
+# mail. A test that wants one that does starts it itself, with the empty database of E2E_DATABASE_FOR_MAIL and a
+# mail server of its own on 127.0.0.1. KEEP=1 keeps the recordings and logs, see scripts/e2e.sh.
 # E2E_PORT=29000 uses the ports from 29000 on, and WEB_E2E_PORT=29500 does so for the web client's tests.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"

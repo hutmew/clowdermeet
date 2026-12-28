@@ -24,6 +24,9 @@
 //! - "In the app": a login of an app, in the header and without a login cookie. The answer has the new login in its
 //!   body, where the scripts of a page could read it.
 //!
+//! Whoever proves an address has a [`ProofToken`], in the body of the routes that take one. It is good for one
+//! purpose, which is registering, a new password or a new address, and counts for nothing on the routes of the others.
+//!
 //! The [`Role`] of a caller in a room is worked out for every request:
 //!
 //! 1. The login works, and its account made the meeting: host.
@@ -47,31 +50,47 @@
 //!
 //! | Route | Who may use it | Request | Answer | Errors |
 //! |---|---|---|---|---|
+//! | `GET /login` | everybody | | [`LoginOptions`] | |
 //! | `POST /login` | everybody | [`LoginRequest`] | [`Account`], sets the login cookie and the browser cookie | 401 `login_failed`, 429 `too_many_attempts`, 400 |
 //! | `POST /logout` | everybody | | 204, removes the login cookie. Also without a login | |
 //! | `GET /account` | logged in | | [`Account`] | 401 L |
-//! | `PUT /account` | logged in | [`UpdateOwnAccountRequest`] | [`Account`] | 401 L, 400, 409 if the name is taken |
+//! | `PUT /account` | logged in | [`UpdateOwnAccountRequest`] | [`Account`] | 401 L, 400 |
+//! | `POST /account/email` | logged in | [`NewEmailRequest`] | 202 [`ProofStarted`], for the new address | 401 L, 400 also without a password for another address than the own, 401 `login_failed`, 429 `too_many_attempts`, 429 `too_often`, 503 `mail_unavailable` |
+//! | `PUT /account/email` | logged in, with the proof of this account | [`FinishNewEmailRequest`] | [`Account`] | 401 L, 400 `code_wrong`, 404, 409 `address_taken`, 410 `code_over` |
 //! | `PUT /account/password` | logged in, in a browser | [`ChangePasswordRequest`] | [`Account`], sets a new login cookie. All other logins end | 401 L, 401 `login_failed`, 400 `weak_password`, 400 for the length, 429 `too_many_attempts` |
 //! | `GET /account/logins` | logged in | | [`LoginList`] | 401 L |
 //! | `DELETE /account/logins/{login_id}` | logged in | | 204 | 401 L, 404 also for the login of another account |
 //! | `DELETE /account/logins` | logged in | | 204, ends all others of the account | 401 L |
 //! | `POST /password-links/read` | who has the link | [`PasswordLinkRequest`] | [`PasswordLinkInfo`] | 404 |
 //! | `POST /password-links/use` | who has the link | [`SetPasswordRequest`] | [`Account`], sets the same two cookies as `POST /login`. All other logins end | 404, 400 `weak_password`, 400 for the length, 429 `too_many_attempts` if the server is busy |
+//! | `POST /registration-links/read` | who has the link | [`RegistrationLinkRequest`] | 204 | 404, 403 `registering_closed` |
+//! | `POST /registrations` | everybody | [`RegistrationRequest`] | 202 [`ProofStarted`] | 400, 403 `registering_closed`, 403 `link_needed`, 403 `address_not_allowed`, 404 for a link that does not work, 429 `too_often`, 503 `mail_unavailable` |
+//! | `POST /registrations/finish` | who has the proof | [`FinishRegistrationRequest`] | [`Account`], sets the same two cookies as `POST /login` | 400, 400 `weak_password`, 403 `registering_closed`, 403 `link_needed` also if the link does not work any more, 403 `address_not_allowed`, 404, 409 `address_taken`, 429 `too_many_attempts` if the server is busy |
+//! | `POST /password-resets` | everybody | [`PasswordResetRequest`] | 202 [`ProofStarted`] | 400, 429 `too_often`, 503 `mail_unavailable` also on a server without mail |
+//! | `POST /password-resets/finish` | who has the proof | [`FinishPasswordResetRequest`] | [`Account`], sets the same two cookies as `POST /login`. All other logins end | 400, 400 `weak_password`, 404, 429 `too_many_attempts` if the server is busy |
+//! | `POST /proofs/code` | who has the proof, for registering or a new password | [`CodeRequest`] | 204, also a second time with the same code | 400 `code_wrong`, 404, 410 `code_over` |
+//! | `POST /proofs/mail` | who has the proof, for all three | [`ProofRequest`] | 204, a new code is on its way | 404, 409 `conflict` if the address is proven already, 429 `too_often`, 503 `mail_unavailable` |
+//! | `GET /registering` | administrator | | [`RegisteringSettings`] | 401 L, 403 |
+//! | `PUT /registering` | administrator | [`RegisteringChange`] | [`RegisteringSettings`] | 401 L, 403, 400, also for `domains` and `anybody` on a server without mail, and for `domains` with an empty list |
+//! | `GET /registration-links` | administrator | | [`RegistrationLinkList`] | 401 L, 403 |
+//! | `POST /registration-links` | administrator | [`NewRegistrationLink`] | [`RegistrationLinkCreated`] | 401 L, 403, 400, 409 if there are [`MAX_REGISTRATION_LINKS`] |
+//! | `DELETE /registration-links/{id}` | administrator | | 204, also if it is gone | 401 L, 403 |
 //! | `GET /accounts` | administrator | | [`AccountList`] | 401 L, 403 |
-//! | `POST /accounts` | administrator | [`CreateAccountRequest`] | [`CreateAccountResponse`] | 401 L, 403, 400, 409 if the address or the name is taken |
-//! | `PUT /accounts/{account_id}` | administrator | [`UpdateAccountRequest`] | [`ManagedAccount`] | 401 L, 403, 400, 404, 409 if the address or the name is taken, and for stopping oneself |
-//! | `POST /accounts/{account_id}/password-link` | administrator | | [`PasswordLink`]. The password of the account and all its logins end | 401 L, 403, 404, 409 if the account is stopped, and for the own account |
+//! | `PUT /accounts/{account_id}` | administrator | [`UpdateAccountRequest`] | [`ManagedAccount`]. Only what is sent is changed | 401 L, 403, 400 also for `is_admin: true` without the password of whoever asks, 401 `login_failed` and 429 `too_many_attempts` for that password, 404, 409 for stopping oneself and for giving the own role away |
 //! | `GET /web-address` | everybody | | [`WebAddress`] | |
 //! | `POST /app-logins` | logged in, in a browser | [`AppLoginRequest`] | [`AppLoginApproval`] | 401 L, 400 |
 //! | `POST /app-logins/token` | who has code and verifier | [`AppLoginTokenRequest`] | [`AppLoginResponse`], no cookie | 404 |
 //! | `POST /app-logins/password` | everybody, but not with a login cookie | [`AppPasswordLoginRequest`] | [`AppLoginResponse`], no cookie | 401 `login_failed`, 429 `too_many_attempts`, 400, 401 L with a login cookie |
+//! | `POST /app-logins/registration` | who has the proof, but not with a login cookie | [`AppFinishRegistrationRequest`] | [`AppLoginResponse`], no cookie | the same as `POST /registrations/finish`, 401 L with a login cookie |
+//! | `POST /app-logins/password-reset` | who has the proof, but not with a login cookie | [`AppFinishPasswordResetRequest`] | [`AppLoginResponse`], no cookie. All other logins end | the same as `POST /password-resets/finish`, 401 L with a login cookie |
 //! | `PUT /app-logins/password` | logged in, in the app | [`AppChangePasswordRequest`] | [`AppLoginResponse`] with a new login, no cookie. All other logins end | 401 L, 401 `login_failed`, 400 `weak_password`, 400 for the length, 429 `too_many_attempts` |
-//! | `GET /people` | logged in | | [`PeopleList`] | 401 L |
+//! | `GET /people` | logged in | | [`PeopleList`], only those whom the asker has invited. On a server without mail only those who have an account | 401 L |
 //! | `GET /rooms` | logged in | `?count=`, 20 without it, at most 500 | [`MeetingList`] | 401 L, 400 |
-//! | `POST /rooms` | logged in | [`CreateRoomRequest`] | [`Meeting`] | 401 L, 400 |
+//! | `POST /rooms` | logged in | [`CreateRoomRequest`] | [`Meeting`] | 401 L, 400. On a server without mail also 404 `address_unknown` with the first address that nobody has, and 429 `too_often`. No meeting is made then |
 //! | `GET /rooms/{room_id}` | host, co-hosts, invited people | | [`Meeting`] | 401 L, 403 |
-//! | `PUT /rooms/{room_id}/invited/{account_id}` | host | [`InvitedSetting`] | [`Meeting`] | 401 L, 403, 400, 409 if the list or the co-hosts are full |
-//! | `DELETE /rooms/{room_id}/invited/{account_id}` | host | | [`Meeting`]. Also if they are not on the list | 401 L, 403 |
+//! | `POST /rooms/{room_id}/invited` | host | [`InvitedAddress`] | [`Meeting`]. An address that is there keeps its mark | 401 L, 403, 400 also for the own address, 409 if the list or the co-hosts are full. On a server without mail also 404 `address_unknown` and 429 `too_often` |
+//! | `PUT /rooms/{room_id}/invited/{invited_id}` | host | [`InvitedSetting`] | [`Meeting`] | 401 L, 403, 400, 404 if it is not on the list, 409 if the co-hosts are full |
+//! | `DELETE /rooms/{room_id}/invited/{invited_id}` | host | | [`Meeting`] | 401 L, 403, 404 if it is not on the list |
 //! | `PUT /rooms/{room_id}/guest-entry` | host, co-hosts | [`GuestEntrySetting`] | [`Meeting`], also if the media server is away. The room hears of it later then | 401 L, 403, 400 |
 //! | `POST /rooms/{room_id}/invite` | host, co-hosts | | [`Meeting`] with a new link. The old one stops at once, and so do the requests to come in and the sessions of all who are not in the call | 401 L, 403, 503 if the media server is away, and nothing was changed |
 //! | `GET /rooms/{room_id}/requests` | host, co-hosts | | [`EntryRequestList`] | 401 L, 403 |
@@ -91,6 +110,23 @@
 //! | `POST /livekit/webhook` | the media server, with its signature | | | 401 `unauthorized` |
 //! | `POST /egress/clock` | the page that Egress records, with its token for the media server | | [`RecordingClock`] | 401 `unauthorized`, 404 if nothing is recorded |
 //!
+//! - Whoever may register with or without a link follows from [`RegisteringSettings`]. The server looks at it when
+//!   somebody starts and again when they finish. It is about registering and nothing else.
+//! - The answer to a start is the same for every address, whether somebody has it or not, and so are the answers to
+//!   codes and to asking for another mail, whatever happens to the account meanwhile. Only the mail differs. A code has
+//!   8 digits, is good for 30 minutes and for five tries, and after it the person has 30 minutes to finish. The fifth
+//!   wrong one gets `code_over` already.
+//! - 404 on a route with a [`ProofToken`] always means that the proof is over: begin again. Any other refusal at the end
+//!   leaves the proof and the link as they were.
+//! - A server without mail needs no code: [`ProofStarted`] says so, and the proof can finish at once. Registering
+//!   always needs a link there, a new address the password. It tells whoever has a link, changes their address or
+//!   invites somebody whether an address has an account, because nothing else can.
+//! - An address counts as proven once a code from a mail to it was right. Only then a new password can go there by
+//!   mail, and only then the account gets the invitations that wait for this address.
+//! - `too_often` always has `wait_seconds`, and `address_unknown` has `email`.
+//! - The two steps that end with a login have two routes each. `POST /registrations/finish` and
+//!   `POST /password-resets/finish` are for browsers and answer with cookies, those below `/app-logins` are for the
+//!   desktop app and have the login in the answer.
 //! - "A login is optional": one that no longer works is treated like none, and never makes joining or asking
 //!   fail.
 //! - The browser cookie marks a browser in which somebody has logged in to an account before, so that wrong
@@ -98,23 +134,40 @@
 //!   [`DeviceMark`] for the same, which it gets with every login and sends in the body. One that the server does not
 //!   know counts as none.
 //! - An account knows the 20 browsers and apps in which somebody has logged in to it last. A new password leaves only
-//!   the one in which it was set, and a link that sets one leaves none, so nobody can guess the new password with marks
-//!   that they got with the old one. The others are known again after their next login.
+//!   the one in which it was set, and making a link that sets one leaves none, so nobody can guess the new password with
+//!   marks that they got with the old one. The others are known again after their next login.
 //! - Whoever logs in while they are logged in gets one login in place of the other: calls and requests to come in
-//!   go over to the new one, and the old one ends. In the app the header says which one that is, on all three
+//!   go over to the new one, and the old one ends. In the app the header says which one that is, on all
 //!   routes that give it a login. A login that never arrived, because the answer with it got lost, goes the same way:
 //!   the server gave it to the same mark, and nobody has used it.
-//! - Making a link for an account that has a password removes that password and ends all logins of the account at
-//!   once. From then on the link is the only way in, for whoever has forgotten the password and for whoever has lost
-//!   the account to somebody else. Clients ask before they do it. Administrators cannot do this to their own
-//!   account: `clowdermeet-server admin-link` is there for that.
+//! - Logging in with a password and logging out end the proofs with which somebody would set a new password for this
+//!   account by mail. So nobody finds one half used at a computer that several people share.
+//! - Stopping an account shuts everybody out of it: its password, its logins, the devices that it knows, its proofs and
+//!   its links end, those for registering that it has made among them, and so does its role as an administrator. None of
+//!   that comes back when it is started again. The ways in are then a new password by mail to a proven address, and the
+//!   command `password-link` on the server. Clients ask before they do it. Nobody can stop themselves or give the own
+//!   role away, so there is always an administrator.
+//! - The links for registering that an account has made end with a new password too, however it was set. Somebody else who
+//!   knew the one before may have made them.
+//! - Nobody can change the name, the address or the password of somebody else. The commands of `clowdermeet-server`
+//!   are there for whoever has lost an account.
 //! - Neither the invite nor a request to come in is worth anything as `Bearer`.
 //! - Titles have 1 to 200 characters, names 1 to 64, passwords 15 to 128, and addresses at most 254. These are
 //!   code points of Unicode, and white space at the ends of titles, names and addresses does not count. The name
 //!   of an account is 400 too if a character in it changes the direction of the text.
-//! - A meeting has up to [`MAX_INVITED`] invited people, up to [`MAX_CO_HOSTS`] of them co-hosts. An id
-//!   that is unknown or the host's own is 400, and in `POST /rooms` so are too many and one that is there
-//!   twice. A stopped account can be on the list and gives nothing while it is stopped.
+//! - An address is the same in every spelling: in capital letters, in full width, with its domain in Japanese letters. The
+//!   answers have it in the one form in which it is stored. Only for the host who has typed it, in [`InvitedPerson`],
+//!   [`KnownPerson`] and with `address_unknown`, a Japanese domain is in its letters. Whoever registers or changes
+//!   their address needs a dot in the domain, or it is 400, and so are the domains in [`RegisteringSettings`].
+//! - Names of accounts do not have to differ. Wherever somebody decides about an account the address stands beside it.
+//! - A meeting has up to [`MAX_INVITED`] invited people, up to [`MAX_CO_HOSTS`] of them co-hosts. What is no address or
+//!   the host's own is 400, and in `POST /rooms` so are too many and one that is there twice. An address that no mail
+//!   reaches is not refused, because somebody from before may have it. A stopped account can be on the list and gives
+//!   nothing while it is stopped.
+//! - Inviting an address means the account that has it now. If nobody has it, it means whoever the same host has invited
+//!   with it before, and otherwise the entry waits until somebody proves the address. The answer never says which it
+//!   was. An entry that still waits is looked at again when its address is invited again. Once it means an account it
+//!   goes on meaning it, also if the account changes its address.
 
 mod account;
 mod entry;
@@ -122,15 +175,16 @@ mod error;
 mod ids;
 mod manifest;
 mod recording;
+mod registering;
 mod room;
 pub mod typescript;
 
 pub use account::{
     Account, AccountList, AppChangePasswordRequest, AppLoginApproval, AppLoginRequest,
     AppLoginResponse, AppLoginTokenRequest, AppPasswordLoginRequest, ChangePasswordRequest,
-    CreateAccountRequest, CreateAccountResponse, LOGIN_HEADER, LoginEntry, LoginKind, LoginList,
-    LoginRequest, ManagedAccount, PasswordLink, PasswordLinkInfo, PasswordLinkRequest, PeopleList,
-    Person, SetPasswordRequest, UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
+    KnownPerson, LOGIN_HEADER, LoginEntry, LoginKind, LoginList, LoginRequest, ManagedAccount,
+    PasswordLinkInfo, PasswordLinkRequest, PeopleList, Person, SetPasswordRequest,
+    UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
 };
 pub use entry::{
     EntryAnswer, EntryDecision, EntryRequest, EntryRequestCreated, EntryRequestForm,
@@ -138,17 +192,26 @@ pub use entry::{
 };
 pub use error::{ApiError, ErrorCode};
 pub use ids::{
-    AccountId, AppLoginCode, AppLoginVerifier, DeviceMark, EntryRequestId, InviteToken,
-    LivekitToken, LoginId, LoginToken, ParticipantId, Password, PasswordLinkToken, RecordingId,
-    RequestToken, RoomId, SessionToken, UnixMillis,
+    AccountId, AppLoginCode, AppLoginVerifier, DeviceMark, EntryRequestId, InviteToken, InvitedId,
+    LivekitToken, LoginId, LoginToken, MailCode, ParticipantId, Password, PasswordLinkToken,
+    ProofToken, RecordingId, RegistrationLinkId, RegistrationLinkToken, RequestToken, RoomId,
+    SessionToken, UnixMillis,
 };
 pub use manifest::{AudioTrack, CompositeVideo, Gap, RecordingManifest};
 pub use recording::{
     FailureReason, RecordedVideo, RecordingClock, RecordingFile, RecordingFileKind, RecordingList,
     RecordingMode, RecordingState, RecordingSummary, StartRecordingRequest,
 };
+pub use registering::{
+    AppFinishPasswordResetRequest, AppFinishRegistrationRequest, CodeRequest,
+    FinishNewEmailRequest, FinishPasswordResetRequest, FinishRegistrationRequest, LoginOptions,
+    MAX_DOMAINS, MAX_REGISTRATION_LINKS, NewEmailRequest, NewRegistrationLink,
+    PasswordResetRequest, ProofRequest, ProofStarted, RegisteringChange, RegisteringOffer,
+    RegisteringSettings, RegistrationLinkCreated, RegistrationLinkEntry, RegistrationLinkList,
+    RegistrationLinkRequest, RegistrationRequest, WhoMayRegister,
+};
 pub use room::{
-    CreateRoomRequest, GuestEntry, GuestEntrySetting, InviteInfo, InvitedAccount, InvitedPerson,
+    CreateRoomRequest, GuestEntry, GuestEntrySetting, InviteInfo, InvitedAddress, InvitedPerson,
     InvitedSetting, JoinRequest, JoinResponse, LinkReplaced, MAX_CO_HOSTS, MAX_INVITED, Meeting,
     MeetingControl, MeetingList, ParticipantAttributes, RecordingAccess, RecordingAccessSetting,
     RemovalRequest, Role, RoomMetadata,

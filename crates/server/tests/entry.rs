@@ -716,9 +716,9 @@ async fn somebody_who_waits_is_invited() {
         entry.account_name.as_ref(),
         Some(&somebody.account.display_name)
     );
-    let path = room.path(&format!("invited/{}", somebody.id()));
-    let mark = Some(json!({"co_host": false}));
-    let _: Meeting = server.ask(Method::PUT, &path, &room.host, mark).await;
+    let email = &somebody.account.email;
+    let answer = server.invite(&room.host, &room.id, email, false).await;
+    assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
     assert_eq!(waiting(&server, &room).await, []);
     assert_eq!(door.check(&somebody, &request).await, LET_IN);
     let arrived = joined(door.join(&somebody, Some(&request)).await);
@@ -741,6 +741,44 @@ async fn somebody_who_waits_is_invited() {
     assert_eq!(door.check(&stranger, &request).await, EntryAnswer::Waiting);
     let entry = waiting(&server, &room).await.remove(0);
     assert_eq!(entry.account_name, Some(stranger.account.display_name));
+}
+
+/// Whoever stands at the door has not been there yet, so the host does not learn who has the address.
+#[tokio::test]
+async fn the_name_beside_an_address_waits_until_they_are_inside() {
+    let server = server().await;
+    let room = server.room().await;
+    let guest = server.join(&room.invite, ()).await;
+    server.set_guest_entry(&room, "ask").await;
+    let door = Door::of(&server, &room);
+    let somebody = server.account().await;
+    // They are invited to another meeting of the same host.
+    let list = json!({"invited": [{"email": somebody.account.email, "co_host": false}]});
+    let other = server.create(room.host.somebody(), list).await;
+    let shown = async || {
+        let meeting = server.meeting(&room.host, &other.room_id).await;
+        let mut list = meeting.control.unwrap().invited;
+        list.remove(0).display_name
+    };
+    door.info(&somebody).await;
+    assert_eq!(why(&door.join(&somebody, None).await), MUST_ASK);
+    let request = door.ask(&somebody, "参加者E").await;
+    assert_eq!(door.check(&somebody, &request).await, EntryAnswer::Waiting);
+    assert_eq!(why(&door.join(&somebody, Some(&request)).await), MUST_ASK);
+    // Nor does somebody come back who was away for too long.
+    let guest = Caller {
+        login: Some(somebody.login.clone()),
+        ..Caller::from(&guest)
+    };
+    server
+        .sql("update participants set seen_at = now() - interval '11 minutes'")
+        .await;
+    assert_eq!(why(&server.rejoin(&guest, &room.id).await), MUST_ASK);
+    assert_eq!(shown().await, None);
+    answer_all(&server, &room, true).await;
+    assert_eq!(shown().await, None);
+    joined(door.join(&somebody, Some(&request)).await);
+    assert_eq!(shown().await, Some(somebody.account.display_name));
 }
 
 #[tokio::test]

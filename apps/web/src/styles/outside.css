@@ -92,6 +92,12 @@
   text-wrap: pretty;
 }
 
+/* Something else, on a line of its own below the text */
+.intro .also {
+  display: block;
+  margin-top: 10px;
+}
+
 .art {
   position: absolute;
   inset: 0;

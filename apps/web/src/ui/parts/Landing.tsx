@@ -1,5 +1,4 @@
-import type { ReactNode } from "react";
-import { useFocusOnMount } from "../hooks";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Icon, type IconName } from "./Icon";
 
 type Props = {
@@ -8,14 +7,19 @@ type Props = {
   title: string;
   text?: ReactNode;
   /** The form, or whatever else has the class `fields`. */
-  children: ReactNode;
+  children?: ReactNode;
 };
 
 /** A title above a form, in front of the lines. */
 export function Landing({ icon, eyebrow, title, text, children }: Props) {
-  const heading = useFocusOnMount<HTMLHeadingElement>();
+  const main = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    // As on every new screen, unless the form has it already. See `useFormFocus`.
+    if (!main.current?.contains(document.activeElement)) heading.current?.focus();
+  }, []);
   return (
-    <main className="landing">
+    <main ref={main} className="landing">
       <section className="intro">
         <Art />
         <div>

@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
@@ -22,9 +23,22 @@ pub struct Failure(ApiError);
 
 impl Failure {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self(ApiError::new(code, message))
+    }
+
+    /// `wait` is how long it takes until it goes on.
+    pub fn too_often(wait: Duration) -> Self {
+        let wait_seconds = wait.as_millis().div_ceil(1000).max(1) as u32;
         Self(ApiError {
-            code,
-            message: message.into(),
+            wait_seconds: Some(wait_seconds),
+            ..ApiError::new(ErrorCode::TooOften, "too often, wait before the next one")
+        })
+    }
+
+    pub fn address_unknown(email: String) -> Self {
+        Self(ApiError {
+            email: Some(email),
+            ..ApiError::new(ErrorCode::AddressUnknown, "no account has this address")
         })
     }
 
@@ -53,18 +67,26 @@ impl Failure {
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         let status = match self.0.code {
-            ErrorCode::InvalidRequest | ErrorCode::WeakPassword => StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest | ErrorCode::WeakPassword | ErrorCode::CodeWrong => {
+                StatusCode::BAD_REQUEST
+            }
             ErrorCode::Unauthorized | ErrorCode::LoginRequired | ErrorCode::LoginFailed => {
                 StatusCode::UNAUTHORIZED
             }
-            ErrorCode::Forbidden | ErrorCode::MustAsk | ErrorCode::EntryClosed => {
-                StatusCode::FORBIDDEN
+            ErrorCode::Forbidden
+            | ErrorCode::MustAsk
+            | ErrorCode::EntryClosed
+            | ErrorCode::RegisteringClosed
+            | ErrorCode::LinkNeeded
+            | ErrorCode::AddressNotAllowed => StatusCode::FORBIDDEN,
+            ErrorCode::NotFound | ErrorCode::AddressUnknown => StatusCode::NOT_FOUND,
+            ErrorCode::Conflict | ErrorCode::WaitingFull | ErrorCode::AddressTaken => {
+                StatusCode::CONFLICT
             }
-            ErrorCode::NotFound => StatusCode::NOT_FOUND,
-            ErrorCode::Conflict | ErrorCode::WaitingFull => StatusCode::CONFLICT,
-            ErrorCode::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::CodeOver => StatusCode::GONE,
+            ErrorCode::TooManyAttempts | ErrorCode::TooOften => StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Unavailable | ErrorCode::MailUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         };
         (status, Json(self.0)).into_response()
     }

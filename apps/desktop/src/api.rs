@@ -9,16 +9,20 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use clowdermeet_protocol::{
-    Account, AccountId, AccountList, ApiError, AppChangePasswordRequest, AppLoginCode,
-    AppLoginResponse, AppLoginTokenRequest, AppLoginVerifier, AppPasswordLoginRequest,
-    CreateAccountRequest, CreateAccountResponse, CreateRoomRequest, DeviceMark, EntryAnswer,
-    EntryDecision, EntryRequest, EntryRequestCreated, EntryRequestForm, EntryRequestList,
-    EntryRequestProof, ErrorCode, GuestEntry, GuestEntrySetting, InviteInfo, InviteToken,
-    InvitedSetting, JoinRequest, JoinResponse, LOGIN_HEADER, LoginEntry, LoginId, LoginList,
-    LoginToken, ManagedAccount, Meeting, MeetingList, Password, PasswordLink, PeopleList, Person,
-    RecordingAccess, RecordingAccessSetting, RecordingList, RecordingMode, RecordingState,
-    RemovalRequest, RequestToken, RoomId, SessionToken, StartRecordingRequest, UnixMillis,
-    UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
+    Account, AccountId, AccountList, ApiError, AppChangePasswordRequest,
+    AppFinishPasswordResetRequest, AppFinishRegistrationRequest, AppLoginCode, AppLoginResponse,
+    AppLoginTokenRequest, AppLoginVerifier, AppPasswordLoginRequest, CodeRequest,
+    CreateRoomRequest, DeviceMark, EntryAnswer, EntryDecision, EntryRequest, EntryRequestCreated,
+    EntryRequestForm, EntryRequestList, EntryRequestProof, ErrorCode, FinishNewEmailRequest,
+    GuestEntry, GuestEntrySetting, InviteInfo, InviteToken, InvitedAddress, InvitedId,
+    InvitedSetting, JoinRequest, JoinResponse, KnownPerson, LOGIN_HEADER, LoginEntry, LoginId,
+    LoginList, LoginOptions, LoginToken, MailCode, ManagedAccount, Meeting, MeetingList,
+    NewEmailRequest, NewRegistrationLink, Password, PasswordResetRequest, PeopleList, ProofRequest,
+    ProofStarted, ProofToken, RecordingAccess, RecordingAccessSetting, RecordingList,
+    RecordingMode, RecordingState, RegisteringChange, RegisteringSettings, RegistrationLinkCreated,
+    RegistrationLinkEntry, RegistrationLinkId, RegistrationLinkList, RegistrationLinkToken,
+    RegistrationRequest, RemovalRequest, RequestToken, RoomId, SessionToken, StartRecordingRequest,
+    UnixMillis, UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
 };
 use reqwest::header::{DATE, HeaderMap, RANGE};
 use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response, Url, redirect};
@@ -40,6 +44,12 @@ const RECORDING_PATIENCE: Duration = Duration::from_secs(150);
 pub enum Failure {
     #[error("{}", refusal(*.0))]
     Refused(ErrorCode),
+    /// Too many mails, or too many starts without one.
+    #[error("{}", mail_too_often(*.wait_seconds))]
+    TooOften { wait_seconds: u32 },
+    /// Nobody here has this address, and the server sends no mail.
+    #[error("{}", crate::ui::words::meeting::unknown_person(.0))]
+    AddressUnknown(String),
     #[error("サーバーに接続できません。サーバーが起動しているか確認して、もう一度お試しください。")]
     Unreachable,
     /// Something answers that is not our server.
@@ -80,11 +90,66 @@ fn refusal(code: ErrorCode) -> &'static str {
             "参加のリクエストが多いため、今は受け付けられません。少し待ってから、もう一度お試しください。"
         }
         ErrorCode::TooManyAttempts => {
-            "ログインの試行が続いたため、今は受け付けていません。1分ほど待ってからお試しください。続くときは管理者に連絡してください。"
+            "ログインの試行が続いたため、今は受け付けていません。1分ほど待ってからお試しください。続くときは、サーバーの管理者に連絡してください。"
         }
-        ErrorCode::Internal => "サーバーでエラーが起きました。もう一度お試しください。",
+        ErrorCode::CodeWrong => {
+            "確認コードが違います。何度か送ったときは、最後に届いたメールのコードを入力してください。"
+        }
+        ErrorCode::CodeOver => {
+            "間違いが続いたため、この確認コードは使えなくなりました。「もう一度送る」で新しいコードを受け取ってください。"
+        }
+        ErrorCode::RegisteringClosed => "このサーバーでは、新しい登録を受け付けていません。",
+        ErrorCode::LinkNeeded => {
+            "登録には登録用リンクが要ります。受け取ったリンクを貼り付けてください。"
+        }
+        ErrorCode::AddressNotAllowed => {
+            "このメールアドレスでは登録できません。登録用リンクを受け取っているときは、そのリンクを貼り付けてください。"
+        }
+        ErrorCode::AddressTaken => {
+            "このメールアドレスのアカウントはもうあります。ログインしてください。"
+        }
+        // It comes with how long to wait: see `Failure::TooOften`.
+        ErrorCode::TooOften => mail_too_often(0),
+        ErrorCode::MailUnavailable => {
+            "サーバーが今メールを送れません。しばらく待ってから、もう一度お試しください。続くときは、サーバーの管理者に連絡してください。"
+        }
+        // The second one comes with the address, see `Failure::AddressUnknown`. Without it the server has made a mistake.
+        ErrorCode::Internal | ErrorCode::AddressUnknown => {
+            "サーバーでエラーが起きました。もう一度お試しください。"
+        }
         ErrorCode::Unavailable => {
             "通話または録画の仕組みが応答していません。少し待ってからもう一度お試しください。"
+        }
+    }
+}
+
+/// On a server that sends mail.
+fn mail_too_often(wait_seconds: u32) -> &'static str {
+    match Wait::of(wait_seconds) {
+        Wait::Minute => {
+            "メールの送信が続いたため、今は送れません。1分ほど待ってから、もう一度お試しください。"
+        }
+        Wait::Hour => {
+            "メールの送信が続いたため、今は送れません。1時間ほど待ってから、もう一度お試しください。"
+        }
+        Wait::Day => "メールの送信が続いたため、今は送れません。明日、もう一度お試しください。",
+    }
+}
+
+/// How long somebody has to wait, as people say it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    Minute,
+    Hour,
+    Day,
+}
+
+impl Wait {
+    pub fn of(seconds: u32) -> Self {
+        match seconds {
+            0..=120 => Self::Minute,
+            121..=7200 => Self::Hour,
+            _ => Self::Day,
         }
     }
 }
@@ -149,6 +214,15 @@ impl Api {
         })
     }
 
+    /// For everything that leads to a login or has a password in it. Refuses before anything is sent if anybody on the
+    /// way could read it.
+    fn need_secrecy(&self) -> Result<(), Failure> {
+        match self.keeps_secrets() {
+            true => Ok(()),
+            false => Err(Failure::NotEncrypted),
+        }
+    }
+
     /// Whoever is logged in now asks with this one. If they have logged out by the time when a question goes out, or
     /// somebody else has logged in, it does not go out.
     pub fn as_of_now(&self) -> Self {
@@ -165,9 +239,7 @@ impl Api {
 
     /// Goes on with the login of the last time. Every request carries it from now on.
     pub fn resume_login(&self, login: &LoginToken) -> Result<(), Failure> {
-        if !self.keeps_secrets() {
-            return Err(Failure::NotEncrypted);
-        }
+        self.need_secrecy()?;
         match self.logins.resume(login) {
             true => Ok(()),
             false => Err(Failure::Refused(ErrorCode::LoginRequired)),
@@ -225,6 +297,78 @@ impl Api {
         .await
     }
 
+    /// What the pages for people without a login have to know about the server.
+    pub async fn login_options(&self) -> Result<LoginOptions, Failure> {
+        self.answer(self.request(Method::GET, &["login"])).await
+    }
+
+    /// The first step of a new account.
+    pub async fn start_registering(
+        &self,
+        email: String,
+        link: Option<RegistrationLinkToken>,
+    ) -> Result<ProofStarted, Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::POST, &["registrations"]);
+        self.answer(request.json(&RegistrationRequest { email, link }))
+            .await
+    }
+
+    /// The first step of a new password for whoever has forgotten theirs.
+    pub async fn start_password_reset(&self, email: String) -> Result<ProofStarted, Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::POST, &["password-resets"]);
+        let mark = self.logins.mark();
+        self.answer(request.json(&PasswordResetRequest { email, mark }))
+            .await
+    }
+
+    pub async fn prove(&self, proof: ProofToken, code: MailCode) -> Result<(), Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::POST, &["proofs", "code"]);
+        self.done(request.json(&CodeRequest { proof, code })).await
+    }
+
+    /// Another mail with a new code. The one before it stops working.
+    pub async fn send_code_again(&self, proof: ProofToken) -> Result<(), Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::POST, &["proofs", "mail"]);
+        let mark = self.logins.mark();
+        self.done(request.json(&ProofRequest { proof, mark })).await
+    }
+
+    /// Makes the account and logs in to it.
+    pub async fn register(
+        &self,
+        proof: ProofToken,
+        display_name: String,
+        password: Password,
+    ) -> Result<Account, Failure> {
+        let request = self.request(Method::POST, &["app-logins", "registration"]);
+        self.change_login(By::Proof, request, |mark| AppFinishRegistrationRequest {
+            proof,
+            display_name,
+            password,
+            mark,
+        })
+        .await
+    }
+
+    /// Sets the password and logs in with it. All other logins of the account end.
+    pub async fn reset_password(
+        &self,
+        proof: ProofToken,
+        password: Password,
+    ) -> Result<Account, Failure> {
+        let request = self.request(Method::POST, &["app-logins", "password-reset"]);
+        self.change_login(By::Proof, request, |mark| AppFinishPasswordResetRequest {
+            proof,
+            password,
+            mark,
+        })
+        .await
+    }
+
     /// All other logins of the account end.
     pub async fn change_password(
         &self,
@@ -248,9 +392,7 @@ impl Api {
         request: RequestBuilder,
         body: impl FnOnce(Option<DeviceMark>) -> Body,
     ) -> Result<Account, Failure> {
-        if !self.keeps_secrets() {
-            return Err(Failure::NotEncrypted);
-        }
+        self.need_secrecy()?;
         let (turn, present) = self.logins.take_turn(&self.asker()).await?;
         if by == By::NewPassword && present.is_none() {
             return Err(Failure::Refused(ErrorCode::LoginRequired));
@@ -301,6 +443,34 @@ impl Api {
             .await
     }
 
+    /// The first step of another address, or of a proof for the present one.
+    pub async fn start_new_email(
+        &self,
+        email: String,
+        current_password: Option<Password>,
+    ) -> Result<ProofStarted, Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::POST, &["account", "email"]);
+        let new_email = NewEmailRequest {
+            email,
+            current_password,
+            mark: self.logins.mark(),
+        };
+        self.answer(request.json(&new_email)).await
+    }
+
+    /// The account has the address from now on.
+    pub async fn finish_new_email(
+        &self,
+        proof: ProofToken,
+        code: Option<MailCode>,
+    ) -> Result<Account, Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::PUT, &["account", "email"]);
+        self.answer(request.json(&FinishNewEmailRequest { proof, code }))
+            .await
+    }
+
     /// Where the account is logged in, the last used first.
     pub async fn logins(&self) -> Result<Vec<LoginEntry>, Failure> {
         let request = self.request(Method::GET, &["account", "logins"]);
@@ -326,27 +496,53 @@ impl Api {
         Ok(accounts)
     }
 
-    pub async fn create_account(
-        &self,
-        account: &CreateAccountRequest,
-    ) -> Result<CreateAccountResponse, Failure> {
-        let request = self.request(Method::POST, &["accounts"]);
-        self.answer(request.json(account)).await
-    }
-
+    /// The mark of the device goes along by itself.
     pub async fn change_account(
         &self,
         id: &AccountId,
-        account: &UpdateAccountRequest,
+        change: UpdateAccountRequest,
     ) -> Result<ManagedAccount, Failure> {
+        self.need_secrecy()?;
         let request = self.request(Method::PUT, &["accounts", &id.0]);
-        self.answer(request.json(account)).await
+        let mark = self.logins.mark();
+        self.answer(request.json(&UpdateAccountRequest { mark, ..change }))
+            .await
     }
 
-    /// Ends the password and all logins of the account.
-    pub async fn password_link(&self, id: &AccountId) -> Result<PasswordLink, Failure> {
-        let request = self.request(Method::POST, &["accounts", &id.0, "password-link"]);
-        self.answer(request).await
+    /// Who may register.
+    pub async fn registering(&self) -> Result<RegisteringSettings, Failure> {
+        self.answer(self.request(Method::GET, &["registering"]))
+            .await
+    }
+
+    pub async fn set_registering(
+        &self,
+        change: &RegisteringChange,
+    ) -> Result<RegisteringSettings, Failure> {
+        let request = self.request(Method::PUT, &["registering"]);
+        self.answer(request.json(change)).await
+    }
+
+    /// Those that work, the newest first.
+    pub async fn registration_links(&self) -> Result<Vec<RegistrationLinkEntry>, Failure> {
+        let request = self.request(Method::GET, &["registration-links"]);
+        let RegistrationLinkList { links } = self.answer(request).await?;
+        Ok(links)
+    }
+
+    /// The server cannot repeat its address.
+    pub async fn make_registration_link(
+        &self,
+        max_uses: u32,
+    ) -> Result<RegistrationLinkCreated, Failure> {
+        let request = self.request(Method::POST, &["registration-links"]);
+        self.answer(request.json(&NewRegistrationLink { max_uses }))
+            .await
+    }
+
+    pub async fn end_registration_link(&self, link: &RegistrationLinkId) -> Result<(), Failure> {
+        let request = self.request(Method::DELETE, &["registration-links", &link.0]);
+        self.done(request).await
     }
 
     /// Those that have been stopped.
@@ -384,7 +580,8 @@ impl Api {
         }
     }
 
-    pub async fn people(&self) -> Result<Vec<Person>, Failure> {
+    /// Whom the account has invited before.
+    pub async fn people(&self) -> Result<Vec<KnownPerson>, Failure> {
         let PeopleList { people } = self.answer(self.request(Method::GET, &["people"])).await?;
         Ok(people)
     }
@@ -406,23 +603,28 @@ impl Api {
             .await
     }
 
-    /// Puts somebody on the list of invited people, or changes their mark.
-    pub async fn invite_account(
+    /// Puts somebody on the list of invited people.
+    pub async fn invite_address(
         &self,
         room: &RoomId,
-        account: &AccountId,
+        address: &InvitedAddress,
+    ) -> Result<Meeting, Failure> {
+        let request = self.request(Method::POST, &["rooms", &room.0, "invited"]);
+        self.answer(request.json(address)).await
+    }
+
+    pub async fn set_co_host(
+        &self,
+        room: &RoomId,
+        invited: &InvitedId,
         co_host: bool,
     ) -> Result<Meeting, Failure> {
-        let request = self.request(Method::PUT, &["rooms", &room.0, "invited", &account.0]);
+        let request = self.request(Method::PUT, &["rooms", &room.0, "invited", &invited.0]);
         self.answer(request.json(&InvitedSetting { co_host })).await
     }
 
-    pub async fn uninvite_account(
-        &self,
-        room: &RoomId,
-        account: &AccountId,
-    ) -> Result<Meeting, Failure> {
-        let parts = ["rooms", &room.0, "invited", &account.0];
+    pub async fn uninvite(&self, room: &RoomId, invited: &InvitedId) -> Result<Meeting, Failure> {
+        let parts = ["rooms", &room.0, "invited", &invited.0];
         self.answer(self.request(Method::DELETE, &parts)).await
     }
 
@@ -685,7 +887,11 @@ async fn ask(request: RequestBuilder) -> Result<Response, Failure> {
     match from_slice::<ApiError>(&body) {
         Ok(error) => {
             tracing::warn!(code = ?error.code, message = error.message, "the server refused");
-            Err(Failure::Refused(error.code))
+            Err(match (error.code, error.wait_seconds, error.email) {
+                (ErrorCode::TooOften, Some(wait_seconds), _) => Failure::TooOften { wait_seconds },
+                (ErrorCode::AddressUnknown, _, Some(email)) => Failure::AddressUnknown(email),
+                (code, ..) => Failure::Refused(code),
+            })
         }
         Err(_) => Err(unreadable()),
     }

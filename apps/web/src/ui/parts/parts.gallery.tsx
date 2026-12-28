@@ -1,12 +1,26 @@
 import { useRef, useState } from "react";
 import { nothing, type GalleryViews } from "../../gallery/gallery";
 import { picture, samples } from "../../gallery/samples";
+import type { WhoMayRegister } from "../../generated/protocol";
+import {
+  accountsText,
+  codeText,
+  passwordText,
+  registeringText,
+  whoMayRegister,
+  whoMayRegisterHint,
+} from "../../logic/messages";
 import { Avatar, Initial } from "./Avatar";
 import { Button } from "./Button";
+import { CodeForm } from "./CodeForm";
 import { Devices } from "./Devices";
 import { Dialog } from "./Dialog";
+import { Landing } from "./Landing";
 import { Menu } from "./Menu";
 import { Orb } from "./Orb";
+import { Outside } from "./Outside";
+import { Question } from "./Question";
+import { Segments } from "./Segments";
 
 const { devices, people } = samples;
 
@@ -25,7 +39,7 @@ const allDevices = (
   />
 );
 
-/** Unlike the views of the screens, these two can be opened and closed. */
+/** Unlike the views of the screens, these parts can be used. */
 function MenuPart() {
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(true);
@@ -77,9 +91,82 @@ function DialogPart() {
   );
 }
 
+/** The step with the code. Another one can be sent only once, and the way back leads to the same step anew. */
+function CodePart() {
+  const [step, setStep] = useState(0);
+  const [code, setCode] = useState("");
+  const [sentAgain, setSentAgain] = useState(false);
+  return (
+    <Outside>
+      <Landing icon="users" eyebrow="アカウント" title={codeText.title} text={codeText.sent("b@example.com")}>
+        <CodeForm
+          key={step}
+          className="fields"
+          code={code}
+          onCode={setCode}
+          busy={false}
+          problem={null}
+          sentAgain={sentAgain}
+          mayAgain={!sentAgain}
+          onAgain={() => setSentAgain(true)}
+          onSend={nothing}
+          confirm={codeText.next}
+          other={{ label: codeText.otherAddress, onSelect: () => setStep(step + 1) }}
+        />
+      </Landing>
+    </Outside>
+  );
+}
+
+/** Every password is a wrong one. */
+function QuestionPart() {
+  const [open, setOpen] = useState(true);
+  const [password, setPassword] = useState("");
+  const [problem, setProblem] = useState<string | null>(null);
+  return (
+    <main style={{ padding: 40 }}>
+      <Button icon="settings" onClick={() => setOpen(true)}>
+        質問を開く
+      </Button>
+      {open && (
+        <Question
+          title={accountsText.makeAdmin}
+          confirm={accountsText.makeAdmin}
+          password={{ email: "a@example.com", value: password, onChange: setPassword }}
+          problem={problem}
+          onConfirm={() => setProblem(passwordText.wrongCurrent)}
+          onCancel={() => setOpen(false)}
+        >
+          <p>{accountsText.makeAdminQuestion(people.B, "b@example.com")}</p>
+        </Question>
+      )}
+    </main>
+  );
+}
+
+/** The longest of them, on a server that cannot send mail, where two of the four cannot be chosen. */
+function SegmentsPart() {
+  const [who, setWho] = useState<WhoMayRegister>("domains");
+  const choices = Object.entries(whoMayRegister).map(([value, label]) => ({ value: value as WhoMayRegister, label }));
+  const parts = { label: registeringText.title, value: who, onChange: setWho, hint: whoMayRegisterHint[who] };
+  const isOff = (value: WhoMayRegister) => value === "domains" || value === "anybody";
+  return (
+    <main className="archive">
+      <h1 className="unseen">選択肢</h1>
+      <div className="fields">
+        <Segments {...parts} choices={choices} />
+        <Segments {...parts} choices={choices.map((one) => ({ ...one, disabled: isOff(one.value) }))} />
+      </div>
+    </main>
+  );
+}
+
 export const views: GalleryViews = {
   "part-menu": { node: <MenuPart />, addition: true },
   "part-dialog": { node: <DialogPart />, addition: true },
+  "part-code": { node: <CodePart />, addition: true },
+  "part-question": { node: <QuestionPart />, addition: true },
+  "part-segments": { node: <SegmentsPart />, addition: true },
   "part-faces": {
     node: (
       <main className="flex" style={{ padding: 40 }}>

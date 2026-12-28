@@ -3,7 +3,7 @@
 //!     cargo run -p clowdermeet-desktop --example views -- DIRECTORY [--size WIDTHxHEIGHT] [--part PART] [NAME...]
 //!
 //! Each view gives `NAME.png` and `NAME.json` with the boxes that were painted, in points. Without names all of them are
-//! drawn, or those of one part: `pages`, `account`, `entry`, `records` or `call`. Each part has a file, and for a new
+//! drawn, or those of one part: `pages`, `register`, `account`, `entry`, `records` or `call`. Each part has a file, and for a new
 //! view that gets a line in its list. The names are those of the web client where it has the same view.
 //!
 //! This file has what all parts share: what a view begins with, and what can happen in it before the picture is taken.
@@ -13,6 +13,7 @@ mod call;
 mod entry;
 mod pages;
 mod records;
+mod register;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ use clowdermeet_desktop::ui::account::{Kept, KeptLogin};
 use clowdermeet_desktop::ui::outside::Outside;
 use clowdermeet_desktop::ui::secret::Secrets;
 use clowdermeet_desktop::ui::shared::Shared;
-use clowdermeet_desktop::ui::{AppView, Prefill, theme};
+use clowdermeet_desktop::ui::{AppView, First, Prefill, theme};
 use clowdermeet_protocol::{
     DeviceMark, ErrorCode, GuestEntry, LoginToken, ParticipantId, RecordingAccess, RecordingMode,
     RecordingState, Role, UnixMillis,
@@ -57,6 +58,8 @@ const OURSELVES: &str = "参加者A";
 struct View {
     name: &'static str,
     prefill: Prefill,
+    /// In place of that, for the windows that begin with the way to an account.
+    first: Option<First>,
     /// 参加者A is logged in and the host of one meeting.
     server: Rc<FakeServer>,
     /// The one to which the link leads.
@@ -106,9 +109,10 @@ struct Part {
     views: Vec<(&'static str, Change)>,
 }
 
-fn parts() -> [(&'static str, Part); 6] {
+fn parts() -> [(&'static str, Part); 7] {
     [
         ("pages", pages::part()),
+        ("register", register::part()),
         ("account", account::part()),
         ("entry", entry::part()),
         ("records", records::part()),
@@ -124,6 +128,7 @@ impl View {
         Self {
             name: "",
             prefill,
+            first: None,
             server,
             call: call(),
             devices: FakeDevices::new(),
@@ -367,6 +372,7 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
     let View {
         name,
         prefill,
+        first,
         server,
         call,
         devices,
@@ -376,6 +382,7 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
         slept,
         steps,
     } = view;
+    let first = first.unwrap_or_else(|| prefill.into());
     let (guest_entry, access) = (call.guest_entry, call.recording_access);
     server.call.send_replace(call);
     // The meeting and its link follow the call, so that a view has to set it in one place only.
@@ -414,7 +421,7 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
             ..WindowOptions::default()
         };
         gpui_kit::open_window(hidden, cx, |window, cx| {
-            cx.new(|cx| AppView::new(shared, prefill, window, cx))
+            cx.new(|cx| AppView::new(shared, first, window, cx))
         })
     });
     let (window, _view) = opening.await.expect("the window opens");

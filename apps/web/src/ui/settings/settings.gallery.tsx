@@ -1,8 +1,10 @@
 import { nothing, type GalleryViews } from "../../gallery/gallery";
 import { now, samples } from "../../gallery/samples";
 import type { LoginEntry } from "../../generated/protocol";
-import { passwordText, settingsText } from "../../logic/messages";
+import { apiMessage, emailText, passwordText, tooOften } from "../../logic/messages";
 import { account } from "../meeting/sample";
+import { Dialog } from "../parts/Dialog";
+import { EmailCodeForm, NewEmailForm } from "./EmailForms";
 import { SettingsView } from "./SettingsView";
 
 type Props = Parameters<typeof SettingsView>[0];
@@ -21,12 +23,15 @@ const here = login(0, "Chrome / macOS", 0, { current: true });
 const app = login(1, "clowdermeet アプリ", 0, { kind: "app" });
 const phone = login(2, "Safari / iPhone", 3);
 
-type Changes = {
+const ownEmail = "a@example.com";
+
+type Changes = Pick<Props, "dialog"> & {
   name?: Partial<Props["name"]>;
+  email?: Partial<Props["email"]>;
   password?: Partial<Props["password"]>;
   logins?: Partial<Props["logins"]>;
 };
-const settings = ({ name, password, logins }: Changes = {}) => (
+const settings = ({ name, email, password, logins, dialog }: Changes = {}) => (
   <SettingsView
     account={account()}
     name={{
@@ -37,7 +42,16 @@ const settings = ({ name, password, logins }: Changes = {}) => (
       onSave: nothing,
       ...name,
     }}
-    email="a@example.com"
+    email={{
+      address: ownEmail,
+      proven: true,
+      mail: true,
+      sending: false,
+      problem: null,
+      onConfirm: nothing,
+      onChange: nothing,
+      ...email,
+    }}
     password={{
       current: "",
       onCurrent: nothing,
@@ -57,20 +71,50 @@ const settings = ({ name, password, logins }: Changes = {}) => (
       question: null,
       ...logins,
     }}
+    dialog={dialog}
   />
 );
+
+const newEmail = (more: Partial<Parameters<typeof NewEmailForm>[0]> = {}) => (
+  <Dialog title={emailText.title} onClose={nothing}>
+    <NewEmailForm
+      ownEmail={ownEmail}
+      mail
+      email=""
+      onEmail={nothing}
+      password=""
+      onPassword={nothing}
+      busy={false}
+      problem={null}
+      onSend={nothing}
+      {...more}
+    />
+  </Dialog>
+);
+
+const code = {
+  code: "",
+  onCode: nothing,
+  busy: false,
+  problem: null,
+  sentAgain: false,
+  mayAgain: false,
+  onAgain: nothing,
+  onSend: nothing,
+};
 
 const many = Array.from({ length: 12 }, (_, i) =>
   login(i + 3, ["Edge / Windows", "Firefox / Linux", "Safari / iPad", "ブラウザ"][i % 4]!, i * 2 + 4),
 );
 const typed = { current: "x".repeat(16), next: "x".repeat(16) };
+const unproven = { proven: false };
 
 export const views: GalleryViews = {
   settings: { node: settings(), addition: true },
   "settings-narrow": { node: settings(), addition: true },
   "settings-errors": {
     node: settings({
-      name: { value: samples.people.B, problem: settingsText.nameTaken },
+      name: { value: samples.people.B, problem: apiMessage({ kind: "api", code: "invalid_request" }) },
       password: { ...typed, problem: passwordText.wrongCurrent },
     }),
     addition: true,
@@ -79,6 +123,36 @@ export const views: GalleryViews = {
   "settings-many": {
     node: settings({ logins: { list: [here, app, phone, ...many] } }),
     after: () => document.getElementById("root")?.scrollTo(0, 10_000),
+    addition: true,
+  },
+  "settings-unproven": { node: settings({ email: unproven }), addition: true },
+  "settings-unproven-refused": {
+    node: settings({ email: { ...unproven, problem: tooOften.minute } }),
+    addition: true,
+  },
+  "settings-email": { node: settings({ dialog: newEmail() }), addition: true },
+  "settings-email-errors": {
+    node: settings({
+      dialog: newEmail({
+        email: "aa@example.com",
+        password: typed.current,
+        problem: { at: "password", text: passwordText.wrongCurrent },
+      }),
+    }),
+    addition: true,
+  },
+  "settings-email-code": {
+    node: settings({
+      dialog: (
+        <Dialog title={emailText.title} onClose={nothing}>
+          <EmailCodeForm email="aa@example.com" own={false} code={code} onCancel={nothing} />
+        </Dialog>
+      ),
+    }),
+    addition: true,
+  },
+  "settings-email-no-mail": {
+    node: settings({ email: { ...unproven, mail: false }, dialog: newEmail({ mail: false }) }),
     addition: true,
   },
   "settings-end-others": {

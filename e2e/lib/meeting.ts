@@ -18,7 +18,7 @@ import { until, type Stack } from "./stack.ts";
 /** The tone of everybody, in Hz. */
 export const tones = { 司会: 660, 相方: 1000, 机上: desktopHertz, 遅刻: 820 };
 
-/** For those who have an account before the meeting. The first one is the administrator's. */
+/** For those who come with an account. The first one is the administrator's. */
 export const logins = { 司会: newLogin("host"), 相方: newLogin("co-host"), 招待: newLogin("invited") };
 
 export const notices = {
@@ -37,7 +37,7 @@ export const notices = {
 
 type Plan = {
   title: string;
-  /** Names of accounts. */
+  /** Mail addresses, also of people who have no account yet. */
   coHosts?: string[];
   invited?: string[];
   /** Without these the page has the choices that every new meeting begins with. */
@@ -53,10 +53,12 @@ export async function createMeeting({ page }: WebPerson, plan: Plan): Promise<st
   // The page selects the title that is there. What somebody types before that would be mixed with it.
   await page.waitForFunction(() => document.activeElement?.matches("form input"));
   await page.getByLabel("ミーティング名").fill(title);
-  for (const name of [...coHosts, ...invited]) {
-    await page.getByRole("combobox", { name: "追加する人を選ぶ" }).selectOption(name);
+  for (const email of [...coHosts, ...invited]) {
+    await page.getByLabel("招待する人のメールアドレス").fill(email);
+    await page.getByRole("button", { name: "追加", exact: true }).click();
   }
-  for (const name of coHosts) await page.getByRole("checkbox", { name: `${name}さん：共同ホスト` }).check();
+  // The name of somebody comes to the host with them.
+  for (const email of coHosts) await page.getByRole("checkbox", { name: `${email}：共同ホスト` }).check();
   if (guestEntry) await page.getByRole("radio", { name: guestEntry, exact: true }).check();
   if (access) await page.getByRole("radio", { name: access }).check();
   await page.getByRole("button", { name: "作成する" }).click();
@@ -65,8 +67,8 @@ export async function createMeeting({ page }: WebPerson, plan: Plan): Promise<st
 
 /**
  * The show: a host and a co-host in browsers, who have accounts, and a guest in the desktop app, whom the co-host lets
- * in, all with cameras. The cable is that of the co-host. Somebody else is invited and can come later: `invitation`
- * is the link with which they set their password.
+ * in, all with cameras. The cable is that of the co-host, who was invited before they had an account. Somebody else is
+ * invited too and can come later: `invitation` is the link with which they register.
  */
 export async function gather(stack: Stack) {
   await stack.start();
@@ -74,11 +76,12 @@ export async function gather(stack: Stack) {
     WebPerson.open(stack, "司会", { hertz: tones.司会, colour: "red" }),
     WebPerson.open(stack, "相方", { hertz: tones.相方, colour: "blue" }),
   ]);
-  await host.setPassword(await stack.account(logins.司会.email), logins.司会);
+  await host.setPassword(await stack.command("admin-link", logins.司会.email), logins.司会);
   await host.nameAccount();
-  await coHost.setPassword(await host.makeAccount("相方", logins.相方), logins.相方);
-  const invitation = await host.makeAccount("招待", logins.招待);
-  const link = await createMeeting(host, { title: "通し確認", coHosts: ["相方"], invited: ["招待"] });
+  const [coHosts, invited] = [[logins.相方.email], [logins.招待.email]];
+  const link = await createMeeting(host, { title: "通し確認", coHosts, invited });
+  await coHost.register(await host.makeRegistrationLink(), logins.相方);
+  const invitation = await host.makeRegistrationLink();
   const cable = await Cable.lay(coHost.page.context(), stack);
   await Promise.all([host.join(link), coHost.join(link)]);
   const desktop = new DesktopPerson(stack, "机上", { link, join: true });

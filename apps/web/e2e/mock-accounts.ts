@@ -1,8 +1,9 @@
 // The accounts of the mock server, and the logins to them. Everything is kept as it is, passwords too: they are
-// made up for the tests.
+// made up for the tests. How somebody gets an account or another address is in mock-registering.ts.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type {
   Account,
+  ApiError,
   AppLoginResponse,
   ErrorCode,
   LoginEntry,
@@ -16,7 +17,11 @@ export const secret = () => randomBytes(32).toString("hex");
 
 /** Ends a request with this answer. */
 export class Refusal extends Error {
-  constructor(readonly code: ErrorCode) {
+  constructor(
+    readonly code: ErrorCode,
+    /** What the answer says besides. */
+    readonly more: Pick<ApiError, "wait_seconds" | "email"> = {},
+  ) {
     super(code);
   }
 }
@@ -49,12 +54,17 @@ export function text(value: unknown, longest: number): string {
 }
 
 const normalised = (password: string) => password.normalize("NFKC");
-const nameKey = (name: string) => name.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 
-function address(value: string): string {
-  const email = value.trim().toLowerCase();
-  if (!/^[^@\s]+@[^@\s]+$/.test(email) || email.length > 254) throw new Refusal("invalid_request");
-  return email;
+/** The form in which addresses are kept and compared. */
+const address = (value: string) => value.trim().toLowerCase();
+
+/** Refuses a password that the server would not take. Of its rules about easy ones only the simplest are here. */
+export function requireGoodPassword(password: string, email: string, name: string) {
+  const typed = normalised(password);
+  const lengths = [password, typed].map((spelling) => [...spelling].length);
+  if (lengths.some((length) => length < 15 || length > 128)) throw new Refusal("invalid_request");
+  const own = [email, name].map((one) => normalised(one).toLowerCase());
+  if (new Set(typed).size < 6 || own.includes(typed.toLowerCase())) throw new Refusal("weak_password");
 }
 
 /** After this many wrong passwords the next attempt has to wait. */
@@ -69,9 +79,19 @@ export class Accounts {
 
   constructor(private readonly now: () => number) {}
 
+  /** Two accounts can have the same name, but not the same address. */
   add(email: string, display_name: string, more: Partial<StoredAccount> = {}): StoredAccount {
-    const account = { id: randomUUID(), email: "", display_name: "", is_admin: false, disabled: false, password: null, ...more };
-    this.change(account, email, display_name);
+    if (this.withAddress(email)) throw new Refusal("address_taken");
+    const account = {
+      id: randomUUID(),
+      email: address(email),
+      display_name: text(display_name, 64),
+      email_proven: false,
+      is_admin: false,
+      disabled: false,
+      password: null,
+      ...more,
+    };
     this.all.push(account);
     return account;
   }
@@ -80,13 +100,8 @@ export class Accounts {
     return this.all.find((account) => account.id === id);
   }
 
-  private change(account: StoredAccount, email: string, display_name: string) {
-    const [newEmail, newName] = [address(email), text(display_name, 64)];
-    const others = this.all.filter((other) => other !== account);
-    if (others.some((other) => other.email === newEmail || nameKey(other.display_name) === nameKey(newName))) {
-      throw new Refusal("conflict");
-    }
-    Object.assign(account, { email: newEmail, display_name: newName });
+  withAddress(email: string): StoredAccount | undefined {
+    return this.all.find((account) => account.email === address(email));
   }
 
   // Logins
@@ -97,7 +112,7 @@ export class Accounts {
     return login && !login.account.disabled ? login : null;
   }
 
-  private enter(account: StoredAccount, kind: LoginKind, { label, login }: Device): Login {
+  enter(account: StoredAccount, kind: LoginKind, { label, login }: Device): Login {
     const now = this.now();
     const entered = { token: secret(), id: randomUUID(), account, kind, label, created_at: now, last_used_at: now, ended: false };
     if (login) return Object.assign(login, entered);
@@ -119,8 +134,8 @@ export class Accounts {
     this.end(() => true);
   }
 
-  private checkPassword(email: string, password: string): StoredAccount {
-    const key = email.trim().toLowerCase();
+  checkPassword(email: string, password: string): StoredAccount {
+    const key = address(email);
     const wrong = this.wrong.get(key) ?? { count: 0, until: 0 };
     if (this.now() < wrong.until) throw new Refusal("too_many_attempts");
     const account = this.all.find((account) => account.email === key && !account.disabled);
@@ -162,7 +177,7 @@ export class Accounts {
   // The own account
 
   rename({ account }: Login, display_name: string) {
-    this.change(account, account.email, display_name);
+    account.display_name = text(display_name, 64);
   }
 
   changePassword(login: Login, current: string, next: string) {
@@ -170,11 +185,9 @@ export class Accounts {
     this.setPassword(account, next, { label: login.label, login });
   }
 
-  private setPassword(account: StoredAccount, password: string, device: Device): Login {
-    const lengths = [password, normalised(password)].map((spelling) => [...spelling].length);
-    if (lengths.some((length) => length < 15 || length > 128)) throw new Refusal("invalid_request");
-    // The easiest one of the server's rules.
-    if (new Set(normalised(password)).size < 6) throw new Refusal("weak_password");
+  /** This device is logged in with it, and every other one no longer. */
+  setPassword(account: StoredAccount, password: string, device: Device): Login {
+    requireGoodPassword(password, account.email, account.display_name);
     account.password = password;
     const login = this.enter(account, "browser", device);
     this.endOthers(login);
@@ -188,12 +201,9 @@ export class Accounts {
     for (const [token, other] of this.passwordLinks) if (other === account) this.passwordLinks.delete(token);
   }
 
-  /** The token of a new one. It ends the one before, the password and all logins of the account. */
+  /** The token of a new one, as whoever runs the server makes it there. It ends all other ways into the account. */
   passwordLink(account: StoredAccount): string {
-    if (account.disabled) throw new Refusal("conflict");
-    account.password = null;
-    this.end((login) => login.account === account);
-    this.endPasswordLinks(account);
+    this.shutOut(account);
     const token = secret();
     this.passwordLinks.set(token, account);
     return token;
@@ -211,12 +221,9 @@ export class Accounts {
     return this.setPassword(account, password, device);
   }
 
-  // For administrators
-
-  update(account: StoredAccount, email: string, display_name: string, disabled: boolean) {
-    this.change(account, email, display_name);
-    account.disabled = disabled;
-    if (!disabled) return;
+  /** Whoever was in it is out, and nothing that they know or have lets them in again. */
+  shutOut(account: StoredAccount) {
+    account.password = null;
     this.end((login) => login.account === account);
     this.endPasswordLinks(account);
   }
@@ -240,10 +247,11 @@ export class Accounts {
   }
 }
 
-export const account = ({ id, email, display_name, is_admin }: StoredAccount): Account => ({
+export const account = ({ id, email, display_name, email_proven, is_admin }: StoredAccount): Account => ({
   id,
   email,
   display_name,
+  email_proven,
   is_admin,
 });
 

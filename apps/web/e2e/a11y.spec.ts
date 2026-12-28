@@ -6,6 +6,7 @@ import {
   ask,
   chooseRecording,
   createRoom,
+  emailOf,
   expect,
   expectPlaying,
   fillLogin,
@@ -22,6 +23,11 @@ const shots = process.env.SCREENSHOT_DIR;
 
 async function check(page: Page, name: string) {
   if (shots) await page.screenshot({ path: `${shots}/${name}.png` });
+  // A colour that is on its way to another one is neither of the two.
+  await page.evaluate(async () => {
+    const changes = document.getAnimations().filter((one) => one instanceof CSSTransition);
+    await Promise.allSettled(changes.map((one) => one.finished));
+  });
   expect(await violations(page)).toEqual([]);
 }
 
@@ -59,7 +65,6 @@ test("nor on the pages for somebody with an account, in their menus and their di
     expect(page.getByRole("heading", { level: 1, name, exact: true })).toBeVisible();
   const press = (page: Page, name: string) => page.getByRole("button", { name, exact: true }).click();
   const choose = (page: Page, name: string) => page.getByRole("menuitem", { name, exact: true }).click();
-  const close = (page: Page) => page.keyboard.press("Escape");
 
   await stranger.goto("/");
   await heading(stranger, "ログイン");
@@ -81,10 +86,18 @@ test("nor on the pages for somebody with an account, in their menus and their di
   await check(host, "33-home-menu");
 
   await host.goto("/new");
-  const picker = host.getByRole("combobox", { name: "追加する人を選ぶ" });
-  for (const letter of ["B", "C", "D"] as const) await picker.selectOption({ label: nameOf(letter) });
-  await host.getByRole("checkbox", { name: `${nameOf("B")}さん：共同ホスト` }).check();
+  const address = host.getByRole("textbox", { name: "招待する人のメールアドレス" });
+  for (const letter of ["B", "C", "D"] as const) {
+    await address.fill(emailOf(letter));
+    await address.press("Enter");
+  }
+  await host.getByRole("checkbox", { name: `${emailOf("B")}：共同ホスト` }).check();
   await check(host, "34-create");
+  await address.fill("half@");
+  await address.press("Enter");
+  await expect(host.getByRole("alert")).toBeVisible();
+  await check(host, "65-create-no-address");
+  await address.fill("");
   await press(host, "作成する");
   await heading(host, "参加者Aさんのミーティング");
   await check(host, "35-meeting-created");
@@ -104,22 +117,48 @@ test("nor on the pages for somebody with an account, in their menus and their di
   await host.reload();
   await press(host, "ほかの端末をすべてログアウト");
   await check(host, "40-settings-end-others");
+  await host.keyboard.press("Escape");
+  accountOf(mock, "A").email_proven = false;
+  await host.reload();
+  await expect(host.getByText("未確認", { exact: true })).toBeVisible();
+  await check(host, "66-settings-unproven");
+  await press(host, "変更");
+  const dialog = host.getByRole("dialog");
+  await dialog.getByLabel("新しいメールアドレス").fill("half@");
+  await dialog.getByLabel("現在のパスワード", { exact: true }).fill("wrong");
+  await press(host, "確認コードを送る");
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await check(host, "67-settings-email");
+  await host.keyboard.press("Escape");
+  await press(host, "確認する");
+  await expect(dialog.getByLabel("確認コード")).toBeFocused();
+  await check(host, "68-settings-code");
+  await host.keyboard.press("Escape");
 
   await host.goto("/accounts");
-  await press(host, `${nameOf("C")}さんの操作`);
+  await host.getByRole("radio", { name: "ドメイン" }).check();
+  await press(host, "保存する");
+  await expect(host.getByRole("alert")).toBeVisible();
+  await press(host, "リンクを作る");
+  await expect(host.getByRole("textbox", { name: "登録用リンク" })).toBeFocused();
+  await check(host, "69-accounts");
+  await host.getByRole("radio", { name: "だれでも" }).click();
+  await check(host, "70-accounts-anybody");
+  await host.keyboard.press("Escape");
+  await press(host, `${nameOf("C")}さん（${emailOf("C")}）の操作`);
   await check(host, "41-accounts-menu");
-  await choose(host, "パスワード設定用リンクを発行");
-  await check(host, "46-accounts-new-link");
-  await host.getByRole("dialog").getByRole("button", { name: "発行する" }).click();
-  await expect(host.getByRole("textbox", { name: /のパスワード設定用リンク$/ })).toBeVisible();
-  await check(host, "42-accounts-link");
-  await press(host, `${nameOf("C")}さんの操作`);
-  await choose(host, "変更");
-  await check(host, "43-accounts-edit");
-  await close(host);
-  await press(host, `${nameOf("C")}さんの操作`);
   await choose(host, "停止する");
   await check(host, "44-accounts-stop");
+  await host.keyboard.press("Escape");
+  await press(host, `${nameOf("C")}さん（${emailOf("C")}）の操作`);
+  await choose(host, "管理者にする");
+  await expect(dialog.getByLabel("現在のパスワード", { exact: true })).toBeFocused();
+  await check(host, "71-accounts-make-admin");
+  mock.registering.mail = false;
+  await host.reload();
+  await expect(host.getByRole("radio", { name: "だれでも" })).toBeDisabled();
+  await check(host, "72-accounts-no-mail");
+  mock.registering.mail = true;
   await coHost.goto("/accounts");
   await heading(coHost, "このページは表示できません");
   await check(coHost, "45-forbidden");

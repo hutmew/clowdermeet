@@ -1,7 +1,5 @@
 //! Accounts, passwords and logins, with a fake media server.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
@@ -13,220 +11,12 @@ use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 
 mod support;
+use support::devices::*;
 use support::fakes::*;
-
-const PASSWORD: &str = "correct horse battery staple";
-const OTHER: &str = "青い自転車とあめの日のねこ三匹";
-const WRONG: &str = "nobody ever had this password";
-const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) \
-    Chrome/140.0.0.0 Safari/537.36";
-
-/// The SHA-256 of "abc", which stands in for what the desktop app makes up.
-const CHALLENGE: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 const OK: StatusCode = StatusCode::OK;
 const NO_CONTENT: StatusCode = StatusCode::NO_CONTENT;
 const UNAUTHORIZED: StatusCode = StatusCode::UNAUTHORIZED;
-
-/// Keeps the cookies that it gets, like a browser.
-struct Browser<'a> {
-    server: &'a Server,
-    cookies: RefCell<BTreeMap<String, String>>,
-}
-
-impl<'a> Browser<'a> {
-    fn new(server: &'a Server) -> Self {
-        Self {
-            server,
-            cookies: RefCell::default(),
-        }
-    }
-
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
-        self.call_as((), method, path, body).await
-    }
-
-    /// With a room session too.
-    async fn call_as(
-        &self,
-        who: impl Into<Caller>,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> (StatusCode, Value) {
-        let cookies: Vec<_> = (self.cookies.borrow().iter())
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect();
-        let mut request = (self.server.request(method, path, who))
-            .header(header::COOKIE, cookies.join("; "))
-            .header(header::USER_AGENT, CHROME);
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let answer = request.send().await.unwrap();
-        for cookie in answer.headers().get_all(header::SET_COOKIE) {
-            let cookie = cookie.to_str().unwrap();
-            let (pair, rules) = cookie.split_once("; ").unwrap();
-            let (name, value) = pair.split_once('=').unwrap();
-            let mut cookies = self.cookies.borrow_mut();
-            if rules.split("; ").any(|rule| rule == "Max-Age=0") {
-                cookies.remove(name);
-            } else {
-                cookies.insert(name.to_owned(), value.to_owned());
-            }
-        }
-        answer_of(answer).await
-    }
-
-    async fn log_in(&self, email: &str, password: &str) -> (StatusCode, Value) {
-        let body = json!({"email": email, "password": password});
-        self.call(Method::POST, "/api/login", Some(body)).await
-    }
-
-    async fn use_link(&self, link: &PasswordLinkToken, password: &str) -> (StatusCode, Value) {
-        let body = json!({"token": link, "password": password});
-        self.call(Method::POST, "/api/password-links/use", Some(body))
-            .await
-    }
-
-    async fn change_password(&self, current: &str, new: &str) -> (StatusCode, Value) {
-        let body = json!({"current": current, "new": new});
-        self.call(Method::PUT, "/api/account/password", Some(body))
-            .await
-    }
-
-    /// Whether it is logged in.
-    async fn is_in(&self) -> bool {
-        self.call(Method::GET, "/api/account", None).await.0 == OK
-    }
-
-    fn cookie(&self, name: &str) -> Option<String> {
-        let name = format!("clowdermeet-{name}");
-        self.cookies.borrow().get(&name).cloned()
-    }
-
-    fn login(&self) -> Caller {
-        Caller::login(&self.cookie("login").expect("it is not logged in"))
-    }
-
-    /// What the page `/app-login` hands to the desktop app.
-    async fn approve_app(&self) -> Value {
-        let body = Some(json!({ "challenge": CHALLENGE }));
-        let (status, value) = self.call(Method::POST, "/api/app-logins", body).await;
-        assert_eq!(status, OK, "{value}");
-        value["code"].clone()
-    }
-
-    /// The same browser at this moment, as seen by somebody who has copied its cookies.
-    fn copy(&self) -> Self {
-        Self {
-            server: self.server,
-            cookies: self.cookies.clone(),
-        }
-    }
-
-    async fn come_in(&self, invite: &InviteToken) -> JoinResponse {
-        let path = format!("/api/invites/{}/join", invite.0);
-        let body = json!({"display_name": "Someone"});
-        let (status, value) = self.call(Method::POST, &path, Some(body)).await;
-        assert_eq!(status, OK, "{value}");
-        let joined = serde_json::from_value(value).unwrap();
-        self.server.media.connect(&joined);
-        joined
-    }
-}
-
-const APP_PASSWORD: &str = "/api/app-logins/password";
-const APP_TOKEN: &str = "/api/app-logins/token";
-
-/// Keeps its login and its mark, like the desktop app.
-struct DesktopApp<'a> {
-    server: &'a Server,
-    login: RefCell<Option<LoginToken>>,
-    mark: RefCell<Option<DeviceMark>>,
-}
-
-impl<'a> DesktopApp<'a> {
-    fn new(server: &'a Server) -> Self {
-        Self {
-            server,
-            login: RefCell::default(),
-            mark: RefCell::default(),
-        }
-    }
-
-    fn login(&self) -> Caller {
-        Caller {
-            login: self.login.borrow().clone(),
-            ..Caller::default()
-        }
-    }
-
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
-        self.server.call(method, path, self.login(), body).await
-    }
-
-    /// One of the three routes that give it a login.
-    async fn enter(&self, method: Method, path: &str, mut body: Value) -> (StatusCode, Value) {
-        body["mark"] = json!(*self.mark.borrow());
-        let request = self.server.request(method, path, self.login()).json(&body);
-        let answer = request.send().await.unwrap();
-        assert!(!answer.headers().contains_key(header::SET_COOKIE), "{path}");
-        let answer = answer_of(answer).await;
-        if answer.0 == OK {
-            let entered: AppLoginResponse = serde_json::from_value(answer.1.clone()).unwrap();
-            self.login.replace(Some(entered.login_token));
-            self.mark.replace(Some(entered.mark));
-        }
-        answer
-    }
-
-    async fn log_in(&self, email: &str, password: &str) -> (StatusCode, Value) {
-        let body = json!({"email": email, "password": password});
-        self.enter(Method::POST, APP_PASSWORD, body).await
-    }
-
-    async fn log_in_through(&self, browser: &Browser<'_>) -> (StatusCode, Value) {
-        let body = json!({"code": browser.approve_app().await, "verifier": "abc"});
-        self.enter(Method::POST, APP_TOKEN, body).await
-    }
-
-    async fn change_password(&self, current: &str, new: &str) -> (StatusCode, Value) {
-        let body = json!({"current": current, "new": new});
-        self.enter(Method::PUT, APP_PASSWORD, body).await
-    }
-
-    async fn log_out(&self) {
-        let answer = self.call(Method::POST, "/api/logout", None).await;
-        assert_eq!(answer.0, NO_CONTENT);
-        self.login.replace(None);
-    }
-
-    async fn is_in(&self) -> bool {
-        self.call(Method::GET, "/api/account", None).await.0 == OK
-    }
-
-    /// The same app at this moment, as seen by somebody who has copied what it keeps.
-    fn copy(&self) -> Self {
-        Self {
-            server: self.server,
-            login: self.login.clone(),
-            mark: self.mark.clone(),
-        }
-    }
-
-    /// The same mark and no login.
-    fn only_mark(&self) -> Self {
-        Self {
-            login: RefCell::default(),
-            ..self.copy()
-        }
-    }
-}
-
-fn code(answer: &(StatusCode, Value)) -> (u16, &str) {
-    (answer.0.as_u16(), answer.1["code"].as_str().unwrap_or(""))
-}
 
 const LOGIN_FAILED: (u16, &str) = (401, "login_failed");
 const LOGIN_REQUIRED: (u16, &str) = (401, "login_required");
@@ -235,20 +25,6 @@ const NOT_FOUND: (u16, &str) = (404, "not_found");
 const CONFLICT: (u16, &str) = (409, "conflict");
 const INVALID: (u16, &str) = (400, "invalid_request");
 const WEAK: (u16, &str) = (400, "weak_password");
-
-/// A new account with `PASSWORD`, and the browser in which it was set.
-async fn with_password<'a>(
-    server: &'a Server,
-    email: &str,
-    name: &str,
-) -> (AccountId, Browser<'a>) {
-    let created = server.store.create_account(email, name).await.unwrap();
-    let (account, link) = created.unwrap();
-    let browser = Browser::new(server);
-    let answer = browser.use_link(&link, PASSWORD).await;
-    assert_eq!(answer.0, OK, "{}", answer.1);
-    (account.id, browser)
-}
 
 const EMAIL: &str = "sanka.a@example.com";
 const NAME: &str = "参加者A";
@@ -268,19 +44,10 @@ async fn link_from_before(server: &Server, id: &AccountId) -> PasswordLinkToken 
 }
 
 async fn invite_as_co_host(server: &Server, room: &Room, id: &AccountId) {
-    let path = room.path(&format!("invited/{id}"));
-    let mark = Some(json!({"co_host": true}));
-    let _: Meeting = server.ask(Method::PUT, &path, &room.host, mark).await;
-}
-
-async fn administrator(server: &Server) -> Somebody {
-    let somebody = server.account().await;
-    let change = format!(
-        "update accounts set is_admin = true where id = '{}'",
-        somebody.id()
-    );
-    server.sql(&change).await;
-    somebody
+    let email = sqlx::query_scalar("select email from accounts where id = $1").bind(&id.0);
+    let email: String = email.fetch_one(&server.pool).await.unwrap();
+    let answer = server.invite(&room.host, &room.id, &email, true).await;
+    assert_eq!(answer.0, OK, "{}", answer.1);
 }
 
 #[tokio::test]
@@ -292,7 +59,7 @@ async fn logging_in_and_out() {
     let (status, value) = other.log_in(" Sanka.A@Example.COM ", PASSWORD).await;
     assert_eq!(status, OK);
     let account = json!({
-        "id": id, "email": EMAIL, "display_name": NAME, "is_admin": false,
+        "id": id, "email": EMAIL, "display_name": NAME, "is_admin": false, "email_proven": false,
     });
     assert_eq!(value, account);
     assert_eq!(
@@ -478,8 +245,7 @@ async fn everything_that_lets_somebody_in_ends_by_itself() {
     let answer = server.call(Method::GET, "/api/account", &host, None).await;
     assert_eq!(code(&answer), LOGIN_REQUIRED);
 
-    let created = server.store.create_account(EMAIL, NAME).await.unwrap();
-    let (_, link) = created.unwrap();
+    let (_, link) = with_link(&server, EMAIL, NAME).await;
     let browser = Browser::new(&server);
     let read = json!({ "token": link });
     let read = async || {
@@ -601,8 +367,6 @@ async fn changing_the_own_password() {
 async fn changing_the_own_name() {
     let server = server().await;
     let room = server.room().await;
-    let taken = server.store.create_account(EMAIL, "会場 参加者Ｂ").await;
-    taken.unwrap().unwrap();
     let who = room.host.somebody();
     let rename = async |name: &str| {
         let body = json!({ "display_name": name });
@@ -610,16 +374,6 @@ async fn changing_the_own_name() {
             .call(Method::PUT, "/api/account", who, Some(body))
             .await
     };
-    for name in [
-        "会場 参加者Ｂ",
-        "会場 参加者b",
-        "会場  参加者B",
-        "会場\u{3000}参加者Ｂ",
-        "会\u{200B}場 参加者B",
-        "会場 参加者B\u{3164}",
-    ] {
-        assert_eq!(code(&rename(name).await), CONFLICT, "{name:?}");
-    }
     let long = "あ".repeat(65);
     for name in ["", " ", "\u{200B}", "\u{3164}\u{2800}", "a\nb", &long] {
         assert_eq!(code(&rename(name).await), INVALID, "{name:?}");
@@ -629,23 +383,13 @@ async fn changing_the_own_name() {
         (status, &value["display_name"]),
         (OK, &json!("参加者A（ホスト）"))
     );
-    // The own one, written another way.
-    assert_eq!(rename("参加者A(ホスト)").await.0, OK);
     assert_eq!(rename(&"あ".repeat(64)).await.0, OK);
+    // Two people can have the same name.
+    let theirs = &room.co_host.somebody().account.display_name;
+    assert_eq!(rename(theirs).await.0, OK);
     rename("参加者C").await;
-
-    let co_host = room.co_host.somebody();
-    let co_host = Some(json!({"display_name": "参加者D"}))
-        .map(|body| server.call(Method::PUT, "/api/account", co_host, Some(body)));
-    assert_eq!(co_host.unwrap().await.0, OK);
     let meeting = server.meeting(&room.host, &room.id).await;
     assert_eq!(meeting.host.display_name, "参加者C");
-    let names = meeting.control.unwrap().invited;
-    assert!(
-        names
-            .iter()
-            .any(|invited| invited.person.display_name == "参加者D")
-    );
     // Whoever is in the call has the name that was typed at joining.
     let (_, value) = server.rejoin(&room.host, &room.id).await;
     assert_eq!(value["logged_in_as"], "参加者C");
@@ -657,30 +401,18 @@ async fn changing_the_own_name() {
 #[tokio::test]
 async fn no_account_has_a_name_that_turns_the_text_around() {
     let server = server().await;
-    let admin = administrator(&server).await;
-    let own = format!("/api/accounts/{}", admin.id());
-    let tried = async |name: &str| {
-        let mut answers = Vec::new();
-        for (method, path) in [
-            (Method::PUT, "/api/account"),
-            (Method::PUT, &own),
-            (Method::POST, "/api/accounts"),
-        ] {
-            let body = json!({
-                "display_name": name, "email": "sanka.new@example.com", "disabled": false,
-            });
-            answers.push(server.call(method, path, &admin, Some(body)).await);
-        }
-        answers
+    let who = server.account().await;
+    let rename = async |name: &str| {
+        let body = Some(json!({ "display_name": name }));
+        server.call(Method::PUT, "/api/account", &who, body).await
     };
     for c in "\u{61C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\
         \u{2066}\u{2067}\u{2068}\u{2069}"
         .chars()
     {
         for name in [format!("{c}B者加参"), format!("参加{c}者B")] {
-            for answer in tried(&name).await {
-                assert_eq!(code(&answer), INVALID, "{name:?}: {}", answer.1);
-            }
+            let answer = rename(&name).await;
+            assert_eq!(code(&answer), INVALID, "{name:?}: {}", answer.1);
         }
     }
     let kept = "select count(*) from accounts where display_name !~ '^参加者[0-9]$'";
@@ -688,11 +420,8 @@ async fn no_account_has_a_name_that_turns_the_text_around() {
 
     // Letters that are written that way anyway are fine, and so is what holds one picture together.
     for name in ["שלום", "👩\u{200D}👧 ❤\u{FE0F}"] {
-        let body = json!({ "display_name": name });
-        let renamed: Account = server
-            .ask(Method::PUT, "/api/account", &admin, Some(body))
-            .await;
-        assert_eq!(renamed.display_name, name);
+        let (status, value) = rename(name).await;
+        assert_eq!((status, &value["display_name"]), (OK, &json!(name)));
     }
 }
 
@@ -783,110 +512,493 @@ async fn the_list_of_logins() {
 async fn what_the_administrator_does() {
     let server = server().await;
     let admin = administrator(&server).await;
-    let create = async |email: &str, name: &str| {
-        let body = json!({"email": email, "display_name": name});
-        server
-            .call(Method::POST, "/api/accounts", &admin, Some(body))
-            .await
-    };
-    let (status, value) = create(" Sanka.A@Example.com ", " 参加者A ").await;
-    assert_eq!(status, OK, "{value}");
-    let created: CreateAccountResponse = serde_json::from_value(value).unwrap();
-    let account = created.account;
-    assert_eq!((&*account.email, &*account.display_name), (EMAIL, NAME));
-    assert!(!account.is_admin && !account.disabled && !account.has_password);
-    let link = |link: &PasswordLink| {
-        let token = link.url.strip_prefix("http://web.test/password#").unwrap();
-        PasswordLinkToken(token.to_owned())
-    };
-    let first = link(&created.password_link);
-
-    let long = format!("{}@example.com", "a".repeat(243));
-    for (email, name, expected) in [
-        ("SANKA.A@example.com", "参加者B", CONFLICT),
-        ("sanka.b@example.com", "参加者ａ", CONFLICT),
-        ("sanka.b", "参加者B", INVALID),
-        ("sanka@b@example.com", "参加者B", INVALID),
-        ("sanka b@example.com", "参加者B", INVALID),
-        ("@example.com", "参加者B", INVALID),
-        (&long, "参加者B", INVALID),
-        ("sanka.b@example.com", " ", INVALID),
-        ("sanka.b@example.com", "\u{FEFF}", INVALID),
-    ] {
-        assert_eq!(code(&create(email, name).await), expected, "{email} {name}");
-    }
-
+    let (id, _) = with_link(&server, EMAIL, NAME).await;
     let list = async || -> Vec<ManagedAccount> {
         let list: AccountList = server.ask(Method::GET, "/api/accounts", &admin, None).await;
         list.accounts
     };
-    assert_eq!(list().await.len(), 2);
-    let path = format!("/api/accounts/{}", account.id);
-    let update = async |path: &str, email: &str, name: &str, disabled: bool| {
-        let body = json!({"email": email, "display_name": name, "disabled": disabled});
-        server.call(Method::PUT, path, &admin, Some(body)).await
-    };
-    let (status, value) = update(&path, "Sanka.C@example.com", "参加者C", false).await;
-    assert_eq!(
-        (status, &value["email"]),
-        (OK, &json!("sanka.c@example.com"))
-    );
-    let taken = &admin.account.email;
-    assert_eq!(
-        code(&update(&path, taken, "参加者C", false).await),
-        CONFLICT
-    );
-    assert_eq!(
-        code(&update("/api/accounts/none", EMAIL, NAME, false).await),
-        NOT_FOUND
-    );
-    assert_eq!(code(&update(&path, "none", NAME, false).await), INVALID);
-    let own = format!("/api/accounts/{}", admin.id());
-    let (email, name) = (&*admin.account.email, &*admin.account.display_name);
-    assert_eq!(code(&update(&own, email, name, true).await), CONFLICT);
-    assert_eq!(update(&own, email, name, false).await.0, OK);
+    let expected = [
+        ManagedAccount {
+            id: admin.id().clone(),
+            email: admin.account.email.clone(),
+            display_name: admin.account.display_name.clone(),
+            is_admin: true,
+            disabled: false,
+            has_password: true,
+            email_proven: true,
+        },
+        ManagedAccount {
+            id: id.clone(),
+            email: EMAIL.into(),
+            display_name: NAME.into(),
+            is_admin: false,
+            disabled: false,
+            has_password: false,
+            email_proven: false,
+        },
+    ];
+    assert_eq!(list().await, expected);
 
-    let make = async |path: &str| {
-        let path = format!("{path}/password-link");
-        server.call(Method::POST, &path, &admin, None).await
+    let update = async |id: &AccountId, body: Value| {
+        let path = format!("/api/accounts/{id}");
+        server.call(Method::PUT, &path, &admin, Some(body)).await
     };
-    let (status, value) = make(&path).await;
-    assert_eq!(status, OK);
-    let second = link(&serde_json::from_value(value).unwrap());
-    let browser = Browser::new(&server);
-    assert_eq!(code(&browser.use_link(&first, PASSWORD).await), NOT_FOUND);
-    assert_eq!(browser.use_link(&second, PASSWORD).await.0, OK);
-    assert!(
-        list()
+    // Only what is sent is changed, and nobody else decides about an address or a name.
+    let stopped = ManagedAccount {
+        disabled: true,
+        ..expected[1].clone()
+    };
+    let stop = json!({"disabled": true, "email": "sanka.c@example.com", "display_name": "参加者C"});
+    assert_eq!(update(&id, stop).await, (OK, json!(stopped)));
+    assert_eq!(update(&id, json!({})).await, (OK, json!(stopped)));
+    let resume = json!({"disabled": false});
+    assert_eq!(update(&id, resume.clone()).await, (OK, json!(expected[1])));
+    assert_eq!(list().await, expected);
+    let nobody = AccountId("none".into());
+    assert_eq!(code(&update(&nobody, resume.clone()).await), NOT_FOUND);
+    // Otherwise there could be no administrator left.
+    let answer = update(admin.id(), json!({"disabled": true})).await;
+    assert_eq!(code(&answer), CONFLICT);
+    assert_eq!(update(admin.id(), resume).await.0, OK);
+    assert_eq!(list().await, expected);
+}
+
+/// The address of an administrator with `PASSWORD`, and the browser in which they are logged in.
+async fn administrator_with_password<'a>(
+    server: &'a Server,
+    email: &str,
+) -> (AccountId, Browser<'a>) {
+    let (id, browser) = with_password(server, email, NAME).await;
+    let make = format!("update accounts set is_admin = true where id = '{id}'");
+    server.sql(&make).await;
+    (id, browser)
+}
+
+const FORBIDDEN: (u16, &str) = (403, "forbidden");
+
+/// A stolen login lasts for a while. If it could make an account of the thief an administrator, that would outlast it.
+#[tokio::test]
+async fn giving_the_role_needs_the_password() {
+    let server = server().await;
+    let (id, admin) = administrator_with_password(&server, EMAIL).await;
+    let app = DesktopApp::new(&server);
+    assert_eq!(app.log_in(EMAIL, PASSWORD).await.0, OK);
+    let other = server.account().await;
+    let path = format!("/api/accounts/{}", other.id());
+    let list = async || {
+        server
+            .call(Method::GET, "/api/accounts", &other, None)
             .await
-            .iter()
-            .any(|a| a.id == account.id && a.has_password)
+    };
+    let has_role = format!(
+        "select count(*) from accounts where id = '{}' and is_admin",
+        other.id()
     );
-    assert_eq!(code(&make("/api/accounts/none").await), NOT_FOUND);
-    // Not for oneself, and nothing happens to the account then.
-    assert_eq!(code(&make(&own).await), CONFLICT);
-    let links = format!(
-        "select count(*) from password_links where account_id = '{}'",
-        admin.id()
+    for (body, expected) in [
+        (json!({"is_admin": true}), INVALID),
+        (json!({"is_admin": true, "current_password": null}), INVALID),
+        (
+            json!({"is_admin": true, "current_password": WRONG}),
+            LOGIN_FAILED,
+        ),
+        // Nothing of it is done then.
+        (
+            json!({"is_admin": true, "current_password": WRONG, "disabled": true}),
+            LOGIN_FAILED,
+        ),
+    ] {
+        let answer = admin.call(Method::PUT, &path, Some(body.clone())).await;
+        assert_eq!(code(&answer), expected, "{body}");
+        assert_eq!(server.count(&has_role).await, 0);
+        assert_eq!(code(&list().await), FORBIDDEN);
+    }
+
+    // Strangers use the count of the address up. The browser and the app have one of their own.
+    let stranger = Browser::new(&server);
+    while code(&stranger.log_in(EMAIL, WRONG).await) == LOGIN_FAILED {}
+    let body = json!({"is_admin": true, "current_password": PASSWORD});
+    let without_mark = app.call(Method::PUT, &path, Some(body.clone())).await;
+    assert_eq!(code(&without_mark), WAIT);
+    let mut with_mark = body.clone();
+    with_mark["mark"] = json!(*app.mark.borrow());
+    for what in ["in the app", "in the browser"] {
+        let answer = match what {
+            "in the app" => app.call(Method::PUT, &path, Some(with_mark.clone())).await,
+            _ => admin.call(Method::PUT, &path, Some(body.clone())).await,
+        };
+        assert_eq!(
+            (answer.0, &answer.1["is_admin"]),
+            (OK, &json!(true)),
+            "{what}"
+        );
+        assert_eq!(list().await.0, OK, "{what}");
+        // An old list says nothing about the role.
+        for body in [json!({}), json!({"disabled": false})] {
+            let answer = admin.call(Method::PUT, &path, Some(body)).await;
+            assert_eq!((answer.0, &answer.1["is_admin"]), (OK, &json!(true)));
+        }
+        // It is taken alone, or with stopping. 再開する needs no password, so it does not give the role back.
+        let ways = match what {
+            "in the app" => vec![json!({"is_admin": false})],
+            _ => vec![json!({"disabled": true}), json!({"disabled": false})],
+        };
+        for body in ways {
+            let answer = admin.call(Method::PUT, &path, Some(body)).await;
+            assert_eq!((answer.0, &answer.1["is_admin"]), (OK, &json!(false)));
+            assert_eq!(server.count(&has_role).await, 0, "{what}");
+        }
+        let again = format!(
+            "insert into logins (token_hash, id, account_id, kind, label, expires_at)
+             values (sha256('{}'), 'again {what}', '{}', 'app', 'test', now() + interval '1 day')
+             on conflict do nothing",
+            other.login.0,
+            other.id()
+        );
+        server.sql(&again).await;
+        // Refused at the next request, and with nothing but the login.
+        assert_eq!(code(&list().await), FORBIDDEN, "{what}");
+    }
+
+    // Whoever stops somebody and gives them the role in one press has stopped them.
+    let mut both = body.clone();
+    both["disabled"] = json!(true);
+    let answer = admin.call(Method::PUT, &path, Some(both)).await;
+    let now = (&answer.1["disabled"], &answer.1["is_admin"]);
+    assert_eq!(now, (&json!(true), &json!(false)));
+
+    let own = format!("/api/accounts/{id}");
+    for body in [json!({"is_admin": false}), json!({"disabled": true})] {
+        let answer = admin.call(Method::PUT, &own, Some(body)).await;
+        assert_eq!(code(&answer), CONFLICT);
+    }
+}
+
+/// Nobody but the person decides about their address, their name and their password.
+#[tokio::test]
+async fn administrators_change_nothing_else_of_others() {
+    let server = server().await;
+    let admin = administrator(&server).await;
+    let other = server.account().await;
+    let new = json!({"email": "new@example.com", "display_name": NAME, "password": PASSWORD});
+    let link = format!("/api/accounts/{}/password-link", other.id());
+    for path in ["/api/accounts", &link] {
+        let answer = server
+            .call(Method::POST, path, &admin, Some(new.clone()))
+            .await;
+        assert!(answer.0.is_client_error(), "{path}: {}", answer.0);
+    }
+    let path = format!("/api/accounts/{}", other.id());
+    let answer = server.call(Method::PUT, &path, &admin, Some(new)).await;
+    assert_eq!(answer.0, OK);
+    let account: Account = server.ask(Method::GET, "/api/account", &other, None).await;
+    assert_eq!(account, other.account);
+    assert_eq!(server.count("select count(*) from accounts").await, 2);
+}
+
+/// If the password stayed, whoever knew it would be in at the moment of 再開する, before the person has read a mail.
+#[tokio::test]
+async fn nothing_from_before_works_when_an_account_is_started_again() {
+    let server = server().await;
+    let admin = administrator(&server).await;
+    let (id, browser) = with_password(&server, EMAIL, NAME).await;
+    let app = DesktopApp::new(&server);
+    assert_eq!(app.log_in(EMAIL, PASSWORD).await.0, OK);
+    let link = link_from_before(&server, &id).await;
+    let path = format!("/api/accounts/{id}");
+    for disabled in [true, false] {
+        let body = Some(json!({ "disabled": disabled }));
+        let answer = server.call(Method::PUT, &path, &admin, body).await;
+        let now = (&answer.1["disabled"], &answer.1["has_password"]);
+        assert_eq!(now, (&json!(disabled), &json!(false)));
+    }
+    assert!(!browser.is_in().await && !app.is_in().await);
+    assert_eq!(code(&browser.log_in(EMAIL, PASSWORD).await), LOGIN_FAILED);
+    assert_eq!(code(&app.log_in(EMAIL, PASSWORD).await), LOGIN_FAILED);
+    assert_eq!(code(&browser.use_link(&link, OTHER).await), NOT_FOUND);
+    let marks = format!("select count(*) from known_browsers where account_id = '{id}'");
+    assert_eq!(server.count(&marks).await, 0);
+    // The way back.
+    let link = server.store.make_password_link(&id).await.unwrap().unwrap();
+    assert_eq!(browser.use_link(&link, OTHER).await.0, OK);
+}
+
+/// Two administrators take the role from each other, or stop each other, at the same moment.
+#[tokio::test]
+async fn one_administrator_is_always_left() {
+    let server = server().await;
+    let two = [administrator(&server).await, administrator(&server).await];
+    for body in [
+        json!({"is_admin": false}),
+        json!({"disabled": true}),
+        json!({"disabled": true, "is_admin": false}),
+    ] {
+        let mut first = 0;
+        for n in 0..40 {
+            let as_before =
+                "update accounts set password_hash = 'none', is_admin = true, disabled = false";
+            server.sql(as_before).await;
+            let a = server.log_in(two[0].id()).await;
+            let b = server.log_in(two[1].id()).await;
+            let end = async |who: &Somebody, whom: &Somebody| {
+                let path = format!("/api/accounts/{}", whom.id());
+                let answer = server
+                    .call(Method::PUT, &path, who, Some(body.clone()))
+                    .await;
+                (code(&answer).0, code(&answer).1.to_owned())
+            };
+            let answers = at_the_same_moment(n, end(&a, &b), end(&b, &a)).await;
+            let mut found = [answers.0.0, answers.1.0];
+            found.sort_unstable();
+            // Whoever was stopped before the request came in is not even logged in any more.
+            assert!(
+                [[200, 403], [200, 401]].contains(&found),
+                "{body} {n}: {answers:?}"
+            );
+            let left = "select count(*) from accounts where is_admin and not disabled";
+            assert_eq!(server.count(left).await, 1, "{body} {n}");
+            first += u32::from(answers.0.0 == 200);
+        }
+        assert!(first > 0 && first < 40, "{first} of 40");
+    }
+}
+
+/// The rescue and what the intruder still has under way.
+#[tokio::test]
+async fn an_administrator_who_is_shut_out_meanwhile_changes_nothing() {
+    let server = server().await;
+    let admin = administrator(&server).await;
+    let other = server.account().await;
+    let path = format!("/api/accounts/{}", other.id());
+    let is_changed = format!(
+        "select count(*) from accounts where id = '{}' and disabled",
+        other.id()
     );
-    assert_eq!(server.count(&links).await, 0);
-    assert!(
-        list()
+    for change in [
+        "delete from logins".to_owned(),
+        format!(
+            "update accounts set disabled = true where id = '{}'",
+            admin.id()
+        ),
+        format!(
+            "update accounts set is_admin = false where id = '{}'",
+            admin.id()
+        ),
+    ] {
+        let stop = Some(json!({"disabled": true}));
+        let stop = server.call(Method::PUT, &path, &admin, stop);
+        let answer = server
+            .overtake(("accounts", &admin.id().0), &change, stop)
+            .await;
+        assert_eq!(code(&answer), FORBIDDEN, "{change}");
+        assert_eq!(server.count(&is_changed).await, 0);
+        server
+            .sql("update accounts set disabled = false, is_admin = true")
+            .await;
+        let login = format!(
+            "insert into logins (token_hash, id, account_id, kind, label, expires_at)
+             values (sha256('{}'), 'again', '{}', 'app', 'test', now() + interval '1 day')
+             on conflict do nothing",
+            admin.login.0,
+            admin.id()
+        );
+        server.sql(&login).await;
+    }
+}
+
+/// For somebody who has forgotten the password and gets no mail. The page `/password` takes what it prints.
+#[tokio::test]
+async fn the_command_for_a_password_link() {
+    let server = server().await;
+    let (id, browser) = with_password(&server, EMAIL, NAME).await;
+    let command = async |email: &str| {
+        let made = clowdermeet_server::password_link(&server.store, "http://web.test", email);
+        made.await.map_err(|error| error.to_string())
+    };
+    let nobody = command("nobody@example.com").await.unwrap_err();
+    assert!(nobody.contains("no account has this address"), "{nobody}");
+    assert!(command("nobody").await.is_err());
+    assert_eq!(server.count("select count(*) from accounts").await, 1);
+    let stop = async |disabled: bool| {
+        let change = format!("update accounts set disabled = {disabled} where id = '{id}'");
+        server.sql(&change).await;
+    };
+    stop(true).await;
+    let stopped = command(EMAIL).await.unwrap_err();
+    assert!(stopped.contains("stopped"), "{stopped}");
+    stop(false).await;
+    // Neither of them has changed anything.
+    assert!(browser.is_in().await);
+
+    let link = command(" Sanka.A@Example.com. ").await.unwrap();
+    let token = link.strip_prefix("http://web.test/password#").unwrap();
+    assert!(!browser.is_in().await);
+    let link = PasswordLinkToken(token.to_owned());
+    let (status, value) = browser.use_link(&link, OTHER).await;
+    assert_eq!((status, &value["is_admin"]), (OK, &json!(false)));
+}
+
+/// Somebody has taken an account and changed its address too. The person has the mail to the old one, and shows it to
+/// whoever runs the server.
+#[tokio::test]
+async fn an_account_whose_address_was_changed_comes_back() {
+    let server = server().await;
+    let (id, thief) = with_password(&server, EMAIL, NAME).await;
+    let new = "thief@example.com";
+    // The mail reaches an address too that nobody has proven.
+    for is_proven in [false, true] {
+        let set = format!(
+            "update accounts set email_proven_at = case when {is_proven} then now() end;
+             delete from former_addresses;
+             insert into proofs (token_hash, purpose, email, account_id, needs_code, code_hash, expires_at)
+             values (sha256('change'), 'change', '{new}', '{id}', true, sha256('change:12345678'),
+                 now() + interval '1 hour')"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(set))
+            .execute(&server.pool)
             .await
-            .iter()
-            .any(|a| a.id == *admin.id() && a.has_password)
+            .unwrap();
+        server.mail.kept.lock().unwrap().clear();
+        let body = Some(json!({"proof": "change", "code": "12345678"}));
+        let changed = thief.call(Method::PUT, "/api/account/email", body).await;
+        assert_eq!(changed.0, OK, "{}", changed.1);
+        let mail = server.mail.wait_for(EMAIL, 1).await;
+        assert!(mail.subject.contains("メールアドレスが変更されました"));
+
+        // The command for a link knows who has had the address.
+        let origin = "http://web.test";
+        let link = async |email: &str| {
+            let made = clowdermeet_server::password_link(&server.store, origin, email).await;
+            made.map_err(|error| error.to_string())
+        };
+        let refused = link(EMAIL).await.unwrap_err();
+        assert!(
+            refused.contains(new) && refused.contains("set-address"),
+            "{refused}"
+        );
+        assert!(thief.is_in().await, "nothing has changed");
+
+        let set = clowdermeet_server::set_address(&server.store, new, EMAIL, true).await;
+        let next = set.unwrap();
+        assert!(!thief.is_in().await);
+        assert_eq!(code(&thief.log_in(new, PASSWORD).await), LOGIN_FAILED);
+        assert_eq!(code(&thief.log_in(EMAIL, PASSWORD).await), LOGIN_FAILED);
+        let proven = "select count(*) from accounts where email_proven_at is not null";
+        assert_eq!(server.count(proven).await, i64::from(is_proven));
+        // What the person does depends on whether a mail can bring the code.
+        assert_eq!(
+            next.contains("パスワードを忘れた方はこちら"),
+            is_proven,
+            "{next}"
+        );
+        assert_eq!(next.contains("password-link"), !is_proven, "{next}");
+        let link = link(EMAIL).await.unwrap();
+        let link = link.strip_prefix("http://web.test/password#").unwrap();
+        let link = PasswordLinkToken(link.to_owned());
+        assert_eq!(thief.use_link(&link, PASSWORD).await.0, OK);
+    }
+
+    // Only for 30 days, and only for the account that has had it.
+    let gone = "update former_addresses set left_at = now() - interval '30 days'";
+    server.sql(gone).await;
+    let refused = clowdermeet_server::password_link(&server.store, "http://web.test", new).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(
+        refused.contains("no account has this address,"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn the_command_for_another_address() {
+    let server = server().await;
+    let (id, browser) = with_password(&server, EMAIL, NAME).await;
+    let (_, other) = with_password(&server, EMAIL_B, NAME_B).await;
+    let set = async |present: &str, new: &str, has_mail: bool| {
+        let set = clowdermeet_server::set_address(&server.store, present, new, has_mail).await;
+        set.map_err(|error| error.to_string())
+    };
+    for (present, new, reason) in [
+        (
+            "nobody@example.com",
+            "new@example.com",
+            "no account has this address",
+        ),
+        ("nobody", "new@example.com", "no mail address"),
+        (EMAIL, "new@127.0.0.1", "no mail could reach"),
+        (EMAIL, "さとう@example.com", "no mail could reach"),
+        (EMAIL, " Sanka.B@Example.com. ", "another account"),
+        (EMAIL, " Sanka.A@Example.com. ", "the same"),
+    ] {
+        let refused = set(present, new, true).await.unwrap_err();
+        assert!(refused.contains(reason), "{present} {new}: {refused}");
+        assert!(refused.contains("nothing was changed") || reason.starts_with("no mail"));
+    }
+    assert!(browser.is_in().await, "nothing has changed");
+
+    let proven = "select count(*) from accounts where email_proven_at is not null";
+    let next = set(EMAIL, " New@Example.com ", true).await.unwrap();
+    assert!(
+        next.contains("new@example.com") && next.contains("password-link"),
+        "{next}"
+    );
+    assert!(!browser.is_in().await && other.is_in().await);
+    assert_eq!(
+        code(&browser.log_in("new@example.com", PASSWORD).await),
+        LOGIN_FAILED
+    );
+    assert_eq!(
+        server.count(proven).await,
+        0,
+        "nobody has shown that it is theirs"
     );
 
-    // Everybody who is logged in learns the names of the others, but nothing else.
-    let body: PeopleList = server.ask(Method::GET, "/api/people", &admin, None).await;
-    let person = Person {
-        id: account.id.clone(),
-        display_name: "参加者C".into(),
+    // One that another account has had and proven says nothing about this one.
+    let had = "insert into former_addresses (account_id, email, proven_at)
+        select id, 'other@example.com', now() from accounts where email = $1";
+    sqlx::query(had)
+        .bind(EMAIL_B)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let theirs = |days: u32| {
+        format!(
+            "insert into former_addresses (account_id, email, proven_at, left_at)
+             values ('{id}', 'before{days}@example.com', now(), now() - interval '{days} days')"
+        )
     };
-    assert_eq!(body.people, [person]);
-    update(&path, "sanka.c@example.com", "参加者C", true).await;
-    let body: PeopleList = server.ask(Method::GET, "/api/people", &admin, None).await;
-    assert_eq!(body.people, []);
+    for days in [29, 30] {
+        server.sql(&theirs(days)).await;
+    }
+    // A stopped account stays stopped.
+    server
+        .sql(&format!(
+            "update accounts set disabled = true where id = '{id}'"
+        ))
+        .await;
+    let mut present = "new@example.com";
+    for (new, has_mail, is_proven) in [
+        ("other@example.com", true, false),
+        ("before30@example.com", true, false),
+        ("before29@example.com", true, true),
+        // It is proven, but there is no mail that could bring a code.
+        ("before29@example.com", false, true),
+    ] {
+        if new == present {
+            set(present, "between@example.com", true).await.unwrap();
+            present = "between@example.com";
+        }
+        let next = set(present, new, has_mail).await.unwrap();
+        assert!(next.contains("stopped"), "{next}");
+        assert_eq!(
+            next.contains("password-link"),
+            !(is_proven && has_mail),
+            "{next}"
+        );
+        assert_eq!(server.count(proven).await, i64::from(is_proven), "{new}");
+        present = new;
+    }
+    let stopped = "select count(*) from accounts where disabled";
+    assert_eq!(server.count(stopped).await, 1);
 }
 
 /// Also those who should not be in it: whoever has lost the account to somebody else gets it back this way.
@@ -902,8 +1014,7 @@ async fn a_link_for_an_account_with_a_password_shuts_everybody_out_of_it() {
     let joined = browser.come_in(&room.invite).await;
     assert_eq!(joined.role, Role::CoHost);
 
-    let make = format!("/api/accounts/{id}/password-link");
-    let made: PasswordLink = server.ask(Method::POST, &make, &admin, None).await;
+    let link = server.store.make_password_link(&id).await.unwrap().unwrap();
     assert!(!browser.is_in().await && !app.is_in().await);
     // In the call too, where they stay as a guest.
     server.until_shown(&joined, Role::Guest).await;
@@ -914,8 +1025,6 @@ async fn a_link_for_an_account_with_a_password_shuts_everybody_out_of_it() {
     assert_eq!(code(&browser.log_in(EMAIL, PASSWORD).await), LOGIN_FAILED);
     assert_eq!(code(&app.log_in(EMAIL, PASSWORD).await), LOGIN_FAILED);
 
-    let (_, link) = made.url.split_once("/password#").unwrap();
-    let link = PasswordLinkToken(link.to_owned());
     assert_eq!(browser.use_link(&link, OTHER).await.0, OK);
     let (status, value) = browser
         .call_as(
@@ -939,9 +1048,7 @@ async fn stopping_an_account_ends_everything_that_it_had() {
     let link = link_from_before(&server, &host.id).await;
     let path = format!("/api/accounts/{}", host.id);
     let set = async |disabled: bool| {
-        let body = json!({
-            "email": host.email, "display_name": host.display_name, "disabled": disabled,
-        });
+        let body = json!({ "disabled": disabled });
         let account: ManagedAccount = server.ask(Method::PUT, &path, &admin, Some(body)).await;
         assert_eq!(account.disabled, disabled);
     };
@@ -951,9 +1058,6 @@ async fn stopping_an_account_ends_everything_that_it_had() {
     assert_eq!(code(&answer), LOGIN_REQUIRED);
     assert_eq!(server.delete(&room.host).await.0, StatusCode::FORBIDDEN);
     server.until_shown(&room.host, Role::Guest).await;
-    let make = format!("{path}/password-link");
-    let answer = server.call(Method::POST, &make, &admin, None).await;
-    assert_eq!(code(&answer), CONFLICT);
     let browser = Browser::new(&server);
     assert_eq!(code(&browser.use_link(&link, PASSWORD).await), NOT_FOUND);
     let store = server.store.make_password_link(&host.id).await.unwrap();
@@ -968,9 +1072,11 @@ async fn stopping_an_account_ends_everything_that_it_had() {
     let answer = server.call(Method::GET, own, room.host.login(), None).await;
     assert_eq!(code(&answer), LOGIN_REQUIRED);
     assert_eq!(code(&browser.use_link(&link, PASSWORD).await), NOT_FOUND);
-    // The host finds the meeting again.
-    let again = server.log_in(&host.id).await;
-    assert_eq!(server.meeting(&again, &room.id).await.role, Role::Host);
+    // The host finds the meeting again, with a new password.
+    let link = server.store.make_password_link(&host.id).await.unwrap();
+    assert_eq!(browser.use_link(&link.unwrap(), PASSWORD).await.0, OK);
+    let again = server.meeting(browser.login(), &room.id).await;
+    assert_eq!(again.role, Role::Host);
 }
 
 #[tokio::test]
@@ -1016,11 +1122,7 @@ async fn everybody_who_cannot_log_in_gets_the_same_answer() {
     let (stopped, _) = with_password(&server, "sanka.b@example.com", "参加者B").await;
     let stop = format!("update accounts set disabled = true where id = '{stopped}'");
     server.sql(&stop).await;
-    let without = server
-        .store
-        .create_account("sanka.c@example.com", "参加者C")
-        .await;
-    without.unwrap().unwrap();
+    with_link(&server, "sanka.c@example.com", "参加者C").await;
 
     let mut answers = Vec::new();
     for (email, password) in [
@@ -1064,8 +1166,7 @@ async fn everybody_who_cannot_log_in_gets_the_same_answer() {
 #[tokio::test]
 async fn the_same_password_can_be_typed_in_several_ways() {
     let server = server().await;
-    let created = server.store.create_account(EMAIL, NAME).await.unwrap();
-    let (_, link) = created.unwrap();
+    let (_, link) = with_link(&server, EMAIL, NAME).await;
     let browser = Browser::new(&server);
     let set = browser
         .use_link(&link, "ガッコウノ カエリミチ abc123")
@@ -1098,8 +1199,15 @@ async fn after_five_wrong_passwords_there_is_a_wait() {
             assert_eq!(code(&stranger.log_in(email, password).await), WAIT);
         }
         // Another spelling of the address is no way around it.
-        let spelled = format!(" {} ", email.to_uppercase());
-        assert_eq!(code(&stranger.log_in(&spelled, password).await), WAIT);
+        let spelled = email.to_uppercase();
+        for spelled in [
+            format!(" {spelled} "),
+            format!("{spelled}."),
+            format!("{spelled}。"),
+        ] {
+            let answer = stranger.log_in(&spelled, password).await;
+            assert_eq!(code(&answer), WAIT, "{spelled}");
+        }
         assert_eq!(server.app.passwords.hashes(), before);
     }
     // The browser in which somebody has logged in before has a count of its own, also when logged out.
@@ -1207,11 +1315,7 @@ async fn an_account_knows_only_the_devices_that_were_used_last() {
 async fn getting_into_one_account_does_not_help_to_guess_another() {
     let server = server().await;
     let (_, browser) = with_password(&server, EMAIL, NAME).await;
-    let created = server
-        .store
-        .create_account("sanka.b@example.com", "参加者B")
-        .await;
-    let (_, link) = created.unwrap().unwrap();
+    let (_, link) = with_link(&server, EMAIL_B, NAME_B).await;
     assert_eq!(browser.use_link(&link, OTHER).await.0, OK);
     // This browser is known to both now.
     for _ in 0..5 {
@@ -1329,11 +1433,8 @@ async fn logging_in_again_in_the_same_browser_keeps_the_call() {
     assert!(!before.is_in().await, "the old one is worth nothing");
     assert_eq!(stop(&browser).await, OK);
     // The same with a link, which is for another account here.
-    let created = server
-        .store
-        .create_account("sanka.c@example.com", "参加者C");
-    let (account, link) = created.await.unwrap().unwrap();
-    invite_as_co_host(&server, &room, &account.id).await;
+    let (account, link) = with_link(&server, "sanka.c@example.com", "参加者C").await;
+    invite_as_co_host(&server, &room, &account).await;
     let before = browser.copy();
     assert_eq!(browser.use_link(&link, OTHER).await.0, OK);
     assert!(!before.is_in().await);
@@ -1355,8 +1456,7 @@ async fn logging_in_again_keeps_the_request_to_come_in() {
     let room = server.room().await;
     server.set_guest_entry(&room, "ask").await;
     let (_, browser) = with_password(&server, EMAIL, NAME).await;
-    let created = server.store.create_account(EMAIL_B, NAME_B).await.unwrap();
-    let (_, link) = created.unwrap();
+    let (_, link) = with_link(&server, EMAIL_B, NAME_B).await;
     let path = format!("/api/invites/{}/requests", room.invite.0);
     let name = Some(json!({"display_name": "Someone"}));
     assert_eq!(browser.call(Method::POST, &path, name).await.0, OK);
@@ -1441,15 +1541,20 @@ async fn a_login_that_is_under_way_does_not_survive_what_ends_all_of_them() {
     assert!(log_in().await.is_some());
 
     // Stopped.
+    let admin = administrator(&server).await;
     let set = async |disabled: bool| {
-        let updated = store.update_account(&id, EMAIL, NAME, disabled).await;
-        updated.unwrap().unwrap();
+        let updated = store.update_account(&admin.login, &id, Some(disabled), None);
+        updated.await.unwrap().unwrap();
     };
     set(true).await;
     assert!(log_in().await.is_none());
     set(false).await;
+    assert!(log_in().await.is_none(), "the password from before is gone");
     let left = format!("select count(*) from logins where account_id = '{id}'");
     assert_eq!(server.count(&left).await, 0, "from before it was stopped");
+    let same_password = "update accounts set password_hash = $2 where id = $1";
+    let same_password = sqlx::query(same_password).bind(&id.0).bind(&verified);
+    same_password.execute(&server.pool).await.unwrap();
     // The password was changed.
     assert_eq!(browser.log_in(EMAIL, PASSWORD).await.0, OK);
     assert_eq!(browser.change_password(PASSWORD, OTHER).await.0, OK);
@@ -1572,11 +1677,10 @@ async fn ending_all_logins_and_logging_in_at_the_same_moment() {
         let hash = sqlx::query_scalar(hash).bind(&id.0);
         let hash: String = hash.fetch_one(&server.pool).await.unwrap();
         let set = async |disabled: bool| {
-            let body = json!({"email": EMAIL, "display_name": NAME, "disabled": disabled});
+            let body = json!({ "disabled": disabled });
             let _: ManagedAccount = server.ask(Method::PUT, &account, &admin, Some(body)).await;
         };
         let known = browser.copy();
-        let make = format!("{account}/password-link");
         let answers = tokio::join!(
             async {
                 after(n / 2).await;
@@ -1584,12 +1688,13 @@ async fn ending_all_logins_and_logging_in_at_the_same_moment() {
             },
             known.log_in(EMAIL, passwords[0]),
             server.call(Method::POST, APP_TOKEN, (), Some(fetch)),
-            server.call(Method::POST, &make, &admin, None),
+            server.store.make_password_link(&id),
             app.log_in(EMAIL, passwords[0]),
         );
-        for (status, value) in [&answers.1, &answers.2, &answers.3, &answers.4] {
+        for (status, value) in [&answers.1, &answers.2, &answers.4] {
             assert!(!status.is_server_error(), "{value}");
         }
+        assert!(answers.3.is_ok(), "round {n}");
         set(false).await;
         assert_eq!(server.count(&left).await, 0, "round {n}");
         let links = format!("select count(*) from password_links where account_id = '{id}'");
@@ -1783,7 +1888,7 @@ async fn the_desktop_app_logs_in_with_a_password() {
     let (status, value) = app.log_in(" Sanka.A@Example.COM ", PASSWORD).await;
     assert_eq!(status, OK, "{value}");
     let account = json!({
-        "id": id, "email": EMAIL, "display_name": NAME, "is_admin": true,
+        "id": id, "email": EMAIL, "display_name": NAME, "is_admin": true, "email_proven": false,
     });
     assert_eq!(value["account"], account);
     for secret in ["login_token", "mark"] {
@@ -1809,19 +1914,7 @@ async fn the_desktop_app_logs_in_with_a_password() {
         (Method::GET, "/api/people", None),
         (Method::GET, "/api/rooms", None),
         (Method::GET, "/api/accounts", None),
-        (
-            Method::POST,
-            "/api/accounts",
-            Some(json!({"email": EMAIL_B, "display_name": NAME_B})),
-        ),
-        (
-            Method::PUT,
-            &other,
-            Some(json!({
-                "email": "sanka.c@example.com", "display_name": "参加者C", "disabled": false,
-            })),
-        ),
-        (Method::POST, &format!("{other}/password-link"), None),
+        (Method::PUT, &other, Some(json!({"disabled": true}))),
         (Method::DELETE, "/api/account/logins", None),
     ] {
         let answer = app.call(method.clone(), path, body).await;
@@ -2260,7 +2353,9 @@ async fn the_login_of_an_app_makes_no_other_one() {
     let body = json!({
         "email": admin.account.email, "display_name": admin.account.display_name, "disabled": false,
         "password": login, "current": login, "new": OTHER, "mark": login, "challenge": CHALLENGE,
-        "code": login, "verifier": "abc", "token": login, "request": login,
+        "code": login, "verifier": "abc", "token": login, "request": login, "proof": login,
+        "link": login, "current_password": login, "is_admin": true, "who": "link", "domains": [],
+        "max_uses": 1, "co_host": false,
     });
     let cookie = format!("clowdermeet-login={login}");
     let bearer = format!("Bearer {login}");
@@ -2285,9 +2380,10 @@ async fn the_login_of_an_app_makes_no_other_one() {
             let what = format!("{method} {path} {way:?}");
             assert!(!answer.headers().contains_key(header::SET_COOKIE), "{what}");
             let (status, value) = answer_of(answer).await;
-            let gives_one = ["login_token", "code", "url"]
-                .iter()
-                .any(|secret| value.get(secret).is_some());
+            let url = value["url"].as_str().unwrap_or_default();
+            let gives_one = value.get("login_token").is_some()
+                || value.get("code").is_some()
+                || url.contains("/password#");
             assert!(!status.is_success() || !gives_one, "{what}: {value}");
             asked += 1;
         }
@@ -2440,12 +2536,38 @@ async fn the_database_has_no_secret() {
     let app = DesktopApp::new(&server);
     let (_, entered) = app.log_in(EMAIL, PASSWORD).await;
     let entered: AppLoginResponse = serde_json::from_value(entered).unwrap();
-    let created = server.store.create_account(EMAIL_B, NAME_B).await.unwrap();
-    let (_, link) = created.unwrap();
+    let (_, link) = with_link(&server, EMAIL_B, NAME_B).await;
     server.set_guest_entry(&room, "ask").await;
     let ask = format!("/api/invites/{}/requests", room.invite.0);
     let name = Some(json!({"display_name": "Someone"}));
     let asked: EntryRequestCreated = server.ask(Method::POST, &ask, (), name).await;
+
+    // Somebody is registering with a link, and somebody has changed their address.
+    let admin = administrator(&server).await;
+    let one = Some(json!({"max_uses": 1}));
+    let made = server.ask(Method::POST, "/api/registration-links", &admin, one);
+    let made: RegistrationLinkCreated = made.await;
+    let registering = RegistrationLinkToken::from_link(&made.url).unwrap();
+    let mut proofs = Vec::new();
+    for (email, path, who) in [
+        (
+            "sanka.c@example.com",
+            "/api/registrations",
+            Caller::default(),
+        ),
+        ("sanka.d@example.com", "/api/account/email", browser.login()),
+        ("sanka.e@example.com", "/api/account/email", browser.login()),
+    ] {
+        let body = json!({"email": email, "link": registering, "current_password": PASSWORD});
+        let started: ProofStarted = server.ask(Method::POST, path, who, Some(body)).await;
+        proofs.push((started.proof, server.mail.code_for(email, 1).await));
+        if email == "sanka.d@example.com" {
+            let (proof, code) = &proofs[1];
+            let body = Some(json!({"proof": proof, "code": code}));
+            let changed = server.call(Method::PUT, path, browser.login(), body).await;
+            assert_eq!(changed.0, OK, "{}", changed.1);
+        }
+    }
 
     let mut everything = String::new();
     let tables = "select string_agg(table_name, ' ') from information_schema.tables
@@ -2458,6 +2580,7 @@ async fn the_database_has_no_secret() {
         let text = format!("select coalesce(string_agg(t::text, ''), '') from {table} t");
         let text = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(text));
         let text = text.fetch_one(&server.pool).await.unwrap();
+        // Nobody records here.
         let is_empty = ["recordings", "video_jobs"].contains(&table);
         assert_eq!(text.is_empty(), is_empty, "{table}");
         everything += &text;
@@ -2472,9 +2595,18 @@ async fn the_database_has_no_secret() {
         ("password link", &link.0),
         ("request", &asked.request.0),
         ("password", &PASSWORD.to_owned()),
+        ("link for registering", &registering.0),
+        ("proof", &proofs[0].0.0),
+        ("code", &proofs[0].1.0),
+        ("proof of an account", &proofs[2].0.0),
+        ("code of an account", &proofs[2].1.0),
     ] {
         assert!(!everything.contains(secret), "{what}");
     }
+    // Nobody who reads the database can find a code by trying all of them.
+    let plain = "select count(*) from proofs where code_hash = sha256($1::bytea)";
+    let plain = sqlx::query_scalar::<_, i64>(plain).bind(proofs[0].1.0.as_bytes());
+    assert_eq!(plain.fetch_one(&server.pool).await.unwrap(), 0);
     // This one is there on purpose, because the host has to see it again. It makes nobody more than a guest.
     assert!(everything.contains(&room.invite.0));
 }

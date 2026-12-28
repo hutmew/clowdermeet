@@ -92,8 +92,7 @@ impl Server {
 }
 
 fn refuse(status: StatusCode, code: ErrorCode) -> Response {
-    let message = String::new();
-    (status, Json(ApiError { code, message })).into_response()
+    (status, Json(ApiError::new(code, ""))).into_response()
 }
 
 fn account() -> Account {
@@ -102,6 +101,7 @@ fn account() -> Account {
         email: "a@example.com".into(),
         display_name: "参加者A".into(),
         is_admin: false,
+        email_proven: true,
     }
 }
 

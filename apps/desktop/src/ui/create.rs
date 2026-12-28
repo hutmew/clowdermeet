@@ -3,7 +3,8 @@
 use std::rc::Rc;
 
 use clowdermeet_protocol::{
-    CreateRoomRequest, ErrorCode, GuestEntry, InvitedAccount, InvitedPerson, RecordingAccess,
+    CreateRoomRequest, ErrorCode, GuestEntry, InvitedAddress, InvitedPerson, KnownPerson,
+    RecordingAccess,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -16,7 +17,9 @@ use super::choice::{guest_entry, recording_access};
 use super::field::{State, field};
 use super::icon::{self, Icon};
 use super::page::{Page, home_button, intro, landing, problem, sentences};
-use super::people_picker::{Keep, OnStep, People, Step, invited_people};
+use super::people_picker::{
+    Invite, Keep, OnStep, People, Step, first_id, invited_people, refused_address,
+};
 use super::shared::Shared;
 use super::space::Space;
 use super::words::meeting as words;
@@ -36,7 +39,7 @@ pub struct Create {
     failed: Option<SharedString>,
     keep: Keep,
     page: Page,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 4],
 }
 
 impl EventEmitter<Go> for Create {}
@@ -55,6 +58,7 @@ impl Create {
             title.focus(window, cx);
             title.select_all(window, cx);
         });
+        let keep = Keep::new(&shared, window, cx);
         let subscriptions = [
             cx.subscribe_in(&title, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => {
@@ -65,6 +69,13 @@ impl Create {
                 _ => {}
             }),
             cx.observe(login, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&keep.address, window, |this, _, Invite, window, cx| {
+                if this.invite_typed(window, cx) {
+                    // The field goes away with the last one.
+                    this.keep.go_on(this.invited.len(), false, window, cx);
+                }
+            }),
+            cx.observe(&keep.address, |_, _, cx| cx.notify()),
         ];
         let page = Page::new(Behind::Lines, &shared, cx);
         let mut create = Self {
@@ -79,7 +90,7 @@ impl Create {
             recording_access: RecordingAccess::Hosts,
             creating: None,
             failed: None,
-            keep: Keep::new(cx),
+            keep,
             page,
             _subscriptions: subscriptions,
         };
@@ -113,19 +124,41 @@ impl Create {
         cx.notify();
     }
 
+    fn add(&mut self, person: KnownPerson) {
+        self.invited.push(InvitedPerson {
+            id: first_id(&person.email),
+            email: Some(person.email),
+            display_name: person.display_name,
+            co_host: false,
+        });
+    }
+
+    /// Whoever has the address in the field. False if nobody can be invited by that.
+    fn invite_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let person = self.keep.address.update(cx, |address, cx| {
+            address.take(&self.invited, &self.people, window, cx)
+        });
+        let Some(person) = person else {
+            return false;
+        };
+        self.add(person);
+        cx.notify();
+        true
+    }
+
     fn step(&mut self, step: Step, cx: &mut Context<Self>) {
+        // It was about the list as it was.
+        let address = &self.keep.address;
+        address.update(cx, |address, cx| address.refuse(None, cx));
         match step {
-            Step::Add(person) => self.invited.push(InvitedPerson {
-                person,
-                co_host: false,
-            }),
-            Step::CoHost(account, co_host) => {
+            Step::Add(person) => self.add(person),
+            Step::CoHost(id, co_host) => {
                 let mut invited = self.invited.iter_mut();
-                if let Some(one) = invited.find(|one| one.person.id == account) {
+                if let Some(one) = invited.find(|one| one.id == id) {
                     one.co_host = co_host;
                 }
             }
-            Step::Remove(account) => self.invited.retain(|one| one.person.id != account),
+            Step::Remove(id) => self.invited.retain(|one| one.id != id),
             Step::Retry => self.ask_for_people(cx),
         }
         cx.notify();
@@ -143,16 +176,22 @@ impl Create {
             cx.notify();
             return;
         }
+        // Otherwise there would be a meeting without somebody who was typed, and nothing would say so.
+        let address = self.keep.address.clone();
+        if !address.read(cx).is_blank(cx) && !self.invite_typed(window, cx) {
+            return address.update(cx, |address, cx| address.focus(window, cx));
+        }
+        address.update(cx, |address, cx| address.refuse(None, cx));
         let answer = self.shared.backend.create(CreateRoomRequest {
             title,
-            invited: self.invited.iter().map(as_account).collect(),
+            invited: self.invited.iter().filter_map(as_address).collect(),
             guest_entry: self.guest_entry,
             recording_access: self.recording_access,
         });
         self.failed = None;
-        self.creating = Some(cx.spawn(async move |this, cx| {
+        self.creating = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.creating = None;
                 match answer {
                     Ok(meeting) => cx.emit(Go::Meeting {
@@ -160,11 +199,7 @@ impl Create {
                         is_new: true,
                     }),
                     Err(failure) => {
-                        this.failed = Some(match failure {
-                            // The server itself does not know why.
-                            Failure::Refused(ErrorCode::Internal) => words::CREATE_FAILED.into(),
-                            _ => failure.to_string().into(),
-                        });
+                        this.explain(&failure, window, cx);
                         this.shared
                             .login
                             .update(cx, |login, cx| login.heard(&failure, cx));
@@ -175,13 +210,30 @@ impl Create {
         }));
         cx.notify();
     }
+
+    /// Says it at the field for an address if it is about one of those.
+    fn explain(&mut self, failure: &Failure, window: &mut Window, cx: &mut Context<Self>) {
+        let refused = refused_address(failure).filter(|_| !self.invited.is_empty());
+        if refused.is_some() {
+            return self.keep.address.update(cx, |address, cx| {
+                address.refuse(refused, cx);
+                address.focus(window, cx);
+            });
+        }
+        self.failed = Some(match failure {
+            // The server itself does not know why.
+            Failure::Refused(ErrorCode::Internal) => words::CREATE_FAILED.into(),
+            failure => failure.to_string().into(),
+        });
+    }
 }
 
-fn as_account(InvitedPerson { person, co_host }: &InvitedPerson) -> InvitedAccount {
-    InvitedAccount {
-        account_id: person.id.clone(),
+/// Everybody has one here, because nobody gets on the list in another way.
+fn as_address(InvitedPerson { email, co_host, .. }: &InvitedPerson) -> Option<InvitedAddress> {
+    Some(InvitedAddress {
+        email: email.clone()?,
         co_host: *co_host,
-    }
+    })
 }
 
 impl Render for Create {

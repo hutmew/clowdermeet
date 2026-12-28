@@ -62,6 +62,13 @@ impl Skin {
         words: theme::BUTTON_WIDE,
         ..Self::BARE
     };
+    /// Only its words, for what few people need.
+    pub const PLAIN: Self = Self {
+        face_hover: theme::CLEAR,
+        ink: theme::ACCENT,
+        ink_hover: theme::ACCENT,
+        ..Self::BARE
+    };
     pub const DANGER: Self = Self {
         face: theme::RED_BG,
         face_hover: theme::FLOAT,

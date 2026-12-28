@@ -36,7 +36,7 @@ const names = Object.keys(tones) as Name[];
 
 /** The same for everybody. */
 let link: string;
-/** With this one somebody who is invited sets their password. */
+/** With this one somebody who is invited registers. */
 let invitation: string;
 let host: WebPerson;
 let coHost: WebPerson;
@@ -381,7 +381,7 @@ describe("who may see the recordings", () => {
     stranger = await WebPerson.open(stack, "他人", { hertz: 1200, colour: "yellow" });
     // An administrator, which is worth nothing in the meetings of others.
     const login = newLogin("stranger");
-    await stranger.setPassword(await stack.account(login.email), login);
+    await stranger.setPassword(await stack.command("admin-link", login.email), login);
     const others = await createMeeting(stranger, { title: "別の集まり" });
     await coHost.newTab();
     await Promise.all([coHost.join(link), late.join(link), stranger.join(others)]);
@@ -509,7 +509,7 @@ describe("who comes in, and who may do what, during a recording", () => {
     }
 
     invited = await WebPerson.open(stack, "招待", { hertz: 1200, colour: "yellow" });
-    await invited.setPassword(invitation, logins.招待);
+    await invited.register(invitation, logins.招待);
     await invited.page.getByRole("link", { name: "通し確認に参加する" }).click();
     await invited.enter();
     times.invitedIn = Date.now();
@@ -562,6 +562,18 @@ describe("who comes in, and who may do what, during a recording", () => {
     talkIsRight("遅刻", sound, zero, late, 0.5, files.at(times.reloaded));
     talkIsRight("遅刻", sound, zero, late, gap[1] + 1, end);
     talkIsRight("招待", files.only("招待").sound, zero, invited, files.at(times.invitedIn) + 2.5, end);
+  });
+
+  it("the co-host forgets the password: the desktop is logged out, and a guest until it logs in again", async () => {
+    const others = { 司会: isHost, 相方: isCoHost, 遅刻: isGuest, 招待: isInvited };
+    await allSee({ ...others, 机上: isCoHost }, [host, coHost, desktop]);
+    Object.assign(logins.相方, { password: newLogin("co-host").password });
+    await coHost.resetPassword(logins.相方);
+    // The browser has the new login, and its call goes on with that.
+    await allSee({ ...others, 机上: isGuest }, [host, coHost, desktop]);
+    assert.equal(await desktop.shows("recording"), false);
+    await desktop.logIn(coHost);
+    await allSee({ ...others, 机上: isCoHost }, [host, coHost, desktop]);
   });
 });
 
@@ -643,7 +655,7 @@ describe("somebody uses it for the first time", () => {
     await page.addInitScript(() => {
       navigator.clipboard.writeText = async (text) => void Object.assign(window, { copied: text });
     });
-    await first.setPassword(await stack.account(login.email), login);
+    await first.setPassword(await stack.command("admin-link", login.email), login);
     await page.getByText("まだミーティングはありません。").waitFor();
     await createMeeting(first, { title: "初回", guestEntry: "許可", access: "参加者全員" });
     await first.press("招待リンクをコピー");

@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 use clowdermeet_protocol::*;
-use clowdermeet_server::Store;
 use livekit::prelude::ConnectionState;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
@@ -17,6 +16,7 @@ mod support;
 use support::clicks::{fits, sound};
 use support::live::sound::{random, read_wav};
 use support::live::{Api, Client, InCall, account, running_egress, var, video_running};
+use support::program::program_in;
 
 /// The stack has one address for the server.
 static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -32,20 +32,18 @@ async fn seconds(count: f64) {
 struct Program {
     child: Child,
     api: Api,
-    /// Without .env, so that it only has what the stack says.
+    /// Its .env is empty, so that it only has what the stack says.
     folder: TempDir,
 }
 
 /// Starts the program with some other variables, and writes what it says into `folder`.
 fn spawn(folder: &Path, changes: &[(&str, &str)]) -> Child {
     let log = File::create(folder.join("log")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_clowdermeet-server"))
-        .current_dir(folder)
+    program_in(folder)
         .envs(changes.iter().copied())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .env("RUST_LOG", "info,libwebrtc=error")
-        .kill_on_drop(true)
         .spawn()
         .unwrap()
 }
@@ -109,9 +107,8 @@ impl Meeting {
     async fn begin(api: &Api) -> Self {
         static MEETINGS: AtomicUsize = AtomicUsize::new(1);
         // The same database as the program's, where all meetings of these tests are.
-        let store = Store::open(&var("DATABASE_URL")).await.unwrap();
         let name = format!("参加者A {}", MEETINGS.fetch_add(1, SeqCst));
-        let host = account(&store, &name).await;
+        let host = account(&var("DATABASE_URL"), &name).await;
         let (_, invite) = api.create(&host, RecordingAccess::Everyone, &[]).await;
         let host = api.join(&invite, "参加者A", Some(&host)).await;
         let guest = api.join(&invite, "参加者B", None).await;

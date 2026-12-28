@@ -2,11 +2,11 @@ import type {
   Account,
   AccountId,
   AccountList,
+  ApiError,
   AppLoginApproval,
   AppLoginRequest,
   ChangePasswordRequest,
-  CreateAccountRequest,
-  CreateAccountResponse,
+  CodeRequest,
   CreateRoomRequest,
   EntryAnswer,
   EntryDecision,
@@ -15,27 +15,45 @@ import type {
   EntryRequestList,
   EntryRequestProof,
   ErrorCode,
+  FinishNewEmailRequest,
+  FinishPasswordResetRequest,
+  FinishRegistrationRequest,
   GuestEntry,
   GuestEntrySetting,
   InviteInfo,
+  InvitedAddress,
+  InvitedId,
   InvitedSetting,
   JoinRequest,
   JoinResponse,
   LoginId,
   LoginList,
+  LoginOptions,
   LoginRequest,
   ManagedAccount,
   Meeting,
   MeetingList,
-  PasswordLink,
+  NewEmailRequest,
+  NewRegistrationLink,
   PasswordLinkInfo,
   PasswordLinkRequest,
+  PasswordResetRequest,
   PeopleList,
+  ProofRequest,
+  ProofStarted,
+  ProofToken,
   RecordingAccess,
   RecordingAccessSetting,
   RecordingList,
   RecordingMode,
   RecordingState,
+  RegisteringChange,
+  RegisteringSettings,
+  RegistrationLinkCreated,
+  RegistrationLinkId,
+  RegistrationLinkList,
+  RegistrationLinkRequest,
+  RegistrationRequest,
   RemovalRequest,
   SetPasswordRequest,
   StartRecordingRequest,
@@ -44,7 +62,16 @@ import type {
 } from "./generated/protocol";
 import { clockOffset } from "./logic/recording";
 
-export type ApiFailure = { kind: "unreachable" } | { kind: "api"; code: ErrorCode };
+export type ApiFailure =
+  | { kind: "unreachable" }
+  | {
+      kind: "api";
+      code: ErrorCode;
+      /** With `too_often`: when it goes on. */
+      waitSeconds?: number;
+      /** With `address_unknown`: which one. */
+      email?: string;
+    };
 
 export class ApiRequestError extends Error {
   constructor(readonly failure: ApiFailure) {
@@ -55,6 +82,9 @@ export class ApiRequestError extends Error {
 export function toApiFailure(error: unknown): ApiFailure {
   return error instanceof ApiRequestError ? error.failure : { kind: "api", code: "internal" };
 }
+
+/** What the server has refused with, if it has answered at all. */
+export const codeOf = (failure: ApiFailure): ErrorCode | null => (failure.kind === "api" ? failure.code : null);
 
 type Options = { method?: string; body?: unknown; session?: string; timeoutMs?: number };
 
@@ -80,9 +110,9 @@ async function send(path: string, options: Options = {}): Promise<Response> {
 }
 
 async function readFailure(response: Response): Promise<ApiFailure> {
-  const body: unknown = await response.json().catch(() => null);
-  if (body && typeof body === "object" && "code" in body && typeof body.code === "string") {
-    return { kind: "api", code: body.code as ErrorCode };
+  const body = (await response.json().catch(() => null)) as Partial<ApiError> | null;
+  if (typeof body?.code === "string") {
+    return { kind: "api", code: body.code, waitSeconds: body.wait_seconds, email: body.email };
   }
   // A 5xx without an ApiError body did not come from our server: the dev proxy answers so when
   // nothing is listening behind it.
@@ -125,6 +155,34 @@ export const readPasswordLink = (body: PasswordLinkRequest) => json<PasswordLink
 /** Logs this browser in as well. */
 export const setPassword = (body: SetPasswordRequest) => json<Account>("/api/password-links/use", post(body));
 
+/** How people get an account here, and whether this server sends mail. Works without a login, as all that follows. */
+export const getLoginOptions = () => json<LoginOptions>("/api/login");
+
+// Registering, and a new password for whoever has forgotten theirs: first a mail to the address, then the code from it,
+// and then the end of it, which logs this browser in. `account.ts` has what a page needs of the last two.
+
+/** Whether somebody can register with this link. */
+export const readRegistrationLink = (body: RegistrationLinkRequest) => done("/api/registration-links/read", post(body));
+
+export const startRegistering = (body: RegistrationRequest) => json<ProofStarted>("/api/registrations", post(body));
+
+/** The answer is the same whether somebody has this address or not. */
+export const startPasswordReset = (email: string) =>
+  json<ProofStarted>("/api/password-resets", post({ email, mark: null } satisfies PasswordResetRequest));
+
+/** Not for another address of an account, which `finishNewEmail` takes the code for. */
+export const sendCode = (body: CodeRequest) => done("/api/proofs/code", post(body));
+
+/** A new code. The one before no longer counts. */
+export const sendCodeAgain = (proof: ProofToken) =>
+  done("/api/proofs/mail", post({ proof, mark: null } satisfies ProofRequest));
+
+export const finishRegistration = (body: FinishRegistrationRequest) =>
+  json<Account>("/api/registrations/finish", post(body));
+
+export const finishPasswordReset = (body: FinishPasswordResetRequest) =>
+  json<Account>("/api/password-resets/finish", post(body));
+
 /** Lets the desktop app in that has sent this. */
 export const approveAppLogin = (body: AppLoginRequest) => json<AppLoginApproval>("/api/app-logins", post(body));
 
@@ -134,6 +192,13 @@ export const updateOwnAccount = (body: UpdateOwnAccountRequest) => json<Account>
 
 /** All other logins of the account end. */
 export const changePassword = (body: ChangePasswordRequest) => json<Account>("/api/account/password", put(body));
+
+/** Another address, or a code for the one that the account has. Only that one goes without the present password. */
+export const startNewEmail = (email: string, current_password: string | null) =>
+  json<ProofStarted>("/api/account/email", post({ email, current_password, mark: null } satisfies NewEmailRequest));
+
+/** Without a code only if none was needed. */
+export const finishNewEmail = (body: FinishNewEmailRequest) => json<Account>("/api/account/email", put(body));
 
 export const listLogins = () => json<LoginList>("/api/account/logins");
 
@@ -146,17 +211,30 @@ export const endOtherLogins = () => done("/api/account/logins", { method: "DELET
 
 export const listAccounts = () => json<AccountList>("/api/accounts");
 
-export const createAccount = (body: CreateAccountRequest) => json<CreateAccountResponse>("/api/accounts", post(body));
+const unchanged: UpdateAccountRequest = { disabled: null, is_admin: null, current_password: null, mark: null };
 
-export const updateAccount = (id: AccountId, body: UpdateAccountRequest) =>
-  json<ManagedAccount>(`/api/accounts/${enc(id)}`, put(body));
+/** Changes only what is named. Making somebody an administrator takes the present password of whoever does it. */
+export const updateAccount = (id: AccountId, change: Partial<Omit<UpdateAccountRequest, "mark">>) =>
+  json<ManagedAccount>(`/api/accounts/${enc(id)}`, put({ ...unchanged, ...change }));
 
-export const createPasswordLink = (id: AccountId) =>
-  json<PasswordLink>(`/api/accounts/${enc(id)}/password-link`, post());
+/** Who may register. */
+export const getRegistering = () => json<RegisteringSettings>("/api/registering");
+
+export const setRegistering = (body: RegisteringChange) => json<RegisteringSettings>("/api/registering", put(body));
+
+/** Those that work, the newest first. */
+export const listRegistrationLinks = () => json<RegistrationLinkList>("/api/registration-links");
+
+/** The answer has the whole link, which nobody can ask for again. */
+export const createRegistrationLink = (body: NewRegistrationLink) =>
+  json<RegistrationLinkCreated>("/api/registration-links", post(body));
+
+export const endRegistrationLink = (id: RegistrationLinkId) =>
+  done(`/api/registration-links/${enc(id)}`, { method: "DELETE" });
 
 // Meetings. These need a login that has a place in the meeting, whatever room session somebody has.
 
-/** Everybody who can be invited. */
+/** Whom the own account has invited before, the last one first. */
 export const listPeople = () => json<PeopleList>("/api/people");
 
 /** `count` is 500 at most. */
@@ -168,11 +246,14 @@ const room = (roomId: string, what = "") => `/api/rooms/${enc(roomId)}${what}`;
 
 export const getMeeting = (roomId: string) => json<Meeting>(room(roomId));
 
-/** Puts somebody on the list, or changes their mark. */
-export const setInvited = (roomId: string, person: AccountId, coHost: boolean) =>
+/** Puts an address on the list. If it is there already, it gets this mark. */
+export const invite = (roomId: string, body: InvitedAddress) => json<Meeting>(room(roomId, "/invited"), post(body));
+
+/** Changes the mark of somebody who is on the list. */
+export const setInvited = (roomId: string, person: InvitedId, coHost: boolean) =>
   json<Meeting>(room(roomId, `/invited/${enc(person)}`), put({ co_host: coHost } satisfies InvitedSetting));
 
-export const removeInvited = (roomId: string, person: AccountId) =>
+export const removeInvited = (roomId: string, person: InvitedId) =>
   json<Meeting>(room(roomId, `/invited/${enc(person)}`), { method: "DELETE" });
 
 export const setGuestEntry = (roomId: string, entry: GuestEntry) =>

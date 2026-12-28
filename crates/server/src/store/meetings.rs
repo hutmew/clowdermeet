@@ -1,17 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use clowdermeet_protocol::{
-    AccountId, GuestEntry, InviteToken, InvitedAccount, InvitedPerson, LinkReplaced, LoginToken,
-    MAX_CO_HOSTS, MAX_INVITED, MeetingControl, ParticipantId, Person, RecordingAccess,
-    RequestToken, Role, RoomId, SessionToken, UnixMillis,
+    AccountId, GuestEntry, InviteToken, InvitedAddress, InvitedId, InvitedPerson, KnownPerson,
+    LinkReplaced, LoginToken, MAX_CO_HOSTS, MAX_INVITED, MeetingControl, ParticipantId, Person,
+    RecordingAccess, RequestToken, Role, RoomId, SessionToken, UnixMillis,
 };
 use sqlx::postgres::PgRow;
 use sqlx::types::Json;
 use sqlx::{PgConnection, Row};
 
 use super::{Store, again, from_text, hash, new_id, new_token, to_text, word};
+use crate::accounts::readable;
 use crate::entry::may_come_in;
+
+/// How many of those whom a host has invited before are there to choose from.
+const MAX_PEOPLE: i64 = 500;
 
 #[derive(Clone, Debug)]
 pub struct Room {
@@ -87,16 +91,28 @@ pub struct Standing {
 
 pub struct NewRoom<'a> {
     pub title: &'a str,
-    pub invited: &'a [InvitedAccount],
+    /// With addresses in the form of `accounts::address`.
+    pub invited: &'a [InvitedAddress],
     pub guest_entry: GuestEntry,
     pub recording_access: RecordingAccess,
 }
 
-/// Why the list of invited people cannot be like this.
+/// What an address can mean when somebody is invited with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inviting {
+    /// Also somebody who proves the address later. The answer never says whether it has an account.
+    Anybody,
+    /// Only somebody who is there. On a server without mail nobody can prove an address later.
+    PeopleWithAccounts,
+}
+
+/// Why the list of invited people cannot be like this.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListRefusal {
-    /// There is no such account.
-    Unknown,
+    /// Nobody on the list has this id.
+    NotThere,
+    /// This address, see `Inviting::PeopleWithAccounts`.
+    NobodyHas(String),
     /// The host has a place already.
     IsHost,
     Twice,
@@ -149,6 +165,158 @@ pub(super) async fn lock_room_of(
     row.as_ref().map(room).transpose()
 }
 
+/// Waits for whoever looks who has one of these addresses, or gives one to an account, at this moment. In the order of
+/// the alphabet, so that no two wait for each other. See `mod.rs` for when to call it.
+pub(super) async fn lock_addresses(change: &mut PgConnection, emails: &[&str]) -> sqlx::Result<()> {
+    let emails: BTreeSet<&str> = emails.iter().copied().collect();
+    for email in emails {
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(email)
+            .execute(&mut *change)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The accounts that these addresses mean when `host` invites them: the one that has the address now, proven or not,
+/// and otherwise the one that the same host has invited with it before. That one has another address by now. None
+/// if nobody is known by it. Or why they cannot be invited. Behind `lock_addresses`.
+async fn meant(
+    change: &mut PgConnection,
+    host: &str,
+    emails: &[&str],
+    inviting: Inviting,
+) -> sqlx::Result<Result<Vec<Option<String>>, ListRefusal>> {
+    let accounts: Vec<Option<String>> = sqlx::query_scalar(
+        "select coalesce(
+             (select id from accounts where email = sent),
+             (select account_id from invited join rooms on rooms.id = room_id
+              where owner_id = $1 and email = sent and account_id is not null
+              order by added_at desc, invited.id limit 1))
+         from unnest($2::text[]) with ordinality as sent(sent, n) order by n",
+    )
+    .bind(host)
+    .bind(emails)
+    .fetch_all(change)
+    .await?;
+    if accounts.iter().flatten().any(|account| account == host) {
+        return Ok(Err(ListRefusal::IsHost));
+    }
+    if inviting == Inviting::PeopleWithAccounts
+        && let Some(unknown) = accounts.iter().position(Option::is_none)
+    {
+        return Ok(Err(ListRefusal::NobodyHas(emails[unknown].to_owned())));
+    }
+    Ok(Ok(accounts))
+}
+
+/// Whenever an address gets a new account, in the same transaction and behind `lock_addresses`. Whoever has had the
+/// address before keeps the place in the meeting, but the address does not stand beside them any more. The invitations
+/// that wait for the address find the account only if it has proven it. Otherwise anybody could take an address for a
+/// moment and be in every meeting that waits for its owner.
+pub(super) async fn bind_invitations(
+    change: &mut PgConnection,
+    email: &str,
+    account: &AccountId,
+    is_proven: bool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "update invited set email = null
+         where email = $1 and account_id is not null and account_id <> $2",
+    )
+    .bind(email)
+    .bind(&account.0)
+    .execute(&mut *change)
+    .await?;
+    if is_proven {
+        sqlx::query("update invited set account_id = $2 where email = $1 and account_id is null")
+            .bind(email)
+            .bind(&account.0)
+            .execute(change)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Refuses a list that has become too long. Behind `lock_room`.
+async fn is_full(change: &mut PgConnection, room: &RoomId) -> sqlx::Result<Option<ListRefusal>> {
+    let (people, co_hosts): (i64, i64) = sqlx::query_as(
+        "select count(*), count(*) filter (where co_host) from invited where room_id = $1",
+    )
+    .bind(&room.0)
+    .fetch_one(change)
+    .await?;
+    Ok(if people > MAX_INVITED as i64 {
+        Some(ListRefusal::TooMany)
+    } else if co_hosts > MAX_CO_HOSTS as i64 {
+        Some(ListRefusal::TooManyCoHosts)
+    } else {
+        None
+    })
+}
+
+/// Puts these on the list of a meeting of `host`, in this order. Behind `lock_addresses`, with what `meant` says. An
+/// address that is there already keeps its mark and goes on meaning the same person. If it has waited for one, it means
+/// from now on what a new one would.
+///
+/// A name stands there at once only if the host has seen it beside this very address before. With another address of
+/// the same person it does not, or the answer would tell whose address it is.
+async fn add_to_list(
+    change: &mut PgConnection,
+    host: &str,
+    room: &str,
+    people: &[InvitedAddress],
+    accounts: &[Option<String>],
+) -> sqlx::Result<()> {
+    let ids: Vec<String> = people.iter().map(|_| new_id()).collect();
+    let emails: Vec<&str> = people.iter().map(|person| &*person.email).collect();
+    let marks: Vec<bool> = people.iter().map(|person| person.co_host).collect();
+    // The times keep the order. Not from `now()`, which is when the transaction began. It may have waited since.
+    sqlx::query(
+        "insert into invited (room_id, id, email, account_id, co_host, added_at, came_at)
+         select $2, id, person.email, person.account_id, person.co_host,
+             clock_timestamp() + n * interval '1 microsecond',
+             (select min(before.came_at) from invited as before join rooms on rooms.id = before.room_id
+              where owner_id = $1 and before.email = person.email)
+         from unnest($3::text[], $4::text[], $5::text[], $6::boolean[]) with ordinality
+             as person(id, email, account_id, co_host, n)
+         on conflict (room_id, email) do update
+         set account_id = excluded.account_id, came_at = excluded.came_at
+         where invited.account_id is null",
+    )
+    .bind(host)
+    .bind(room)
+    .bind(&ids)
+    .bind(&emails)
+    .bind(accounts)
+    .bind(&marks)
+    .execute(change)
+    .await?;
+    Ok(())
+}
+
+/// Somebody comes into a meeting with this login. Now its host has met them, so their name stands on every list of
+/// this host that they are on.
+async fn has_come(
+    change: &mut PgConnection,
+    room: &RoomId,
+    login: Option<&LoginToken>,
+) -> sqlx::Result<()> {
+    // In other meetings too, and those are not locked. Nothing there depends on it.
+    sqlx::query(
+        "update invited set came_at = now()
+         from rooms, working_logins
+         where rooms.id = room_id and working_logins.account_id = invited.account_id
+             and token_hash = $1 and came_at is null
+             and owner_id = (select owner_id from rooms where id = $2)",
+    )
+    .bind(login.map(|login| hash(&login.0)))
+    .bind(&room.0)
+    .execute(change)
+    .await?;
+    Ok(())
+}
+
 /// The role that a login gives in a room, and the name of its account.
 pub(super) async fn role_with(
     connection: &mut PgConnection,
@@ -174,6 +342,7 @@ impl Store {
         &self,
         owner: &AccountId,
         new: NewRoom<'_>,
+        inviting: Inviting,
     ) -> sqlx::Result<Result<RoomId, ListRefusal>> {
         let NewRoom { invited, .. } = new;
         if invited.len() > MAX_INVITED {
@@ -182,16 +351,28 @@ impl Store {
         if invited.iter().filter(|person| person.co_host).count() > MAX_CO_HOSTS {
             return Ok(Err(ListRefusal::TooManyCoHosts));
         }
-        if invited.iter().any(|person| person.account_id == *owner) {
-            return Ok(Err(ListRefusal::IsHost));
-        }
+        let emails: Vec<&str> = invited.iter().map(|person| &*person.email).collect();
         let mut seen = HashSet::new();
-        if !invited.iter().all(|person| seen.insert(&person.account_id)) {
+        if !emails.iter().all(|email| seen.insert(email)) {
             return Ok(Err(ListRefusal::Twice));
         }
+        again(|| self.try_to_create_room(owner, &new, &emails, inviting)).await
+    }
 
-        let id = new_id();
+    async fn try_to_create_room(
+        &self,
+        owner: &AccountId,
+        new: &NewRoom<'_>,
+        emails: &[&str],
+        inviting: Inviting,
+    ) -> sqlx::Result<Result<RoomId, ListRefusal>> {
         let mut change = self.0.begin().await?;
+        lock_addresses(&mut change, emails).await?;
+        let accounts = match meant(&mut change, &owner.0, emails, inviting).await? {
+            Ok(accounts) => accounts,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let id = new_id();
         sqlx::query(
             "insert into rooms (id, owner_id, title, invite, guest_entry, recording_access)
              values ($1, $2, $3, $4, $5, $6)",
@@ -204,22 +385,7 @@ impl Store {
         .bind(to_text(&new.recording_access))
         .execute(&mut *change)
         .await?;
-        let ids: Vec<&str> = invited.iter().map(|person| &*person.account_id.0).collect();
-        let marks: Vec<bool> = invited.iter().map(|person| person.co_host).collect();
-        let added = sqlx::query(
-            "insert into invited (room_id, account_id, co_host)
-             select $1, accounts.id, co_host
-             from unnest($2::text[], $3::boolean[]) as person(id, co_host)
-             join accounts on accounts.id = person.id",
-        )
-        .bind(&id)
-        .bind(&ids)
-        .bind(&marks)
-        .execute(&mut *change)
-        .await?;
-        if added.rows_affected() < invited.len() as u64 {
-            return Ok(Err(ListRefusal::Unknown));
-        }
+        add_to_list(&mut change, &owner.0, &id, new.invited, &accounts).await?;
         change.commit().await?;
         Ok(Ok(RoomId(id)))
     }
@@ -242,6 +408,37 @@ impl Store {
         Ok(self.find_meetings(account, Some(room), 1).await?.pop())
     }
 
+    /// Whom this account has invited to its own meetings, and could invite again: every address once, the last invited
+    /// first. Not itself, if it has taken over an address that it had invited.
+    pub async fn people(
+        &self,
+        host: &AccountId,
+        inviting: Inviting,
+    ) -> sqlx::Result<Vec<KnownPerson>> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "select invited.email, max(display_name) filter (where came_at is not null)
+             from invited
+             join rooms on rooms.id = room_id
+             left join accounts on accounts.id = account_id
+             where owner_id = $1 and invited.email is not null and account_id is distinct from $1
+                 and (account_id is not null or $3)
+             group by invited.email
+             order by max(added_at) desc, invited.email
+             limit $2",
+        )
+        .bind(&host.0)
+        .bind(MAX_PEOPLE)
+        .bind(inviting == Inviting::Anybody)
+        .fetch_all(&self.0)
+        .await?;
+        let person = |(email, display_name): (String, _)| KnownPerson {
+            email: readable(&email),
+            display_name,
+        };
+        Ok(rows.into_iter().map(person).collect())
+    }
+
+    /// The host has typed the addresses. Co-hosts have not, and see none. Whoever asks always finds their own name.
     async fn find_meetings(
         &self,
         account: &AccountId,
@@ -261,11 +458,14 @@ impl Store {
                 (select coalesce(
                     jsonb_agg(
                         jsonb_build_object(
-                            'person', jsonb_build_object('id', id, 'display_name', display_name),
+                            'id', invited.id,
+                            'email', case when owner_id = $1 then invited.email end,
+                            'display_name',
+                                case when came_at is not null or account_id = $1 then display_name end,
                             'co_host', co_host)
-                        order by display_name, id),
+                        order by added_at, invited.id),
                     '[]')
-                 from invited join accounts on accounts.id = account_id
+                 from invited left join accounts on accounts.id = account_id
                  where room_id = rooms.id) as invited
              from rooms
              join accounts as host on host.id = owner_id
@@ -360,6 +560,7 @@ impl Store {
             return Ok(Err(refusal));
         }
         let display_name = let_in.unwrap_or_else(|| display_name.to_owned());
+        has_come(&mut change, &room.id, login).await?;
 
         let (id, session) = (new_id(), new_token());
         sqlx::query(
@@ -462,6 +663,7 @@ impl Store {
         if !was_here && let Err(refusal) = may_come_in(role, room.guest_entry, false) {
             return Ok(Err(refusal));
         }
+        has_come(&mut change, &room.id, login).await?;
         sqlx::query(
             "update participants
              set login = (select token_hash from working_logins where token_hash = $2) where id = $1",
@@ -559,62 +761,84 @@ impl Store {
         Ok(())
     }
 
-    /// Puts an account on the list, or changes its mark.
-    pub async fn set_invited(
+    /// Puts an address on the list of a meeting of `host`, in the form of `accounts::address`. See `add_to_list` for
+    /// one that is there already.
+    pub async fn invite(
         &self,
         room: &RoomId,
-        account: &AccountId,
-        co_host: bool,
+        host: &AccountId,
+        person: &InvitedAddress,
+        inviting: Inviting,
     ) -> sqlx::Result<Result<(), ListRefusal>> {
+        again(|| self.try_to_invite(room, host, person, inviting)).await
+    }
+
+    async fn try_to_invite(
+        &self,
+        room: &RoomId,
+        host: &AccountId,
+        person: &InvitedAddress,
+        inviting: Inviting,
+    ) -> sqlx::Result<Result<(), ListRefusal>> {
+        let emails = [&*person.email];
         let mut change = self.0.begin().await?;
         lock_room(&mut change, room).await?;
-        let is_host: Option<bool> = sqlx::query_scalar(
-            "select exists (select from rooms where id = $1 and owner_id = accounts.id)
-             from accounts where id = $2",
-        )
-        .bind(&room.0)
-        .bind(&account.0)
-        .fetch_optional(&mut *change)
-        .await?;
-        match is_host {
-            None => return Ok(Err(ListRefusal::Unknown)),
-            Some(true) => return Ok(Err(ListRefusal::IsHost)),
-            Some(false) => {}
-        }
-        sqlx::query(
-            "insert into invited (room_id, account_id, co_host) values ($1, $2, $3)
-             on conflict (room_id, account_id) do update set co_host = excluded.co_host",
-        )
-        .bind(&room.0)
-        .bind(&account.0)
-        .bind(co_host)
-        .execute(&mut *change)
-        .await?;
-        let (people, co_hosts): (i64, i64) = sqlx::query_as(
-            "select count(*), count(*) filter (where co_host) from invited where room_id = $1",
-        )
-        .bind(&room.0)
-        .fetch_one(&mut *change)
-        .await?;
-        if people > MAX_INVITED as i64 {
-            return Ok(Err(ListRefusal::TooMany));
-        }
-        if co_hosts > MAX_CO_HOSTS as i64 {
-            return Ok(Err(ListRefusal::TooManyCoHosts));
+        lock_addresses(&mut change, &emails).await?;
+        let accounts = match meant(&mut change, &host.0, &emails, inviting).await? {
+            Ok(accounts) => accounts,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let person = std::slice::from_ref(person);
+        add_to_list(&mut change, &host.0, &room.0, person, &accounts).await?;
+        if let Some(refusal) = is_full(&mut change, room).await? {
+            return Ok(Err(refusal));
         }
         change.commit().await?;
         Ok(Ok(()))
     }
 
-    pub async fn remove_invited(&self, room: &RoomId, account: &AccountId) -> sqlx::Result<()> {
+    /// Changes the mark of somebody on the list.
+    pub async fn set_invited(
+        &self,
+        room: &RoomId,
+        invited: &InvitedId,
+        co_host: bool,
+    ) -> sqlx::Result<Result<(), ListRefusal>> {
         let mut change = self.0.begin().await?;
         lock_room(&mut change, room).await?;
-        sqlx::query("delete from invited where room_id = $1 and account_id = $2")
+        let marked = sqlx::query("update invited set co_host = $3 where room_id = $1 and id = $2")
             .bind(&room.0)
-            .bind(&account.0)
+            .bind(&invited.0)
+            .bind(co_host)
             .execute(&mut *change)
             .await?;
-        change.commit().await
+        if marked.rows_affected() == 0 {
+            return Ok(Err(ListRefusal::NotThere));
+        }
+        if let Some(refusal) = is_full(&mut change, room).await? {
+            return Ok(Err(refusal));
+        }
+        change.commit().await?;
+        Ok(Ok(()))
+    }
+
+    pub async fn remove_invited(
+        &self,
+        room: &RoomId,
+        invited: &InvitedId,
+    ) -> sqlx::Result<Result<(), ListRefusal>> {
+        let mut change = self.0.begin().await?;
+        lock_room(&mut change, room).await?;
+        let removed = sqlx::query("delete from invited where room_id = $1 and id = $2")
+            .bind(&room.0)
+            .bind(&invited.0)
+            .execute(&mut *change)
+            .await?;
+        change.commit().await?;
+        Ok(match removed.rows_affected() {
+            0 => Err(ListRefusal::NotThere),
+            _ => Ok(()),
+        })
     }
 
     /// Gives the room a new link. What the old one gave ends: all requests to come in, and the sessions of
@@ -776,7 +1000,10 @@ fn meeting_row(row: &PgRow) -> sqlx::Result<MeetingRow> {
     let role: Role = word(row, "role")?;
     let room = room(row)?;
     let control = if role.can_manage_entry() {
-        let Json(invited): Json<Vec<InvitedPerson>> = row.try_get("invited")?;
+        let Json(mut invited): Json<Vec<InvitedPerson>> = row.try_get("invited")?;
+        for email in invited.iter_mut().filter_map(|one| one.email.as_mut()) {
+            *email = readable(email);
+        }
         let replacer: Option<String> = row.try_get("replacer_id")?;
         let link_replaced = match replacer {
             None => None,

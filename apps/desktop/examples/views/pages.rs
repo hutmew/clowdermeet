@@ -1,8 +1,10 @@
 //! The dashboard, and what somebody does from there with their meetings.
 
-use clowdermeet_protocol::{InvitedPerson, LinkReplaced, Person};
+use clowdermeet_protocol::{InvitedPerson, LinkReplaced, MAX_INVITED};
 
-use super::support::fake::{managed, meeting, person};
+use super::account::scroll;
+use super::register::leave;
+use super::support::fake::{invited, known, meeting, person};
 use super::*;
 
 pub fn part() -> Part {
@@ -44,15 +46,42 @@ pub fn part() -> Part {
         }),
         ("create", |view| view.press(&["new-meeting"])),
         ("create-people", |view| {
-            view.press(&[
-                "new-meeting",
-                "add-person",
-                "add-account-b",
-                "add-person",
-                "add-account-c",
-                "co-host-account-b",
-                "recording-access-everyone",
-            ]);
+            invite_some(view);
+            view.focus("invite-email");
+            view.act(|window, cx| window.input("d@example.com", cx));
+            leave(view);
+            view.act(|window, cx| scroll("create-page", 300., window, cx));
+        }),
+        ("create-people-own", |view| {
+            view.press(&["new-meeting"]);
+            invite(view, |window, cx| window.input("a@example.com", cx));
+        }),
+        ("create-people-again", |view| {
+            invite_some(view);
+            invite(view, |window, cx| window.input("C@example.com", cx));
+        }),
+        ("create-people-no-address", |view| {
+            view.press(&["new-meeting"]);
+            invite(view, |window, cx| window.input("d@", cx));
+        }),
+        // Only without mail the server says so.
+        ("create-people-unknown", |view| {
+            view.server.sends_mail.set(false);
+            view.press(&["new-meeting"]);
+            invite(view, |window, cx| window.input("f@example.com", cx));
+            view.press(&["create"]);
+            leave(view);
+        }),
+        ("create-people-limit", |view| {
+            view.server.sends_mail.set(false);
+            let too_often = Failure::TooOften {
+                wait_seconds: 40 * 60,
+            };
+            view.server.fails(Question::Create, too_often);
+            view.press(&["new-meeting"]);
+            invite(view, |window, cx| window.input("f@example.com", cx));
+            view.press(&["create"]);
+            leave(view);
         }),
         ("create-people-menu", |view| {
             many_people(view);
@@ -66,8 +95,12 @@ pub fn part() -> Part {
             view.server.fails(Question::People, Failure::Unreachable);
             view.press(&["new-meeting"]);
         }),
-        ("create-nobody", |view| {
-            view.server.others.borrow_mut().clear();
+        ("create-people-loading", |view| {
+            view.server.never_answers(Question::People);
+            view.press(&["new-meeting"]);
+        }),
+        ("create-alone", |view| {
+            view.server.known.borrow_mut().clear();
             view.press(&["new-meeting"]);
         }),
         ("meeting", |view| view.press(&["settings-room"])),
@@ -76,7 +109,20 @@ pub fn part() -> Part {
         }),
         ("meeting-co-host", |view| {
             as_co_host(&view.server);
+            change_invited(&view.server, |invited| {
+                invited.extend(["d", "e"].map(nobody_knows));
+            });
             view.press(&["settings-room"]);
+            view.act(|window, cx| scroll("meeting-page", 360., window, cx));
+        }),
+        // Their addresses belong to others by now. Nobody has met the last one here.
+        ("meeting-moved", |view| {
+            change_invited(&view.server, |invited| {
+                invited[1].email = None;
+                invited.push(nobody_knows("d"));
+            });
+            view.press(&["settings-room"]);
+            view.act(|window, cx| scroll("meeting-page", 460., window, cx));
         }),
         ("meeting-new-link", |view| {
             view.press(&["settings-room", "new-link"]);
@@ -89,6 +135,13 @@ pub fn part() -> Part {
             many_people(view);
             invite_everybody(&view.server);
             view.press(&["settings-room"]);
+        }),
+        ("meeting-full", |view| {
+            let everybody = (1..=MAX_INVITED).map(|number| known(&format!("f-{number}")));
+            view.server.known.replace(everybody.collect());
+            invite_everybody(&view.server);
+            view.press(&["settings-room"]);
+            view.act(|window, cx| scroll("meeting-page", 460., window, cx));
         }),
     ];
     Part { start, views }
@@ -140,12 +193,7 @@ pub fn fill_dashboard(server: &FakeServer) {
 pub fn fill_settings(server: &FakeServer) {
     let mut meetings = server.meetings.borrow_mut();
     let control = meetings[0].control.as_mut().expect("we are the host");
-    control.invited = [("b", true), ("c", false)]
-        .map(|(letter, co_host)| InvitedPerson {
-            person: person(letter),
-            co_host,
-        })
-        .into();
+    control.invited = vec![invited("b", true), invited("c", false)];
 }
 
 pub fn as_co_host(server: &FakeServer) {
@@ -153,33 +201,67 @@ pub fn as_co_host(server: &FakeServer) {
     fill_settings(server);
     let mut meetings = server.meetings.borrow_mut();
     let control = meetings[0].control.as_mut().expect("we are a co-host");
-    control.invited[0].person = person("a");
+    control.invited[0] = invited("a", true);
+    for one in &mut control.invited {
+        // Co-hosts see no addresses.
+        one.email = None;
+    }
     control.link_replaced = Some(LinkReplaced {
         by: person("b"),
         at: UnixMillis(1_773_032_400_000),
     });
 }
 
+/// Somebody who is known, and two whom nobody has met here yet.
+fn invite_some(view: &mut View) {
+    let known = ["b", "e", "f", "g"].map(known);
+    view.server.known.replace(known.into());
+    view.press(&["new-meeting", "add-person", "add-b@example.com"]);
+    view.press(&["co-host-b@example.com"]);
+    invite(view, |window, cx| window.input("c@example.com", cx));
+    invite(view, |window, cx| {
+        window.input("very.long.address.of.somebody@example.com", cx);
+    });
+}
+
+fn invite(view: &mut View, type_it: fn(&mut Window, &mut App)) {
+    view.focus("invite-email");
+    view.act(type_it);
+    view.press(&["invite-add"]);
+    leave(view);
+}
+
+fn change_invited(server: &FakeServer, change: impl FnOnce(&mut Vec<InvitedPerson>)) {
+    let mut meetings = server.meetings.borrow_mut();
+    let control = meetings[0].control.as_mut();
+    change(&mut control.expect("we may change it").invited);
+}
+
+/// Without a name and without an address.
+fn nobody_knows(letter: &str) -> InvitedPerson {
+    InvitedPerson {
+        email: None,
+        display_name: None,
+        ..invited(letter, false)
+    }
+}
+
 /// More than fit into a list.
 fn many_people(view: &mut View) {
-    let mut accounts = view.server.others.borrow_mut();
-    accounts.extend(["e", "f"].map(person).map(managed));
-    accounts.extend((1..=20).map(|number| managed(person(&format!("f-{number}")))));
+    let mut people = view.server.known.borrow_mut();
+    people.extend(["e", "f"].map(known));
+    people.extend((1..=20).map(|number| known(&format!("f-{number}"))));
 }
 
 fn invite_everybody(server: &FakeServer) {
-    let accounts = server.others.borrow().clone();
+    let people = server.known.borrow().clone();
     let mut meetings = server.meetings.borrow_mut();
     let control = meetings[0].control.as_mut().expect("we are the host");
-    control.invited = accounts
-        .into_iter()
-        .enumerate()
-        .map(|(at, account)| InvitedPerson {
-            person: Person {
-                id: account.id,
-                display_name: account.display_name,
-            },
-            co_host: at < 10,
-        })
+    let letters = people
+        .iter()
+        .map(|one| one.email.split('@').next().unwrap_or_default());
+    let everybody = letters.enumerate();
+    control.invited = everybody
+        .map(|(at, letter)| invited(letter, at < 10))
         .collect();
 }

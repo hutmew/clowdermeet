@@ -1,5 +1,18 @@
 import type { Page } from "@playwright/test";
-import { accountOf, expect, createRoom, expectPlaying, join, openPeople, test, voiceOf } from "./fixtures";
+import {
+  accountOf,
+  createMeeting,
+  createRoom,
+  expect,
+  expectPlaying,
+  fillLogin,
+  join,
+  nameOf,
+  openPeople,
+  test,
+  voiceOf,
+} from "./fixtures";
+import type { MockServer } from "./mock-server";
 
 type Held = { answerPrompt: () => void; opened: MediaStreamTrack[] };
 
@@ -136,6 +149,8 @@ test("the pages outside a meeting lead to the source", async ({ person, mock }) 
     ["/meetings/unknown", "このページは表示できません"],
     ["/settings", "設定"],
     ["/accounts", "アカウント管理"],
+    ["/register", "アカウントを作る"],
+    ["/forgot", "パスワードの再設定"],
     ["/password", "このリンクは使えません"],
     [password, "パスワードの設定"],
     [`/app-login#port=50000&challenge=${challenge}`, "アプリへのログイン"],
@@ -241,4 +256,87 @@ test("an invite can be checked again", async ({ person }) => {
   known = true;
   await page.getByRole("button", { name: "招待を再確認" }).click();
   await expect(page.getByRole("heading", { name: "テスト放送" })).toBeFocused();
+});
+
+const loginDialog = (page: Page) => page.getByRole("dialog", { name: "ログイン" });
+
+/** Presses a link of the login dialog on this page, and does in the new tab what it is for. */
+async function registerInNewTab(page: Page, mock: MockServer, email: string, name: string): Promise<Page> {
+  await loginDialog(page).getByLabel("メールアドレス").fill("typed@example.com");
+  const opened = page.context().waitForEvent("page");
+  await loginDialog(page).getByRole("link", { name: "アカウントを作る" }).click();
+  const tab = await opened;
+  await expect(tab.getByRole("heading", { level: 1, name: "アカウントを作る" })).toBeVisible();
+  // It could only have come in the address, where others would see it.
+  expect(new URL(tab.url()).pathname + new URL(tab.url()).search + new URL(tab.url()).hash).toBe("/register");
+  await expect(tab.getByLabel("メールアドレス")).toHaveValue("");
+  expect(await tab.evaluate(() => window.opener)).toBeNull();
+  await tab.getByLabel("メールアドレス").fill(email);
+  await tab.getByRole("button", { name: "確認コードを送る" }).click();
+  await tab.getByLabel("確認コード").fill(mock.registering.codeFor(email));
+  await tab.getByRole("button", { name: "次へ" }).click();
+  await tab.getByLabel("名前", { exact: true }).fill(name);
+  await tab.getByLabel("パスワード", { exact: true }).fill(`seven quiet lanterns ${name}`);
+  await tab.getByRole("button", { name: "登録してログイン" }).click();
+  await expect(tab.getByRole("heading", { level: 1, name: "ホーム" })).toBeVisible();
+  return tab;
+}
+
+test("whoever makes an account from the login dialog before a call finds it on that page", async ({ person, mock }) => {
+  mock.registering.who = "anybody";
+  const link = await createMeeting(await person("A"), { invited: ["g@example.com"], guestEntry: "closed" });
+  const page = await person();
+  await page.goto(link);
+  await page.getByRole("button", { name: "ログイン" }).click();
+  await expect(loginDialog(page).getByRole("link", { name: "パスワードを忘れた方はこちら" })).toHaveAttribute("href", "/forgot");
+  await registerInNewTab(page, mock, "g@example.com", "参加者G");
+  await expect(loginDialog(page)).toHaveCount(0);
+  await expect(page.getByText("参加者Gさんでログイン中")).toBeVisible();
+  await expect(page.getByLabel("表示名")).toHaveValue("参加者G");
+  await page.getByRole("button", { name: "参加する" }).click();
+  await expect(page.getByRole("button", { name: "退出" })).toBeVisible();
+});
+
+test("the login dialog before a call stays when another tab logs out", async ({ person }) => {
+  const link = await createRoom(await person("A"), { guestEntry: "closed", invited: ["C"] });
+  const page = await person("D");
+  const other = await page.context().newPage();
+  await other.goto("/");
+  await page.goto(link);
+  await page.getByRole("button", { name: "別のアカウントでログイン" }).click();
+  await loginDialog(page).getByLabel("メールアドレス").fill("c@example.com");
+  await other.getByRole("button", { name: `アカウント：${nameOf("D")}` }).click();
+  await other.getByRole("menuitem", { name: "ログアウト" }).click();
+  await expect(page.getByText("ホストが、ゲストの参加を受け付けていません。")).toBeVisible();
+  await expect(loginDialog(page).getByLabel("メールアドレス")).toHaveValue("c@example.com");
+  await fillLogin(page, "C");
+  await expect(page.getByText(`${nameOf("C")}さんでログイン中`)).toBeVisible();
+});
+
+test("whoever makes an account during a call has it there, and never leaves the call", async ({ person, mock }) => {
+  mock.registering.who = "anybody";
+  const host = await person("A");
+  const guests = [await person(), await person()] as const;
+  const link = await createMeeting(host, { invited: ["g@example.com"] });
+  await join(host, link, "司会");
+  await openPeople(host);
+  for (const [i, guest] of guests.entries()) {
+    await join(guest, link, `ゲスト${i}`);
+    await guest.evaluate(() => Object.assign(window, { same: true }));
+    await guest.getByRole("button", { name: "その他の操作" }).click();
+    await guest.getByRole("menuitem", { name: "ログイン" }).click();
+    await expect(loginDialog(guest).getByText("通話はつながったままです。")).toBeVisible();
+  }
+  const [invited, stranger] = guests;
+  await registerInNewTab(invited, mock, "g@example.com", "参加者G");
+  await expect(loginDialog(invited)).toHaveCount(0);
+  await expect(voiceOf(host, "ゲスト0")).toContainText("招待メンバー");
+
+  // An account that this meeting does not know. The dialog says so.
+  await registerInNewTab(stranger, mock, "h@example.com", "参加者H");
+  await expect(loginDialog(stranger)).toContainText("参加者Hさんは、このミーティングに招待されていません。");
+  for (const guest of guests) {
+    await expect(guest.getByRole("button", { name: "退出" })).toHaveCount(1);
+    expect(await guest.evaluate(() => (window as unknown as { same?: true }).same)).toBe(true);
+  }
 });

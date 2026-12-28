@@ -1,7 +1,7 @@
 //! Logging in, on a page of its own and in a dialog: with address and password, or through the browser. Both are open at
 //! the same time, and whichever is done first counts.
 
-use clowdermeet_protocol::Account;
+use clowdermeet_protocol::{Account, RegisteringOffer};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Div, Entity, EventEmitter, FocusHandle, Role, SharedString, Subscription, Task,
@@ -10,9 +10,10 @@ use gpui_kit::{
 use reqwest::Url;
 
 use super::parts::{Send, TextField};
-use super::view::small;
+use super::view::{small, way};
 use crate::api::Failure;
 use crate::backend::{LoginAttempt, Reply};
+use crate::ui::Go;
 use crate::ui::button::{Button, Skin};
 use crate::ui::choice::helper;
 use crate::ui::icon::{self, Icon};
@@ -22,6 +23,7 @@ use crate::ui::secret::{PasswordEvent, PasswordField};
 use crate::ui::shared::Shared;
 use crate::ui::theme::{self, Typed as _};
 use crate::ui::words::account as words;
+use crate::ui::words::registering::{CLOSED, FORGOT, REGISTER};
 
 /// `Login` hears of the new login by itself. Dropping the form gives the browser up, but not a password that is on its
 /// way to the server.
@@ -37,6 +39,10 @@ pub struct LoginForm {
     browser: Browser,
     /// Gets the keyboard when the button that had it goes away.
     beside_browser: FocusHandle,
+    /// Nobody can make an account on this server. False too as long as it has not said so: the page behind the button
+    /// says what is the case.
+    is_closed: bool,
+    _asking: Task<()>,
 }
 
 /// Where the form is, which decides about its sizes and what it says below.
@@ -53,6 +59,16 @@ pub enum Stands {
 pub struct Leave;
 
 impl EventEmitter<Leave> for LoginForm {}
+
+/// Only `Go::Register` and `Go::Forgot`. Whoever has made the form passes them on.
+impl EventEmitter<Go> for LoginForm {}
+
+/// Where whoever cannot log in goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Register,
+    Forgot,
+}
 
 struct Typed {
     email: Entity<TextField>,
@@ -108,6 +124,16 @@ impl LoginForm {
                 _subscriptions: subscriptions,
             }
         });
+        let offered = shared.backend.login_options();
+        let asking = cx.spawn(async move |this, cx| {
+            let Ok(offered) = offered.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.is_closed = offered.registering == RegisteringOffer::Closed;
+                cx.notify();
+            });
+        });
         Self {
             shared,
             stands,
@@ -116,6 +142,8 @@ impl LoginForm {
             problem: None,
             browser: Browser::No,
             beside_browser: cx.focus_handle(),
+            is_closed: false,
+            _asking: asking,
         }
     }
 
@@ -171,6 +199,56 @@ impl LoginForm {
         if let Some(Typed { password, .. }) = &self.typed {
             password.update(cx, |password, cx| password.clear(window, cx));
         }
+    }
+
+    /// Both ways end with a password. Without a field for that in the app they are in the browser, and logging in through
+    /// it follows.
+    fn take(&mut self, way: Way, cx: &mut Context<Self>) {
+        let Some(typed) = &self.typed else {
+            let path = match way {
+                Way::Register => "register",
+                Way::Forgot => "forgot",
+            };
+            return self.open_on_the_web(path, cx);
+        };
+        let email = match self.stands {
+            Stands::OnPage => typed.email.read(cx).text(cx),
+            // The window that opens then begins with nothing, as the new tab of a browser does.
+            Stands::InDialog { .. } => String::new(),
+        };
+        cx.emit(match way {
+            Way::Register => Go::Register { link: None, email },
+            Way::Forgot => Go::Forgot { email },
+        });
+    }
+
+    fn open_on_the_web(&mut self, path: &'static str, cx: &mut Context<Self>) {
+        let opening = self.shared.open_on_the_web(path, cx);
+        cx.spawn(async move |this, cx| {
+            let Err(failure) = opening.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                // A page that is open for logging in still counts.
+                if !matches!(this.browser, Browser::Waiting { .. }) {
+                    this.browser = Browser::Failed(failure);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_way(
+        &self,
+        id: &'static str,
+        word: &'static str,
+        to: Way,
+        cx: &Context<Self>,
+    ) -> Button {
+        // The sign for what opens in the browser.
+        let icon = self.typed.is_none().then_some(Icon::Link);
+        way(id, word, icon).on_click(cx.listener(move |this, _, _, cx| this.take(to, cx)))
     }
 
     fn start_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -284,15 +362,27 @@ impl Render for LoginForm {
                 .child(typed.password.clone())
                 .children(failed.map(|text| problem("login-problem", text)))
                 .child(self.render_button(cx))
+                // Above the line, so that it is in sight in the smallest window too.
+                .child(self.render_way("forgot", FORGOT, Way::Forgot, cx))
                 .child(div().h(px(1.)).bg(theme::LINE));
         }
-        form.child(self.render_browser(cx)).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .children(below.into_iter().chain([words::HELP]).map(helper)),
-        )
+        let forgot = self.typed.is_none();
+        let forgot = forgot.then(|| self.render_way("forgot", FORGOT, Way::Forgot, cx));
+        let register = match self.is_closed {
+            true => helper(CLOSED)
+                .id("register-closed")
+                .role(Role::Status)
+                .aria_label(CLOSED)
+                .test_support()
+                .into_any_element(),
+            false => self
+                .render_way("register", REGISTER, Way::Register, cx)
+                .into_any_element(),
+        };
+        form.child(self.render_browser(cx))
+            .children(forgot)
+            .child(register)
+            .children(below.map(helper))
     }
 }
 

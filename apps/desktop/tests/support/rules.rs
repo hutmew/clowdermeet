@@ -3,13 +3,13 @@
 
 use clowdermeet_desktop::api::Failure;
 use clowdermeet_desktop::backend::{
-    Backend, FileOf, MeetingChange, RecordingRequest, RecordingsOf, RoomAccess,
+    AccountChange, Backend, FileOf, MeetingChange, RecordingRequest, RecordingsOf, RoomAccess,
 };
 use clowdermeet_desktop::call::Choices;
 use clowdermeet_protocol::{
-    AccountId, CreateAccountRequest, EntryAnswer, EntryDecision, ErrorCode, GuestEntry,
-    InviteToken, LoginId, ParticipantId, Password, RecordingAccess, RecordingId, RemovalRequest,
-    RequestToken, Role, RoomId, SessionToken, UpdateAccountRequest,
+    AccountId, EntryAnswer, EntryDecision, ErrorCode, GuestEntry, InviteToken, InvitedId, LoginId,
+    ParticipantId, Password, RecordingAccess, RecordingId, RemovalRequest, RequestToken, Role,
+    RoomId, SessionToken,
 };
 
 /// Somebody in the call of a meeting whose guest entry is `ask`. It is not being recorded.
@@ -43,18 +43,24 @@ impl Seat<'_> {
         };
         let lets_in = self.role.can_manage_entry();
         let is_host = self.role.can_change_recording_access();
-        let nobody = || AccountId("nobody".into());
+        let nobody = || InvitedId("nobody".into());
         let invite = MeetingChange::Invite {
-            account: nobody(),
+            email: "nobody".into(),
             co_host: false,
         };
+        let mark = MeetingChange::CoHost {
+            id: nobody(),
+            co_host: true,
+        };
+        let not_there = || if_role(is_host, Some(ErrorCode::NotFound));
         for (change, refusal) in [
             (
                 MeetingChange::GuestEntry(GuestEntry::Ask),
                 if_role(lets_in, None),
             ),
             (invite, if_role(is_host, Some(ErrorCode::InvalidRequest))),
-            (MeetingChange::Uninvite(nobody()), if_role(is_host, None)),
+            (mark, not_there()),
+            (MeetingChange::Uninvite(nobody()), not_there()),
             (
                 MeetingChange::RecordingAccess(RecordingAccess::Hosts),
                 if_role(is_host, None),
@@ -139,26 +145,17 @@ impl Seat<'_> {
         let conflict = for_admin(Some(ErrorCode::Conflict));
         let accounts = self.backend.accounts().await;
         self.expect("the accounts", accounts, for_admin(None));
-        let nobody = CreateAccountRequest {
-            email: "nobody".into(),
-            display_name: "参加者F".into(),
-        };
-        let invalid = for_admin(Some(ErrorCode::InvalidRequest));
-        let creating = self.backend.create_account(nobody).await;
-        self.expect("an account without an address", creating, invalid);
-        // Nobody can lock themselves out, or give themselves another password without the present one.
-        let stopping = UpdateAccountRequest {
-            email: "a@example.com".into(),
-            display_name: "参加者A".into(),
-            disabled: true,
-        };
-        let changing = self.backend.change_account(own.clone(), stopping).await;
-        self.expect("stopping the own account", changing, conflict);
-        let link = self.backend.password_link(own).await;
-        self.expect("a password link for the own account", link, conflict);
+        // There is always an administrator.
+        for change in [AccountChange::Stop, AccountChange::TakeRoleAway] {
+            let changing = self.backend.change_account(own.clone(), change, None);
+            self.expect(change, changing.await, conflict);
+        }
+        let nobody = AccountId("nobody".into());
         let unknown = for_admin(Some(ErrorCode::NotFound));
-        let link = self.backend.password_link(AccountId("nobody".into())).await;
-        self.expect("a password link for nobody", link, unknown);
+        let stopping = self
+            .backend
+            .change_account(nobody, AccountChange::Stop, None);
+        self.expect("stopping nobody", stopping.await, unknown);
     }
 
     /// Only the hosts may see them.

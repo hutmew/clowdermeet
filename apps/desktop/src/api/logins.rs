@@ -51,6 +51,8 @@ pub(super) struct Asker {
 pub enum By {
     Password,
     Browser,
+    /// They have proven their address, with a new account or a new password.
+    Proof,
     /// They were logged in and have another password now. The account is the same.
     NewPassword,
 }

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { currentAccount, onLoginElsewhere } from "../../account";
 import type { Account } from "../../generated/protocol";
 import { useLoginForm } from "./LoginForm";
 import { LoginDialog as LoginDialogView } from "./LoginView";
@@ -20,6 +21,17 @@ export function LoginDialog({ duringCall, stranger, onLoggedIn, onClose }: Props
     setNotAs(null);
     onLoggedIn(account);
   });
+  const latest = useRef(onLoggedIn);
+  latest.current = onLoggedIn;
+  useEffect(() => {
+    // The dialog leads to other tabs, for registering and for a forgotten password. Whoever has a login there needs none
+    // here. During a call `useCallLogin` hears of it.
+    if (duringCall) return;
+    return onLoginElsewhere(async () => {
+      const account = await currentAccount().catch(() => null);
+      if (account) latest.current(account);
+    });
+  }, [duringCall]);
   const shared = { duringCall, onClose };
   if (stranger !== null && stranger !== notAs) {
     return <LoginDialogView {...shared} stranger={{ name: stranger, onOtherAccount: () => setNotAs(stranger) }} />;

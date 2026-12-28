@@ -3,12 +3,14 @@
 
 mod call;
 mod entry;
+mod forms;
 mod login;
 mod pages;
 mod records;
 #[path = "../support/mod.rs"]
 mod support;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -21,8 +23,8 @@ use futures_util::FutureExt as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::test::{TestInput, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ElementInputHandler, Entity, Render, Role as Aria,
-    TestAppContext, Window, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, ElementInputHandler, Entity, Modifiers, Render,
+    Role as Aria, TestAppContext, VisualTestContext, Window, WindowOptions, point, px, size,
 };
 use support::fake::{FakeServer, link};
 use support::mac::Mac;
@@ -176,6 +178,23 @@ pub fn type_text(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
     cx.run_until_parked();
 }
 
+/// Replaces what is in the field.
+pub fn type_into(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str, text: &str) {
+    click(cx, window, id);
+    press(cx, window, "cmd-a");
+    type_text(cx, window, text);
+}
+
+/// What is in it, as a screen reader hears it.
+pub fn value(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> String {
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).value().unwrap_or_default().to_owned()
+    })
+    .unwrap()
+}
+
 pub fn is_visible(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> bool {
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
@@ -216,6 +235,14 @@ pub fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str)
         window.click(id, cx);
     })
     .unwrap();
+    cx.run_until_parked();
+}
+
+/// In the corner of the window, where no dialog is.
+pub fn click_beside(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    is_shown(cx, window, "a frame is drawn");
+    let mut cx = VisualTestContext::from_window(window, cx);
+    cx.simulate_click(point(px(5.), px(5.)), Modifiers::default());
     cx.run_until_parked();
 }
 

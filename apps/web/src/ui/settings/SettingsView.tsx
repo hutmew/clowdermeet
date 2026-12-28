@@ -1,6 +1,6 @@
-import { useId, useRef, type FormEvent } from "react";
+import { useId, useRef, type FormEvent, type ReactNode } from "react";
 import type { LoginEntry, LoginId } from "../../generated/protocol";
-import { passwordText, settingsText } from "../../logic/messages";
+import { codeText, emailText, passwordText, settingsText } from "../../logic/messages";
 import { dateAndTime } from "../../logic/when";
 import { useFocusOnMount, useLostRow } from "../hooks";
 import { AccountButton, type AccountMenu } from "../parts/AccountButton";
@@ -12,6 +12,7 @@ import { Notice } from "../parts/Notice";
 import { Outside } from "../parts/Outside";
 import { PasswordField } from "../parts/PasswordField";
 import { Question } from "../parts/Question";
+import { ForgottenLink } from "./ForgottenLink";
 
 type Props = {
   account: AccountMenu;
@@ -20,11 +21,24 @@ type Props = {
     value: string;
     onChange: (name: string) => void;
     saving: boolean;
-    /** `settingsText.nameTaken`, or from `apiMessage`. */
+    /** From `apiMessage`. */
     problem: string | null;
     onSave: () => void;
   };
-  email: string;
+  email: {
+    address: string;
+    /** False as long as no mail has reached it. */
+    proven: boolean;
+    /** Whether this server sends mail. False until it has said so. */
+    mail: boolean;
+    /** A mail for proving it is being asked for. */
+    sending: boolean;
+    /** Why there was none, or why its code came to nothing. */
+    problem: string | null;
+    onConfirm: () => void;
+    /** Opens the dialog for another one. */
+    onChange: () => void;
+  };
   password: {
     current: string;
     onCurrent: (password: string) => void;
@@ -46,10 +60,12 @@ type Props = {
     onEndOthers: () => void;
     question: { busy: boolean; problem: string | null; onConfirm: () => void; onCancel: () => void } | null;
   };
+  /** About the address, over the page. */
+  dialog?: ReactNode;
 };
 
 /** What somebody can change about their own account. */
-export function SettingsView({ account, name, email, password, logins }: Props) {
+export function SettingsView({ account, name, email, password, logins, dialog }: Props) {
   const heading = useFocusOnMount<HTMLHeadingElement>();
   return (
     <Outside beside={<AccountButton {...account} />}>
@@ -61,7 +77,7 @@ export function SettingsView({ account, name, email, password, logins }: Props) 
           <HomeLink />
         </div>
         <Profile {...name} email={email} />
-        <Password {...password} email={email} />
+        <Password {...password} email={email.address} />
         <Logins {...logins} />
       </main>
       {logins.question && (
@@ -69,6 +85,7 @@ export function SettingsView({ account, name, email, password, logins }: Props) 
           <p>{settingsText.endOthers}</p>
         </Question>
       )}
+      {dialog}
     </Outside>
   );
 }
@@ -79,7 +96,7 @@ const send = (saving: boolean, onSave: () => void) => (event: FormEvent<HTMLForm
   if (!saving && !refuseBlank(event.currentTarget)) onSave();
 };
 
-function Profile({ value, onChange, saving, problem, onSave, email }: Props["name"] & { email: string }) {
+function Profile({ value, onChange, saving, problem, onSave, email }: Props["name"] & Pick<Props, "email">) {
   const hint = useId();
   return (
     <div className="fields">
@@ -100,11 +117,30 @@ function Profile({ value, onChange, saving, problem, onSave, email }: Props["nam
           保存する
         </Button>
       </form>
-      <div className="extra">
-        <span className="heading-line">メールアドレス</span>
-        <span className="address">{email}</span>
-        <p className="helper">{settingsText.changingEmail}</p>
+      <Email {...email} />
+    </div>
+  );
+}
+
+function Email({ address, proven, mail, sending, problem, onConfirm, onChange }: Props["email"]) {
+  const mayConfirm = mail && !proven;
+  return (
+    <div className="extra">
+      <span className="heading-line">メールアドレス</span>
+      <div className="flex">
+        <span className="address">{address}</span>
+        {!proven && <span className="tag">{emailText.unproven}</span>}
       </div>
+      {mayConfirm && <p className="helper">{emailText.unprovenHint}</p>}
+      <div className="flex">
+        {mayConfirm && (
+          <Button aria-disabled={sending || undefined} onClick={() => !sending && onConfirm()}>
+            {sending ? codeText.sending : emailText.confirm}
+          </Button>
+        )}
+        <Button onClick={onChange}>{emailText.change}</Button>
+      </div>
+      {problem && <Notice problem>{problem}</Notice>}
     </div>
   );
 }
@@ -117,12 +153,15 @@ function Password({ email, ...password }: Props["password"] & { email: string })
       {/* Tells a password manager whose password this is. */}
       <input type="text" autoComplete="username" value={email} readOnly hidden />
       {changed && <Notice>{passwordText.changed}</Notice>}
-      <PasswordField
-        label="現在のパスワード"
-        value={current}
-        onChange={onCurrent}
-        autoComplete="current-password"
-      />
+      <div className="field">
+        <PasswordField
+          label={passwordText.current}
+          value={current}
+          onChange={onCurrent}
+          autoComplete="current-password"
+        />
+        <ForgottenLink email={email} />
+      </div>
       <PasswordField
         label="新しいパスワード"
         value={next}

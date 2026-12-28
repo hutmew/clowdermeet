@@ -1,20 +1,31 @@
-import { useState } from "react";
-import { changePassword, endLogin, endOtherLogins, listLogins, updateOwnAccount, type ApiFailure } from "../../api";
+import { useEffect, useState } from "react";
+import {
+  changePassword,
+  codeOf,
+  endLogin,
+  endOtherLogins,
+  listLogins,
+  startNewEmail,
+  updateOwnAccount,
+} from "../../api";
 import type { LoginId } from "../../generated/protocol";
-import { apiMessage, passwordText, settingsText } from "../../logic/messages";
+import { addressMessage, apiMessage, passwordText, settingsText } from "../../logic/messages";
+import { keepNewEmail } from "../../logic/pages";
 import { newPasswordProblem } from "../../logic/password";
+import { readNewEmail } from "../../logic/proof";
 import type { Login } from "../login/LoginGate";
 import { PageState } from "../parts/PageState";
 import { useSay } from "../parts/Toast";
 import { useLoaded } from "../useLoaded";
+import { useLoginOptions } from "../useLoginOptions";
+import { EmailDialog, type Sent } from "./EmailDialog";
 import { SettingsView } from "./SettingsView";
-
-const codeOf = (failure: ApiFailure) => (failure.kind === "api" ? failure.code : null);
 
 /** What somebody changes about their own account. */
 export function SettingsPage({ login }: { login: Login }) {
   const { state, refresh } = useLoaded(async () => (await listLogins()).logins, login.toFailure);
   const name = useName(login);
+  const { dialog, ...email } = useEmail(login);
   const password = usePassword(login, refresh);
   const logins = useLogins(login, refresh);
   if (state.kind !== "loaded") return <PageState {...state} />;
@@ -22,9 +33,10 @@ export function SettingsPage({ login }: { login: Login }) {
     <SettingsView
       account={login.menu}
       name={name}
-      email={login.account.email}
+      email={email}
       password={password}
       logins={{ list: state.value, ...logins }}
+      dialog={dialog}
     />
   );
 }
@@ -44,13 +56,69 @@ function useName({ account, onChange, toFailure }: Login) {
       onChange(changed);
       say(settingsText.nameSaved);
     } catch (error) {
-      const failure = toFailure(error);
-      setProblem(codeOf(failure) === "conflict" ? settingsText.nameTaken : apiMessage(failure));
+      setProblem(apiMessage(toFailure(error)));
     }
     setSaving(false);
   }
 
   return { value, onChange: setValue, saving, problem, onSave: () => void save() };
+}
+
+function useEmail(login: Login) {
+  const { id, email, email_proven } = login.account;
+  const mail = useLoginOptions()?.mail;
+  const [open, setOpen] = useState<{ own: boolean; start: Sent | null } | null>(() => {
+    const start = readNewEmail(window.history.state, id);
+    return start && { own: start.own, start };
+  });
+  const [sending, setSending] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  // Nor does anything stay of somebody else who has not come to the end here.
+  useEffect(() => {
+    if (!open) keepNewEmail(null);
+  }, [open]);
+
+  /** The dialog opens once the server has taken the mail. */
+  async function confirm() {
+    setSending(true);
+    setProblem(null);
+    try {
+      const { proof } = await startNewEmail(email, null);
+      setOpen((open) => open ?? { own: true, start: { proof, email, sentAt: Date.now() } });
+    } catch (error) {
+      setProblem(addressMessage(login.toFailure(error), true));
+    }
+    setSending(false);
+  }
+
+  return {
+    address: email,
+    proven: email_proven,
+    // Until the server has said so, nobody can press what needs it.
+    mail: mail ?? false,
+    sending,
+    problem,
+    onConfirm: () => void confirm(),
+    onChange: () => {
+      setProblem(null);
+      setOpen({ own: false, start: null });
+    },
+    dialog: open && (
+      <EmailDialog
+        login={login}
+        mail={mail ?? true}
+        own={open.own}
+        start={open.start}
+        // An answer that comes late does not close the next one.
+        onClose={() => setOpen((now) => (now === open ? null : now))}
+        onOver={(why) => {
+          setOpen(null);
+          setProblem(why);
+        }}
+      />
+    ),
+  };
 }
 
 function usePassword({ toFailure }: Login, refreshLogins: () => Promise<void>) {

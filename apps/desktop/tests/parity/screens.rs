@@ -79,15 +79,72 @@ pub const SCREENS: &[Screen] = &[
         ..NOTHING
     },
     Screen {
+        name: "registering",
+        web: &[
+            "ui/register/",
+            "ui/parts/CodeForm.tsx",
+            "ui/parts/HomeLink.tsx",
+            "ui/useCode.ts",
+        ],
+        app: &[
+            "ui/register.rs",
+            "ui/register/",
+            "ui/account/code.rs",
+            "ui/account/parts.rs",
+        ],
+        only_web: &[
+            // In the app two of the failures of `api.rs`, at each of the steps where they come up.
+            "このメールアドレスでは登録できません。登録用リンクを受け取っているときは、そのリンクを貼り付けてください。",
+            "登録には登録用リンクが要ります。受け取ったリンクを貼り付けてください。",
+        ],
+        ..NOTHING
+    },
+    Screen {
+        name: "a forgotten password",
+        web: &[
+            "ui/forgot/",
+            "ui/register/ProofView.tsx",
+            "ui/parts/CodeForm.tsx",
+            "ui/parts/HomeLink.tsx",
+            "ui/useCode.ts",
+        ],
+        app: &[
+            "ui/forgot.rs",
+            "ui/register/proof.rs",
+            "ui/account/code.rs",
+            "ui/account/parts.rs",
+        ],
+        only_app: &[
+            // `parts.rs` has the fields of all forms about accounts.
+            "名前",
+        ],
+        ..NOTHING
+    },
+    Screen {
+        name: "the code from a mail",
+        web: &["ui/parts/CodeForm.tsx", "ui/useCode.ts"],
+        app: &["ui/account/code.rs"],
+        only_app: &[
+            // On the web each of the two pages says these to the step.
+            "次へ",
+            "別のメールアドレスにする",
+        ],
+        ..NOTHING
+    },
+    Screen {
         name: "the own settings",
         web: &["ui/settings/"],
-        app: &["ui/own_settings.rs", "ui/account/parts.rs"],
+        app: &[
+            "ui/own_settings.rs",
+            "ui/own_settings/",
+            "ui/account/parts.rs",
+        ],
         ..NOTHING
     },
     Screen {
         name: "the accounts",
         web: &["ui/accounts/", "ui/useCopyLink.ts"],
-        app: &["ui/accounts.rs", "ui/account/parts.rs"],
+        app: &["ui/accounts.rs", "ui/accounts/"],
         ..NOTHING
     },
     Screen {
@@ -283,6 +340,10 @@ pub const SCREENS: &[Screen] = &[
         name: "the invited people",
         web: &["ui/parts/InvitedPeople.tsx"],
         app: &["ui/people_picker.rs"],
+        only_web: &[
+            // The short word in the field on a phone. No window of the app is that narrow.
+            "メールアドレス",
+        ],
         ..NOTHING
     },
     Screen {

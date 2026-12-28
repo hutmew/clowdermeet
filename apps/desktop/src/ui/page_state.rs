@@ -54,6 +54,7 @@ pub fn text(id: &'static str, text: impl Into<SharedString>, role: Role) -> impl
         .role(role)
         .aria_label(text.clone())
         .test_support()
+        .max_w_full()
         .typed(Type::new(14., 400., 1.85))
         .text_center()
         .text_color(theme::QUIET)

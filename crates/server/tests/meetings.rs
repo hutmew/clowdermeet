@@ -2,11 +2,12 @@
 
 use std::collections::BTreeSet;
 use std::io::{Seek, SeekFrom, Write};
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use base64::Engine;
 use clowdermeet_protocol::*;
+use clowdermeet_server::limits::TrustedProxies;
 use livekit_api::access_token::{AccessToken, TokenVerifier};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use tokio::io::AsyncWriteExt;
 
 mod support;
 use support::database::{Relay, Way, new_database};
+use support::devices::{PASSWORD, with_password};
 use support::fakes::*;
 
 type Answer<'a> = (u16, &'a str);
@@ -29,6 +31,8 @@ const CONFLICT: Answer<'_> = (409, "conflict");
 const INVALID: Answer<'_> = (400, "invalid_request");
 const NOT_FOUND: Answer<'_> = (404, "not_found");
 const UNAVAILABLE: Answer<'_> = (503, "unavailable");
+/// Nobody registers without a link, unless an administrator allows it.
+const LINK_NEEDED: Answer<'_> = (403, "link_needed");
 
 /// What an answer says. 204 counts as 200.
 fn said((status, value): &(StatusCode, Value)) -> Answer<'_> {
@@ -67,15 +71,39 @@ async fn take_out(
     server.call(Method::POST, &path, who, Some(body)).await
 }
 
-/// Puts an account on the list, or changes its mark. As the host.
-async fn invite(server: &Server, room: &Room, account: &AccountId, co_host: bool) -> Meeting {
-    let path = room.path(&format!("invited/{account}"));
+/// Puts somebody on the list. As the host.
+async fn invite(server: &Server, room: &Room, person: &Somebody, co_host: bool) -> Meeting {
+    let email = &person.account.email;
+    let answer = server.invite(&room.host, &room.id, email, co_host).await;
+    assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+    serde_json::from_value(answer.1).unwrap()
+}
+
+/// Changes the mark of somebody on the list. As the host.
+async fn mark(server: &Server, room: &Room, person: &Somebody, co_host: bool) -> Meeting {
+    let row = row_of(server, room, person).await;
+    let path = room.path(&format!("invited/{}", row.id));
     let mark = Some(json!({ "co_host": co_host }));
     server.ask(Method::PUT, &path, &room.host, mark).await
 }
 
-async fn take_off(server: &Server, room: &Room, account: &AccountId) -> Meeting {
-    let path = room.path(&format!("invited/{account}"));
+/// The list of invited people as the host sees it.
+async fn invited(server: &Server, room: &Room) -> Vec<InvitedPerson> {
+    let meeting = server.meeting(&room.host, &room.id).await;
+    meeting.control.unwrap().invited
+}
+
+/// The row of somebody on the list. As the host.
+async fn row_of(server: &Server, room: &Room, person: &Somebody) -> InvitedPerson {
+    let email = Some(&person.account.email);
+    let mut rows = invited(server, room).await.into_iter();
+    let row = rows.find(|row| row.email.as_ref() == email);
+    row.expect("they are on the list")
+}
+
+async fn take_off(server: &Server, room: &Room, person: &Somebody) -> Meeting {
+    let row = row_of(server, room, person).await;
+    let path = room.path(&format!("invited/{}", row.id));
     server.ask(Method::DELETE, &path, &room.host, None).await
 }
 
@@ -192,13 +220,27 @@ const TABLE: &[Row] = &[
         "of another account",
         OF_ANOTHER,
     ),
+    ("POST /account/email", "another address", WITH_PASSWORD),
+    ("PUT /account/email", "", OF_ANOTHER),
     ("GET /people", "", LOGGED_IN),
     ("GET /rooms", "", LOGGED_IN),
     ("POST /rooms", "", LOGGED_IN),
     ("GET /accounts", "", ADMIN),
-    ("POST /accounts", "", ADMIN),
-    ("PUT /accounts/{account_id}", "", ADMIN),
-    ("POST /accounts/{account_id}/password-link", "", ADMIN),
+    ("PUT /accounts/{account_id}", "stopping", ADMIN),
+    ("PUT /accounts/{account_id}", "taking the role", ADMIN),
+    (
+        "PUT /accounts/{account_id}",
+        "giving the role with a wrong password",
+        {
+            const P: Answer<'_> = (401, "login_failed");
+            [NO, NO, NO, NO, NO, P, LOGIN, NO, LOGIN, LOGIN]
+        },
+    ),
+    ("GET /registering", "", ADMIN),
+    ("PUT /registering", "", ADMIN),
+    ("GET /registration-links", "", ADMIN),
+    ("POST /registration-links", "", ADMIN),
+    ("DELETE /registration-links/{id}", "", ADMIN),
     ("POST /app-logins", "", LOGGED_IN),
     ("PUT /account/password", "", WITH_PASSWORD),
     ("PUT /app-logins/password", "", WITH_PASSWORD),
@@ -207,8 +249,9 @@ const TABLE: &[Row] = &[
         "",
         [OK, OK, OK, NO, NO, NO, LOGIN, OK, LOGIN, LOGIN],
     ),
-    ("PUT /rooms/{room_id}/invited/{account_id}", "", HOST),
-    ("DELETE /rooms/{room_id}/invited/{account_id}", "", HOST),
+    ("POST /rooms/{room_id}/invited", "", HOST),
+    ("PUT /rooms/{room_id}/invited/{invited_id}", "", HOST),
+    ("DELETE /rooms/{room_id}/invited/{invited_id}", "", HOST),
     ("PUT /rooms/{room_id}/recording-access", "", HOST),
     ("PUT /rooms/{room_id}/guest-entry", "", HOSTS),
     ("GET /rooms/{room_id}/requests", "", HOSTS),
@@ -270,6 +313,17 @@ const TABLE: &[Row] = &[
     ),
     ("POST /invites/{invite}/requests/check", "ask", EVERYBODY),
     ("POST /invites/{invite}/requests/withdraw", "", EVERYBODY),
+    ("GET /login", "", EVERYBODY),
+    ("POST /registration-links/read", "", [NOT_FOUND; 10]),
+    ("POST /registrations", "without a link", [LINK_NEEDED; 10]),
+    ("POST /registrations", "with a link", EVERYBODY),
+    ("POST /registrations/finish", "", [NOT_FOUND; 10]),
+    ("POST /app-logins/registration", "", [NOT_FOUND; 10]),
+    ("POST /password-resets", "", EVERYBODY),
+    ("POST /password-resets/finish", "", [NOT_FOUND; 10]),
+    ("POST /app-logins/password-reset", "", [NOT_FOUND; 10]),
+    ("POST /proofs/code", "", [NOT_FOUND; 10]),
+    ("POST /proofs/mail", "", [NOT_FOUND; 10]),
     ("POST /login", "", [(401, "login_failed"); 10]),
     ("POST /app-logins/password", "", [(401, "login_failed"); 10]),
     ("POST /logout", "", EVERYBODY),
@@ -286,7 +340,12 @@ const TABLE: &[Row] = &[
 /// These want a login of a browser as the cookie,
 const IN_A_BROWSER: &[&str] = &["POST /app-logins", "PUT /account/password"];
 /// and these take nothing that comes with a login cookie.
-const IN_THE_APP: &[&str] = &["POST /app-logins/password", "PUT /app-logins/password"];
+const IN_THE_APP: &[&str] = &[
+    "POST /app-logins/password",
+    "PUT /app-logins/password",
+    "POST /app-logins/registration",
+    "POST /app-logins/password-reset",
+];
 
 /// The routes in the documentation of the contract.
 fn routes_of_the_contract() -> BTreeSet<&'static str> {
@@ -301,6 +360,9 @@ fn routes_of_the_contract() -> BTreeSet<&'static str> {
     routes.collect()
 }
 
+/// The part after # of a link for registering that works. Nobody has it but `TABLE`.
+const LINK: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
 /// A meeting for the table, and people whom nobody misses.
 struct Stage {
     server: Server,
@@ -312,12 +374,22 @@ struct Stage {
 
 impl Stage {
     async fn new() -> Self {
-        let server = server().await;
+        // Each request says that it comes from somewhere else, so that not all of them count together.
+        let server = server_with(|config| {
+            config.trusted_proxies = TrustedProxies::read("127.0.0.1").unwrap();
+        });
+        let server = server.await;
         let room = server.room().await;
         server.put(&room.host, "audio").await;
         server.delete(&room.host).await;
         let recording = server.recordings(&room.host).await.remove(0).id;
         let spare = server.account().await;
+        let link = "insert into registration_links
+            (id, token_hash, ending, made_by, expires_at, max_uses)
+            values ('link', sha256($1::bytea), $2, $3, now() + interval '7 days', 100)";
+        let link = sqlx::query(link).bind(LINK.as_bytes()).bind(&LINK[60..]);
+        let link = link.bind(&room.host.somebody().id().0);
+        link.execute(&server.pool).await.unwrap();
         Self {
             server,
             room,
@@ -335,8 +407,8 @@ impl Stage {
             account: Some(somebody.account.clone()),
         };
         let former = server.account().await;
-        invite(server, room, former.id(), true).await;
-        take_off(server, room, former.id()).await;
+        invite(server, room, &former, true).await;
+        take_off(server, room, &former).await;
         let (stranger, admin) = (server.account().await, server.account().await);
         let make = format!(
             "update accounts set is_admin = true where id = '{}'",
@@ -447,9 +519,11 @@ impl Stage {
         };
         // Not through the route, because the meeting may have no host who could do it.
         let add = format!(
-            "insert into invited (room_id, account_id, co_host) values ('{}', '{}', {})
-             on conflict (room_id, account_id) do update set co_host = excluded.co_host",
+            "insert into invited (room_id, id, email, account_id, co_host)
+             values ('{}', 'victim', '{}', '{}', {})
+             on conflict (id) do update set co_host = excluded.co_host",
             room.id,
+            spare.account.email,
             spare.id(),
             role == "co_host"
         );
@@ -459,9 +533,11 @@ impl Stage {
 
     /// Sends one request of the table.
     async fn send(&self, (route, case, _): &Row, who: &Who) -> (StatusCode, Value) {
+        static REQUESTS: AtomicUsize = AtomicUsize::new(0);
         let Self { server, room, .. } = self;
-        let n = server.count("select count(*) from accounts").await;
-        let mut caller = who.caller.clone();
+        let n = REQUESTS.fetch_add(1, SeqCst);
+        let origin = format!("10.0.{}.{}", n / 256, n % 256);
+        let mut caller = who.caller.clone().behind_proxy(&origin);
         let own = who.account.as_ref();
         let (guest_entry, access) = match *case {
             entry @ ("ask" | "closed") => (entry, "hosts"),
@@ -474,17 +550,22 @@ impl Stage {
         server.sql(&settings).await;
         server.sql("delete from entry_requests").await;
         let (method, path) = route.split_once(' ').unwrap();
-        // A link ends the logins of its account, so it is never for somebody who is still needed.
+        // Stopping ends the logins of an account, so it is never somebody who is still needed.
         let account = match *route {
-            "POST /accounts/{account_id}/password-link" => &server.account().await,
+            "PUT /accounts/{account_id}" => &server.account().await,
             _ => &self.spare,
         };
         let mut path = path
             .replace("{room_id}", &room.id.0)
             .replace("{invite}", &room.invite.0)
             .replace("{account_id}", &account.id().0)
+            .replace("{invited_id}", "somebody")
             .replace("{id}", &self.recording.0)
             .replace("{name}", "mixed.wav");
+        // Nobody has registered with it, or asked for a new password.
+        let email = format!("new{n}@example.com");
+        let password = "correct horse battery staple";
+        let proof = json!("0123456789abcdef".repeat(4));
         let body = match *route {
             "PUT /account" => {
                 let name = own.map_or("N", |account| &account.display_name);
@@ -499,22 +580,54 @@ impl Stage {
             "POST /rooms" => Some(json!({
                 "title": "T", "invited": [], "guest_entry": "ask", "recording_access": "hosts",
             })),
-            "POST /accounts" => Some(json!({
-                "email": format!("new{n}@example.com"), "display_name": format!("New {n}"),
+            "PUT /accounts/{account_id}" => Some(match *case {
+                "stopping" => json!({"disabled": true}),
+                "taking the role" => json!({"is_admin": false}),
+                _ => json!({"is_admin": true, "current_password": "none"}),
+            }),
+            "GET /login" => None,
+            "POST /registration-links/read" => Some(json!({"link": "made up"})),
+            "POST /registrations" => Some(match *case {
+                "with a link" => json!({"email": email, "link": LINK}),
+                _ => json!({"email": email}),
+            }),
+            "POST /password-resets" => Some(json!({"email": email})),
+            "POST /proofs/code" => Some(json!({"proof": proof, "code": "12345678"})),
+            "POST /proofs/mail" => Some(json!({"proof": proof})),
+            "POST /registrations/finish" | "POST /app-logins/registration" => Some(json!({
+                "proof": proof, "display_name": "N", "password": password,
             })),
-            "PUT /accounts/{account_id}" => {
-                let Account {
-                    email,
-                    display_name,
-                    ..
-                } = &self.spare.account;
-                Some(json!({"email": email, "display_name": display_name, "disabled": false}))
+            "POST /password-resets/finish" | "POST /app-logins/password-reset" => {
+                Some(json!({"proof": proof, "password": password}))
+            }
+            "POST /account/email" => Some(json!({"email": email, "current_password": "none"})),
+            "PUT /account/email" => Some(json!({"proof": proof, "code": "12345678"})),
+            "PUT /registering" => Some(json!({"who": "link", "domains": []})),
+            // There can be no more than 50.
+            "POST /registration-links" => {
+                server
+                    .sql("delete from registration_links where id <> 'link'")
+                    .await;
+                Some(json!({"max_uses": 1}))
             }
             "POST /app-logins" => Some(json!({ "challenge": "0".repeat(64) })),
             "PUT /account/password" | "PUT /app-logins/password" => {
                 Some(json!({"current": "none", "new": "none"}))
             }
-            "PUT /rooms/{room_id}/invited/{account_id}" => Some(json!({"co_host": false})),
+            "POST /rooms/{room_id}/invited" => {
+                Some(json!({"email": "anybody@example.com", "co_host": false}))
+            }
+            "PUT /rooms/{room_id}/invited/{invited_id}"
+            | "DELETE /rooms/{room_id}/invited/{invited_id}" => {
+                let add = format!(
+                    "insert into invited (room_id, id, email, co_host)
+                     values ('{}', 'somebody', 'somebody@example.com', false)
+                     on conflict do nothing",
+                    room.id
+                );
+                server.sql(&add).await;
+                (method == "PUT").then(|| json!({"co_host": false}))
+            }
             "PUT /rooms/{room_id}/recording-access" => Some(json!({"recording_access": "hosts"})),
             "PUT /rooms/{room_id}/guest-entry" => Some(json!({"guest_entry": "open"})),
             "POST /rooms/{room_id}/requests/answer" => {
@@ -541,9 +654,7 @@ impl Stage {
                 None
             }
             "POST /password-links/read" => Some(json!({"token": "made up"})),
-            "POST /password-links/use" => {
-                Some(json!({"token": "made up", "password": "correct horse battery staple"}))
-            }
+            "POST /password-links/use" => Some(json!({"token": "made up", "password": password})),
             "POST /app-logins/token" => Some(json!({"code": "made up", "verifier": "abc"})),
             _ => None,
         };
@@ -682,29 +793,33 @@ async fn the_link_never_gives_more_than_a_guest() {
     assert_eq!(said(&answer), NO);
 }
 
-/// So many accounts that nobody logs in to.
-async fn many_accounts(server: &Server, count: usize) -> Vec<AccountId> {
+/// So many accounts that nobody logs in to. Returns their addresses.
+async fn many_accounts(server: &Server, count: usize) -> Vec<String> {
     let add = format!(
-        "insert into accounts (id, email, display_name, name_key)
-         select 'many' || n, 'many' || n || '@example.com', 'Many ' || n, 'many' || n
+        "insert into accounts (id, email, display_name)
+         select 'many' || n, 'many' || n || '@example.com', 'Many'
          from generate_series(1, {count}) as n"
     );
     server.sql(&add).await;
-    (1..=count).map(|n| AccountId(format!("many{n}"))).collect()
+    let email = |n| format!("many{n}@example.com");
+    (1..=count).map(email).collect()
 }
 
 #[tokio::test]
 async fn creating_a_meeting() {
     let server = server().await;
     let host = server.account().await;
-    let ids = many_accounts(&server, 101).await;
+    // Every other one has no account.
+    many_accounts(&server, 50).await;
+    let emails: Vec<String> = (1..=101).map(|n| format!("many{n}@example.com")).collect();
     let list = |people: usize, co_hosts: usize| -> Value {
-        let person = |(n, id)| json!({"account_id": id, "co_host": n < co_hosts});
-        ids[..people].iter().enumerate().map(person).collect()
+        let person = |(n, email)| json!({"email": email, "co_host": n < co_hosts});
+        emails[..people].iter().enumerate().map(person).collect()
     };
     let twice = json!([
-        {"account_id": ids[0], "co_host": false}, {"account_id": ids[0], "co_host": true},
+        {"email": "a@example.com", "co_host": false}, {"email": "A@Example.com.", "co_host": true},
     ]);
+    let own = host.account.email.to_uppercase();
     let create = async |title: &str, invited: Value, guest_entry: &str| {
         let body = json!({
             "title": title, "invited": invited, "guest_entry": guest_entry,
@@ -719,16 +834,13 @@ async fn creating_a_meeting() {
         ("T", list(101, 0), "ask"),
         ("T", list(20, 11), "ask"),
         ("T", twice, "ask"),
+        ("T", json!([{"email": "nobody", "co_host": false}]), "ask"),
         (
             "T",
-            json!([{"account_id": "nobody", "co_host": false}]),
+            json!([{"email": "a@@example.com", "co_host": false}]),
             "ask",
         ),
-        (
-            "T",
-            json!([{"account_id": host.id(), "co_host": false}]),
-            "ask",
-        ),
+        ("T", json!([{"email": own, "co_host": false}]), "ask"),
         (" ", json!([]), "ask"),
         (&long, json!([]), "ask"),
         ("a\nb", json!([]), "ask"),
@@ -749,15 +861,12 @@ async fn creating_a_meeting() {
         assert_eq!((meeting.people_inside, &meeting.host.id), (0, host.id()));
         let control = meeting.control.unwrap();
         assert_eq!(json!(control.guest_entry), guest_entry);
-        assert_eq!(control.invited.len(), 100);
-        assert_eq!(
-            control
-                .invited
-                .iter()
-                .filter(|person| person.co_host)
-                .count(),
-            10
-        );
+        // In the order in which they were typed, and nothing says who has an account.
+        let shown = control.invited.iter().enumerate().map(|(n, person)| {
+            assert_eq!((&person.display_name, person.co_host), (&None, n < 10));
+            person.email.as_ref().unwrap()
+        });
+        assert!(shown.eq(&emails[..100]));
         assert_eq!((control.link_replaced, control.waiting), (None, 0));
     }
     assert_eq!(GuestEntry::default(), GuestEntry::Ask);
@@ -1077,8 +1186,8 @@ async fn the_list_of_meetings() {
     let mut made = Vec::new();
     for title in ["1", "2", "3"] {
         let invited = json!([
-            {"account_id": other.id(), "co_host": false},
-            {"account_id": admin.id(), "co_host": true},
+            {"email": other.account.email, "co_host": false},
+            {"email": admin.account.email, "co_host": true},
         ]);
         let invited = if title == "2" { invited } else { json!([]) };
         let settings = json!({"title": title, "invited": invited});
@@ -1137,7 +1246,15 @@ async fn the_list_of_meetings() {
     let list = server.call(Method::GET, "/api/rooms", &other, None).await.1;
     assert_eq!(list["meetings"][0]["control"], Value::Null);
     let text = list.to_string();
-    assert!(!text.contains(&admin.id().0) && !text.contains(&*admin.account.display_name));
+    let Account {
+        id,
+        email,
+        display_name,
+        ..
+    } = &admin.account;
+    for private in [&id.0, email, display_name] {
+        assert!(!text.contains(private.as_str()), "{private}");
+    }
 }
 
 #[tokio::test]
@@ -1371,7 +1488,7 @@ async fn a_guest_who_turns_out_to_be_a_co_host_is_out_of_reach_for_another() {
     let server = server().await;
     let room = server.room().await;
     let second = server.account().await;
-    invite(&server, &room, second.id(), true).await;
+    invite(&server, &room, &second, true).await;
     let who = Caller {
         login: Some(second.login.clone()),
         ..room.guest.session()
@@ -1418,8 +1535,8 @@ async fn taking_an_invited_person_out_takes_all_their_devices() {
         let ask = format!("/api/invites/{}/requests", room.invite.0);
         let name = Some(json!({"display_name": "参加者E"}));
         let asked: EntryRequestCreated = server.ask(Method::POST, &ask, &waits, name).await;
-        invite(&server, &room, person.id(), co_host).await;
-        invite(&server, &other, person.id(), co_host).await;
+        invite(&server, &room, &person, co_host).await;
+        invite(&server, &other, &person, co_host).await;
         let second = server.log_in(person.id()).await;
         let first_device = server.come_in(&room.invite, Some(&person)).await;
         let second_device = server.come_in(&room.invite, Some(&second)).await;
@@ -1603,17 +1720,29 @@ async fn in_a_room_without_an_owner_nobody_gets_more_than_elsewhere() {
 async fn the_list_of_invited_people() {
     let server = server().await;
     let room = server.room().await;
-    let set = async |account: &str, co_host: bool| {
-        let path = room.path(&format!("invited/{account}"));
-        let mark = Some(json!({ "co_host": co_host }));
-        server.call(Method::PUT, &path, &room.host, mark).await
+    let set = async |email: &str, co_host: bool| {
+        let answer = server.invite(&room.host, &room.id, email, co_host);
+        answer.await
     };
-    assert_eq!(said(&set("nobody", false).await), INVALID);
-    assert_eq!(
-        said(&set(&room.host.somebody().id().0, true).await),
-        INVALID
-    );
-    take_off(&server, &room, &AccountId("nobody".into())).await;
+    let own = &room.host.somebody().account.email;
+    for email in ["nobody", "", "a@", "a@@example.com", "a b@example.com", own] {
+        assert_eq!(said(&set(email, false).await), INVALID, "{email}");
+    }
+    let row = room.path("invited/nobody");
+    let mark = Some(json!({"co_host": true}));
+    let answer = server.call(Method::PUT, &row, &room.host, mark.clone());
+    assert_eq!(said(&answer.await), NOT_FOUND);
+    let answer = server.call(Method::DELETE, &row, &room.host, None).await;
+    assert_eq!(said(&answer), NOT_FOUND);
+    // A row of another meeting is none of this one.
+    let other = server.room().await;
+    let theirs = &invited(&server, &other).await[0];
+    let row = room.path(&format!("invited/{}", theirs.id));
+    let answer = server.call(Method::PUT, &row, &room.host, mark).await;
+    assert_eq!(said(&answer), NOT_FOUND);
+    let answer = server.call(Method::DELETE, &row, &room.host, None).await;
+    assert_eq!(said(&answer), NOT_FOUND);
+    assert_eq!(invited(&server, &other).await[0], *theirs);
 
     let stopped = server.account().await;
     let stop = format!(
@@ -1621,58 +1750,1025 @@ async fn the_list_of_invited_people() {
         stopped.id()
     );
     server.sql(&stop).await;
-    let meeting = invite(&server, &room, stopped.id(), true).await;
+    let meeting = invite(&server, &room, &stopped, true).await;
     assert_eq!(meeting.control.unwrap().invited.len(), 3);
     assert_eq!(server.join(&room.invite, &stopped).await.role, Role::Guest);
-    take_off(&server, &room, stopped.id()).await;
-
-    let without_password = server
-        .store
-        .create_account("mada@example.com", "参加者F")
-        .await;
-    let (new, _) = without_password.unwrap().unwrap();
-    let people: PeopleList = server
-        .ask(Method::GET, "/api/people", &room.host, None)
-        .await;
-    let ids: BTreeSet<_> = people.people.iter().map(|person| &*person.id.0).collect();
-    let expected: BTreeSet<_> = [
-        room.co_host.somebody().id(),
-        room.invited.somebody().id(),
-        &new.id,
-    ]
-    .map(|id| &*id.0)
-    .into();
-    assert_eq!(ids, expected);
+    take_off(&server, &room, &stopped).await;
 
     // Two are there already, one of them a co-host. The last places go to one of two at the same moment.
-    many_accounts(&server, 99).await;
+    many_accounts(&server, 40).await;
+    let many = |n: usize| format!("many{n}@example.com");
     for n in 1..=8 {
-        assert_eq!(said(&set(&format!("many{n}"), true).await), OK);
+        assert_eq!(said(&set(&many(n), true).await), OK);
     }
-    let both = async |a: (&str, bool), b: (&str, bool)| {
-        let (a, b) = tokio::join!(set(a.0, a.1), set(b.0, b.1));
-        let mut answers = [said(&a), said(&b)];
+    let both = async |a: (usize, bool), b: (usize, bool)| {
+        let (first, second) = (many(a.0), many(b.0));
+        let (first, second) = tokio::join!(set(&first, a.1), set(&second, b.1));
+        let mut answers = [said(&first), said(&second)];
         answers.sort_unstable();
         assert_eq!(answers, [OK, CONFLICT]);
     };
-    both(("many9", true), ("many10", true)).await;
-    for id in ["many9", "many10"] {
-        take_off(&server, &room, &AccountId(id.into())).await;
-    }
+    both((9, true), (10, true)).await;
+    let last = invited(&server, &room).await.pop().unwrap();
+    let last = room.path(&format!("invited/{}", last.id));
+    let _: Meeting = server.ask(Method::DELETE, &last, &room.host, None).await;
     for n in 9..=97 {
-        assert_eq!(said(&set(&format!("many{n}"), n == 9).await), OK, "{n}");
+        assert_eq!(said(&set(&many(n), n == 9).await), OK, "{n}");
     }
-    assert_eq!(said(&set("many10", true).await), CONFLICT);
-    both(("many98", false), ("many99", false)).await;
-    let control = server.meeting(&room.host, &room.id).await.control.unwrap();
-    let co_hosts = control
-        .invited
-        .iter()
-        .filter(|person| person.co_host)
-        .count();
-    assert_eq!((control.invited.len(), co_hosts), (100, 10));
-    // Changing a mark needs no new place.
-    assert_eq!(said(&set("many9", false).await), OK);
+    // One co-host more has no place, whether they are new or on the list.
+    assert_eq!(said(&set(&many(98), true).await), CONFLICT);
+    let list = invited(&server, &room).await;
+    let tenth = list.iter().find(|row| row.email == Some(many(10)));
+    let tenth = room.path(&format!("invited/{}", tenth.unwrap().id));
+    let mark = Some(json!({"co_host": true}));
+    let answer = server.call(Method::PUT, &tenth, &room.host, mark).await;
+    assert_eq!(said(&answer), CONFLICT);
+    assert!(invited(&server, &room).await == list);
+    both((98, false), (99, false)).await;
+    let list = invited(&server, &room).await;
+    let co_hosts = list.iter().filter(|person| person.co_host).count();
+    assert_eq!((list.len(), co_hosts), (100, 10));
+    // Whoever is there needs no new place, however they are typed, and nothing about them changes. The mark has a route of
+    // its own.
+    let co_host = list.iter().find(|row| row.email == Some(many(9)));
+    let co_host = co_host.unwrap().clone();
+    assert!(co_host.co_host);
+    for (typed, co_host) in [
+        (" Many9@Example.com. ", false),
+        ("MANY11@example.com", true),
+    ] {
+        assert_eq!(said(&set(typed, co_host).await), OK, "{typed}");
+        assert!(invited(&server, &room).await == list, "{typed}");
+    }
+    let row = room.path(&format!("invited/{}", co_host.id));
+    let mark = Some(json!({"co_host": false}));
+    let meeting: Meeting = server.ask(Method::PUT, &row, &room.host, mark).await;
+    let expected = InvitedPerson {
+        co_host: false,
+        ..co_host
+    };
+    let after = meeting.control.unwrap().invited;
+    assert_eq!((after.len(), after.contains(&expected)), (100, true));
+}
+
+/// Addresses that no mail reaches. Nobody registers with one, but people from before can have one.
+const FROM_BEFORE: [&str; 4] = [
+    "kanri@127.0.0.1",
+    "a.b@example.com:25",
+    "a..b@example.com",
+    "参加者@example.com",
+];
+
+#[tokio::test]
+async fn people_from_before_can_be_invited_by_the_address_that_they_have() {
+    for has_mail in [true, false] {
+        let server = match has_mail {
+            true => server().await,
+            false => server_with(|config| config.mail = None).await,
+        };
+        let (host, person) = tokio::join!(server.account(), server.account());
+        for email in FROM_BEFORE {
+            let change = format!(
+                "update accounts set email = '{email}' where id = '{}'",
+                person.id()
+            );
+            server.sql(&change).await;
+            let list = json!({
+                "guest_entry": "ask", "invited": [{"email": email, "co_host": true}],
+            });
+            let created = server.create(&host, list).await;
+            let later = server.create(&host, json!({"guest_entry": "ask"})).await;
+            let answer = server
+                .invite(&host, &later.room_id, &email.to_uppercase(), false)
+                .await;
+            assert_eq!(said(&answer), OK, "{email}: {}", answer.1);
+            for (meeting, role) in [(&created, Role::CoHost), (&later, Role::Invited)] {
+                let joined = server.join(&invite_of(meeting), &person).await;
+                assert_eq!(joined.role, role, "{email}");
+            }
+            // Whoever is there to choose from can be chosen.
+            assert_eq!(people(&server, &host).await[0].0, email);
+        }
+        assert_eq!(people(&server, &host).await.len(), FROM_BEFORE.len());
+    }
+}
+
+/// Puts an address on the list for which nobody is there, as a server with mail does it.
+async fn let_wait(server: &Server, room: &RoomId, email: &str, co_host: bool) {
+    let waits = format!(
+        "insert into invited (room_id, id, email, co_host)
+         values ('{room}', 'waits', '{email}', {co_host})"
+    );
+    server.sql(&waits).await;
+}
+
+/// Proves an address with the code from the mail to it, for whatever this proof is good for.
+async fn code_for(server: &Server, email: &str, started: (StatusCode, Value)) -> (Value, MailCode) {
+    assert_eq!(started.0, StatusCode::ACCEPTED, "{}", started.1);
+    assert_eq!(started.1["needs_code"], true);
+    let code = server.mail.code_for(email, 1).await;
+    (started.1["proof"].clone(), code)
+}
+
+/// Somebody new, who makes their account in the app.
+async fn register(server: &Server, email: &str, name: &str) -> Somebody {
+    server
+        .sql("update server_settings set registering = 'anybody'")
+        .await;
+    let call = async |path: &str, body: Value| {
+        let answer = server.call(Method::POST, path, (), Some(body)).await;
+        assert!(answer.0.is_success(), "{path}: {}", answer.1);
+        answer
+    };
+    let started = call("/api/registrations", json!({ "email": email })).await;
+    let (proof, code) = code_for(server, email, started).await;
+    call("/api/proofs/code", json!({"proof": proof, "code": code})).await;
+    let body = json!({
+        "proof": proof, "display_name": name, "password": "correct horse battery staple",
+    });
+    let (_, value) = call("/api/app-logins/registration", body).await;
+    let entered: AppLoginResponse = serde_json::from_value(value).unwrap();
+    Somebody {
+        account: entered.account,
+        login: entered.login_token,
+        mark: entered.mark,
+    }
+}
+
+/// 確認する in the settings.
+async fn prove_own_address(server: &Server, email: &str, who: impl Into<Caller>) {
+    let (path, who) = ("/api/account/email", who.into());
+    let body = Some(json!({ "email": email }));
+    let started = server.call(Method::POST, path, &who, body).await;
+    let (proof, code) = code_for(server, email, started).await;
+    let body = Some(json!({"proof": proof, "code": code}));
+    let account: Account = server.ask(Method::PUT, path, &who, body).await;
+    assert!(account.email_proven);
+}
+
+/// Somebody can be invited before they have an account.
+#[tokio::test]
+async fn whoever_registers_finds_the_meetings_that_wait_for_them() {
+    let server = server().await;
+    let (host, other) = tokio::join!(server.account(), server.account());
+    let email = "sanka.f@example.com";
+    let list = json!({"guest_entry": "ask", "invited": [{"email": email, "co_host": true}]});
+    let first = server.create(&host, list).await;
+    let second = server
+        .create(&other, json!({"guest_entry": "closed"}))
+        .await;
+    let answer = server.invite(&other, &second.room_id, "Sanka.F@Example.com", false);
+    assert_eq!(said(&answer.await), OK);
+    let third = server.create(&host, json!({"guest_entry": "ask"})).await;
+
+    let person = register(&server, email, "参加者F").await;
+    let mut found: Vec<_> = (meetings(&server, &person).await.into_iter())
+        .map(|meeting| (meeting.room_id, meeting.role))
+        .collect();
+    let mut expected = vec![
+        (first.room_id.clone(), Role::CoHost),
+        (second.room_id.clone(), Role::Invited),
+    ];
+    found.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+    expected.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+    assert_eq!(found, expected);
+    // The host does not see that they are there now, but that they have come.
+    let shown = async || list_of(&server, &host, &first.room_id).await.remove(0);
+    let row = shown().await;
+    assert_eq!(
+        (row.email.as_deref(), row.display_name),
+        (Some(email), None)
+    );
+    for (meeting, role) in [(&first, Role::CoHost), (&second, Role::Invited)] {
+        let answer = server.try_to_join(&invite_of(meeting), &person, None).await;
+        assert_eq!(joined(answer).role, role);
+    }
+    assert_eq!(shown().await.display_name.as_deref(), Some("参加者F"));
+    let answer = server.try_to_join(&invite_of(&third), &person, None).await;
+    assert_eq!(said(&answer), MUST_ASK);
+}
+
+/// Whichever of the two is first, the invitation finds them. So does one for the address that they give up, which the
+/// same host has invited before.
+#[tokio::test]
+async fn an_address_is_invited_at_the_moment_at_which_it_is_proven() {
+    let server = server().await;
+    let (host, person) = tokio::join!(server.account(), server.account());
+    let mut old = person.account.email.clone();
+    let list = json!({"invited": [{"email": old, "co_host": false}]});
+    let first = server.create(&host, list).await.room_id;
+    let mut waited = 0;
+    for n in 0..40 {
+        // Now the old one comes first in the alphabet, now the new one.
+        let new = format!("{}{n}@example.com", if n % 4 < 2 { "a" } else { "z" });
+        let begin = format!(
+            "insert into proofs (token_hash, purpose, email, account_id, needs_code, code_hash,
+                 expires_at)
+             values (sha256('proof {n}'), 'change', '{new}', '{}', true,
+                 sha256('proof {n}:12345678'), now() + interval '1 hour')",
+            person.id()
+        );
+        server.sql(&begin).await;
+        let finish = json!({"proof": format!("proof {n}"), "code": "12345678"});
+        let prove = server.call(Method::PUT, "/api/account/email", &person, Some(finish));
+        let invite = async {
+            if n % 2 == 0 {
+                let list = [&new, &old].map(|email| json!({"email": email, "co_host": false}));
+                return server
+                    .create(&host, json!({ "invited": list }))
+                    .await
+                    .room_id;
+            }
+            let answer = server.invite(&host, &first, &new, false).await;
+            assert_eq!(said(&answer), OK, "{}", answer.1);
+            first.clone()
+        };
+        let (proven, room) = at_the_same_moment(n, prove, invite).await;
+        assert_eq!(said(&proven), OK, "round {n}: {}", proven.1);
+        let theirs = format!(
+            "select count(*) from invited
+             where room_id = '{room}' and email in ('{new}', '{old}') and account_id = '{}'",
+            person.id()
+        );
+        let expected = if n % 2 == 0 { 2 } else { 1 };
+        assert_eq!(server.count(&theirs).await, expected, "round {n}");
+        // The proof has written this row too, so it was there before.
+        let did_wait = format!(
+            "select count(*) from invited join accounts on accounts.id = account_id
+             where room_id = '{room}' and invited.email = '{new}' and invited.xmin = accounts.xmin"
+        );
+        waited += server.count(&did_wait).await;
+        old = new;
+    }
+    assert!(waited > 0 && waited < 40, "{waited} of 40 waited");
+}
+
+/// Without mail an address is only a name to log in with. Whoever takes one that waits in a meeting from the time with
+/// mail is not in there by that.
+#[tokio::test]
+async fn an_address_that_nobody_has_proven_finds_no_invitation() {
+    let database = new_database().await;
+    let server = start(|config| config.mail = None, database.clone()).await;
+    let host = server.account().await;
+    let meeting = server.create(&host, json!({"guest_entry": "ask"})).await;
+    let_wait(&server, &meeting.room_id, "waits@example.com", true).await;
+    let (_, browser) = with_password(&server, "sanka.f@example.com", "参加者F").await;
+    let person = browser.login().by_cookie();
+    let path = "/api/account/email";
+    let body = json!({"email": "waits@example.com", "current_password": PASSWORD});
+    let started: ProofStarted = server.ask(Method::POST, path, &person, Some(body)).await;
+    let body = Some(json!({ "proof": started.proof }));
+    let account: Account = server.ask(Method::PUT, path, &person, body).await;
+    assert_eq!(
+        (&*account.email, account.email_proven),
+        ("waits@example.com", false)
+    );
+    let link = invite_of(&meeting);
+    let answer = server.try_to_join(&link, &person, None).await;
+    assert_eq!(said(&answer), MUST_ASK);
+    // But they have it, so whoever is invited with it from now on is this account.
+    let list = json!({"invited": [{"email": "waits@example.com", "co_host": false}]});
+    let next = server.create(&host, list).await;
+    assert_eq!(
+        server.join(&invite_of(&next), &person).await.role,
+        Role::Invited
+    );
+    drop(server);
+
+    let server = start(|_| {}, database).await;
+    let answer = server.try_to_join(&link, &person, None).await;
+    assert_eq!(said(&answer), MUST_ASK);
+    prove_own_address(&server, "waits@example.com", &person).await;
+    assert_eq!(server.join(&link, &person).await.role, Role::CoHost);
+}
+
+/// However the host has typed it, and whether they are asked for in the beginning or later.
+#[tokio::test]
+async fn whoever_is_invited_by_address_comes_in_without_asking() {
+    let server = server().await;
+    let (host, first, second) = tokio::join!(server.account(), server.account(), server.account());
+    let change = "update accounts set email = 'sanka@xn--r8jz45g.test' where id = $1";
+    let change = sqlx::query(change).bind(&second.id().0);
+    change.execute(&server.pool).await.unwrap();
+    let list = json!({
+        "guest_entry": "ask",
+        "invited": [{"email": format!(" {}. ", first.account.email.to_uppercase()), "co_host": true}],
+    });
+    let meeting = server.create(&host, list).await;
+    let link = invite_of(&meeting);
+    let answer = server.try_to_join(&link, &second, None).await;
+    assert_eq!(said(&answer), MUST_ASK);
+    let answer = server
+        .invite(&host, &meeting.room_id, "Sanka@例え.test", false)
+        .await;
+    assert_eq!(said(&answer), OK);
+    for (person, role) in [(&first, Role::CoHost), (&second, Role::Invited)] {
+        assert_eq!(meetings(&server, person).await[0].role, role);
+        assert_eq!(server.join(&link, person).await.role, role);
+    }
+}
+
+/// The host looks for what they have typed, not for the form in which a domain travels.
+#[tokio::test]
+async fn an_invited_address_is_shown_as_people_write_it() {
+    let database = new_database().await;
+    let server = start(|_| {}, database.clone()).await;
+    let host = server.account().await;
+    let list = json!({"invited": [{"email": "Sanka@例え.test", "co_host": true}]});
+    let meeting = server.create(&host, list).await;
+    let shown = |meeting: Meeting| {
+        let invited = meeting.control.unwrap().invited.into_iter();
+        invited.map(|one| one.email.unwrap()).collect::<Vec<_>>()
+    };
+    let room = meeting.room_id.clone();
+    assert_eq!(shown(meeting), ["sanka@例え.test"]);
+    let path = format!("/api/rooms/{room}");
+    let again: Meeting = server.ask(Method::GET, &path, &host, None).await;
+    assert_eq!(shown(again), ["sanka@例え.test"]);
+    let people: PeopleList = server.ask(Method::GET, "/api/people", &host, None).await;
+    assert_eq!(people.people[0].email, "sanka@例え.test");
+    let stored = "select count(*) from invited where email = 'sanka@xn--r8jz45g.test'";
+    assert_eq!(server.count(stored).await, 1);
+    // As it is shown, it means the same person.
+    let answer = server.invite(&host, &room, "sanka@例え.test", false).await;
+    let answer: Meeting = serde_json::from_value(answer.1).unwrap();
+    assert_eq!(shown(answer), ["sanka@例え.test"]);
+    drop(server);
+
+    let server = start(|config| config.mail = None, database).await;
+    let refused = server.invite(&host, &room, "nobody@例え.test", false).await;
+    assert_eq!(refused.1["email"], "nobody@例え.test");
+}
+
+/// Otherwise everybody with an account could find out who else has one.
+#[tokio::test]
+async fn inviting_does_not_tell_who_has_an_account() {
+    let server = server().await;
+    let (host, somebody, from_before) =
+        tokio::join!(server.account(), server.account(), server.account());
+    let change = format!(
+        "update accounts set email = 'kanri@127.0.0.1' where id = '{}'",
+        from_before.id()
+    );
+    server.sql(&change).await;
+    let of = async |email: &str| {
+        let list = json!({"invited": [{"email": email, "co_host": false}]});
+        let created = server.create(&host, list).await;
+        let empty = server.create(&host, json!({})).await;
+        let answer = server.invite(&host, &empty.room_id, email, false).await;
+        assert_eq!(answer.0, StatusCode::OK);
+        let later: Meeting = serde_json::from_value(answer.1).unwrap();
+        [created, later].map(|meeting| {
+            let mut row = meeting.control.unwrap().invited.remove(0);
+            assert_eq!(row.email.take().as_deref(), Some(email));
+            row.id = InvitedId(String::new());
+            row
+        })
+    };
+    let nobodys = of("nobody@example.com").await;
+    assert_eq!(of(&somebody.account.email).await, nobodys);
+    // Nor of an address that nobody can register with, or whoever is taken has an account from before.
+    assert_eq!(of("kanri@127.0.0.1").await, nobodys);
+    assert_eq!(of("nobody@127.0.0.1").await, nobodys);
+    assert_eq!(of("だれか@example.com").await, nobodys);
+}
+
+/// An address waits, and an account gets it without a proof. The host invites it again: in this meeting that says the same
+/// as in a new one.
+#[tokio::test]
+async fn an_address_that_waits_can_be_invited_again() {
+    let server = server().await;
+    let host = server.account().await;
+    let email = "waits@example.com";
+    let list = json!({"guest_entry": "ask", "invited": [{"email": email, "co_host": true}]});
+    let first = server.create(&host, list.clone()).await;
+    let second = server.create(&host, list).await;
+    let shown = async |meeting: &Meeting| {
+        let meeting = server.meeting(&host, &meeting.room_id).await;
+        meeting.control.unwrap().invited
+    };
+    let before = shown(&first).await;
+    let again = async |meeting: &Meeting| {
+        let answer = server
+            .invite(&host, &meeting.room_id, "Waits@Example.com.", false)
+            .await;
+        assert_eq!(said(&answer), OK, "{}", answer.1);
+    };
+    // Nobody has it, so it goes on waiting.
+    again(&first).await;
+    assert_eq!(shown(&first).await, before);
+
+    let link = server.store.admin_link(email, "参加者F").await.unwrap();
+    let device = device();
+    let entered = server
+        .store
+        .use_password_link(&link, "of no password", &device, HOUR);
+    let person = Somebody::from(entered.await.unwrap().unwrap());
+    let role = async |meeting: &Meeting| {
+        let answer = server.try_to_join(&invite_of(meeting), &person, None).await;
+        match said(&answer) {
+            OK => Some(joined(answer).role),
+            refused => {
+                assert_eq!(refused, MUST_ASK);
+                None
+            }
+        }
+    };
+    assert_eq!(role(&first).await, None);
+    again(&first).await;
+    // The host does not learn that somebody has it by now.
+    assert_eq!(shown(&first).await, before);
+    assert_eq!(role(&first).await, Some(Role::CoHost));
+    assert_eq!(role(&second).await, None);
+    // Here the host knows already who comes with this address.
+    again(&second).await;
+    let name = Some(person.account.display_name.clone());
+    assert_eq!(shown(&second).await[0].display_name, name);
+    assert_eq!(role(&second).await, Some(Role::CoHost));
+}
+
+/// There an address that nobody has can never be proven, and whoever takes it later would be let in.
+#[tokio::test]
+async fn without_mail_only_people_with_an_account_can_be_invited() {
+    let server = server_with(|config| config.mail = None).await;
+    let (host, somebody) = tokio::join!(server.account(), server.account());
+    let list = json!([
+        {"email": somebody.account.email, "co_host": false},
+        {"email": "First@Example.com", "co_host": false},
+        {"email": "second@example.com", "co_host": false},
+    ]);
+    let body = json!({
+        "title": "T", "invited": list, "guest_entry": "open", "recording_access": "hosts",
+    });
+    let refused = server
+        .call(Method::POST, "/api/rooms", &host, Some(body))
+        .await;
+    assert_eq!(said(&refused), (404, "address_unknown"));
+    assert_eq!(refused.1["email"], "first@example.com");
+    assert_eq!(server.count("select count(*) from rooms").await, 0);
+
+    let meeting = server.create(&host, json!({})).await;
+    let invite = async |email: &str| server.invite(&host, &meeting.room_id, email, false).await;
+    let refused = invite("second@example.com").await;
+    assert_eq!(said(&refused), (404, "address_unknown"));
+    assert_eq!(refused.1["email"], "second@example.com");
+    assert_eq!(said(&invite(&somebody.account.email).await), OK);
+    assert_eq!(server.count("select count(*) from invited").await, 1);
+    let joined = server.join(&invite_of(&meeting), &somebody).await;
+    assert_eq!(joined.role, Role::Invited);
+
+    // One that waits from the time with mail is no exception, and nobody is offered it again.
+    let_wait(&server, &meeting.room_id, "waits@example.com", false).await;
+    let mark = server.invite(&host, &meeting.room_id, "waits@example.com", true);
+    let refused = mark.await;
+    assert_eq!(said(&refused), (404, "address_unknown"));
+    assert_eq!(refused.1["email"], "waits@example.com");
+    let marked = "select count(*) from invited where co_host";
+    assert_eq!(server.count(marked).await, 0);
+    let known = async || -> Vec<String> {
+        let people = people(&server, &host).await.into_iter();
+        people.map(|(email, _)| email).collect()
+    };
+    assert_eq!(known().await, [&*somebody.account.email]);
+    // Until somebody has it.
+    let person = server.account().await;
+    let change = format!(
+        "update accounts set email = 'waits@example.com' where id = '{}'",
+        person.id()
+    );
+    server.sql(&change).await;
+    let link = invite_of(&meeting);
+    assert_eq!(server.join(&link, &person).await.role, Role::Guest);
+    assert_eq!(said(&invite("waits@example.com").await), OK);
+    assert_eq!(server.join(&link, &person).await.role, Role::Invited);
+    assert_eq!(
+        known().await,
+        ["waits@example.com", &*somebody.account.email]
+    );
+}
+
+/// Otherwise somebody with an account could go through a list of addresses, and hear of each whether it has one.
+#[tokio::test]
+async fn without_mail_nobody_can_ask_about_many_addresses() {
+    let server = server_with(|config| config.mail = None).await;
+    let (host, other, somebody) =
+        tokio::join!(server.account(), server.account(), server.account());
+    let there = &*somebody.account.email;
+    let meeting = server.create(&host, json!({})).await;
+    let invite = async |email: &str| server.invite(&host, &meeting.room_id, email, false).await;
+    let create = async |who: &Somebody, email: &str| {
+        let list = [there, email].map(|email| json!({"email": email, "co_host": false}));
+        let body = json!({
+            "title": "T", "invited": list, "guest_entry": "open", "recording_access": "hosts",
+        });
+        let body = Some(body);
+        server.call(Method::POST, "/api/rooms", who, body).await
+    };
+    let unknown = (404, "address_unknown");
+    let_wait(&server, &meeting.room_id, "waits@example.com", false).await;
+    for n in 0..15 {
+        // Whoever is there costs nothing, and neither does what is refused before anybody looks.
+        assert_eq!(said(&invite(there).await), OK);
+        assert_eq!(said(&invite("nobody").await), INVALID);
+        // One that waits on the list of the meeting costs as much as any other.
+        let asked = match n % 2 {
+            0 => format!("a{n}@example.com"),
+            _ => "waits@example.com".to_owned(),
+        };
+        assert_eq!(said(&invite(&asked).await), unknown);
+        let answer = create(&host, &format!("b{n}@example.com")).await;
+        assert_eq!(said(&answer), unknown);
+    }
+    // Then the answer is the same for everybody, wherever they ask.
+    for answer in [
+        invite("c@example.com").await,
+        invite(there).await,
+        create(&host, "c@example.com").await,
+        create(&host, &other.account.email).await,
+    ] {
+        assert_eq!(said(&answer), (429, "too_often"));
+        let wait = answer.1["wait_seconds"].as_u64().unwrap();
+        assert!((3500..=3600).contains(&wait), "{wait}");
+        assert_eq!(answer.1["email"], Value::Null);
+    }
+    assert_eq!(said(&create(&other, "c@example.com").await), unknown);
+    // A meeting without invited people asks about nobody.
+    server.create(&host, json!({})).await;
+}
+
+#[tokio::test]
+async fn an_address_changes_hands() {
+    let server = server().await;
+    let (room, other) = tokio::join!(server.room(), server.room());
+    let person = room.invited.somebody();
+    let old = &*person.account.email;
+    let change = format!(
+        "update accounts set email = 'new@example.com' where id = '{}'",
+        person.id()
+    );
+    server.sql(&change).await;
+    // They stay where they were. The next meeting of the same host reaches them by the old address too, and that of
+    // another host does not.
+    let role =
+        async |meeting: &Meeting, who: &Somebody| server.join(&invite_of(meeting), who).await.role;
+    let list = json!({"invited": [{"email": old, "co_host": true}]});
+    let next = server.create(room.host.somebody(), list.clone()).await;
+    let elsewhere = server.create(other.host.somebody(), list).await;
+    let first = server.meeting(&room.host, &room.id).await;
+    assert_eq!(role(&first, person).await, Role::Invited);
+    assert_eq!(role(&next, person).await, Role::CoHost);
+    assert_eq!(role(&elsewhere, person).await, Role::Guest);
+
+    // Somebody else has it now, without a proof. Nothing that waits is for them, and the list does not show their
+    // address beside another person.
+    let link = server.store.admin_link(old, "参加者F").await.unwrap();
+    let device = device();
+    let entered = server
+        .store
+        .use_password_link(&link, "of no password", &device, HOUR);
+    let new = Somebody::from(entered.await.unwrap().unwrap());
+    for meeting in [&first, &next, &elsewhere] {
+        assert_eq!(role(meeting, &new).await, Role::Guest);
+    }
+    assert_eq!(role(&next, person).await, Role::CoHost);
+    let list = async |meeting: &Meeting, host: &InCall| -> Vec<Option<String>> {
+        let meeting = server.meeting(host, &meeting.room_id).await;
+        let list = meeting.control.unwrap().invited.into_iter();
+        list.map(|row| row.email).collect()
+    };
+    assert_eq!(list(&next, &room.host).await, [None]);
+    assert_eq!(list(&elsewhere, &other.host).await, [Some(old.to_owned())]);
+
+    // Now the address means them, in the same meeting too.
+    let answer = server.invite(&room.host, &next.room_id, old, false).await;
+    assert_eq!(said(&answer), OK, "{}", answer.1);
+    assert_eq!(list(&next, &room.host).await, [None, Some(old.to_owned())]);
+    assert_eq!(role(&next, &new).await, Role::Invited);
+    assert_eq!(role(&next, person).await, Role::CoHost);
+
+    // What has waited for the address is theirs once a mail has shown that they own it, and nothing else is.
+    prove_own_address(&server, old, &new).await;
+    assert_eq!(role(&elsewhere, &new).await, Role::CoHost);
+    assert_eq!(role(&first, &new).await, Role::Guest);
+    assert_eq!(role(&first, person).await, Role::Invited);
+}
+
+/// Makes a change while `asking` waits for this address, as somebody does who gives it to an account, or invites it.
+async fn while_it_waits_for<T>(
+    server: &Server,
+    email: &str,
+    change: &str,
+    asking: impl Future<Output = T>,
+) -> T {
+    let mut first = server.pool.begin().await.unwrap();
+    let lock = "select pg_advisory_xact_lock(hashtextextended($1, 0))";
+    let lock = sqlx::query(lock).bind(email);
+    lock.execute(&mut *first).await.unwrap();
+    let change = async {
+        let waits = "select count(*) from pg_stat_activity
+            where datname = current_database() and wait_event = 'advisory'";
+        let somebody_waits = async || server.count(waits).await > 0;
+        server.until("somebody waits", somebody_waits).await;
+        let change = sqlx::raw_sql(sqlx::AssertSqlSafe(change.to_owned()));
+        change.execute(&mut *first).await.unwrap();
+        first.commit().await.unwrap();
+    };
+    tokio::join!(asking, change).0
+}
+
+/// Neither of the two would see what the other one writes. The invitation would wait for somebody who is there already,
+/// or an address would stand beside somebody who does not have it any more.
+#[tokio::test]
+async fn an_address_gets_an_account_while_it_is_invited() {
+    let server = server().await;
+    let (host, before) = tokio::join!(server.account(), server.account());
+    let meeting = server.create(&host, json!({})).await;
+    for (id, is_new_meeting) in [("first", true), ("second", false)] {
+        let email = format!("{id}@example.com");
+        let make = format!(
+            "insert into accounts (id, email, display_name, password_hash)
+             values ('{id}', '{email}', '参加者F', 'of no password')"
+        );
+        let list = json!({"invited": [{"email": email, "co_host": false}]});
+        let asking = async {
+            if is_new_meeting {
+                return server.create(&host, list).await;
+            }
+            let answer = server.invite(&host, &meeting.room_id, &email, false).await;
+            assert_eq!(said(&answer), OK, "{}", answer.1);
+            serde_json::from_value(answer.1).unwrap()
+        };
+        let meeting: Meeting = while_it_waits_for(&server, &email, &make, asking).await;
+        let person = server.log_in(&AccountId(id.into())).await;
+        let role = server.join(&invite_of(&meeting), &person).await.role;
+        assert_eq!(role, Role::Invited, "{id}");
+    }
+
+    // The host knows somebody by the address who has given it up, and picks them at this moment.
+    let email = "third@example.com";
+    let pick = format!(
+        "insert into invited (room_id, id, email, account_id, co_host)
+         values ('{}', 'third', '{email}', '{}', false)",
+        meeting.room_id,
+        before.id()
+    );
+    let link = server.store.admin_link(email, "参加者F");
+    let link = while_it_waits_for(&server, email, &pick, link).await;
+    link.unwrap();
+    let row = "select count(*) from invited where id = 'third' and email is null";
+    assert_eq!(server.count(row).await, 1);
+    let role = server.join(&invite_of(&meeting), &before).await.role;
+    assert_eq!(role, Role::Invited);
+}
+
+/// By their old address and by the new one. The stronger mark counts, and they go with both rows.
+#[tokio::test]
+async fn one_person_can_be_invited_twice() {
+    let server = server().await;
+    let room = server.room().await;
+    let person = room.co_host.somebody();
+    let change = format!(
+        "update accounts set email = 'new@example.com' where id = '{}'",
+        person.id()
+    );
+    server.sql(&change).await;
+    let answer = server
+        .invite(&room.host, &room.id, "new@example.com", false)
+        .await;
+    assert_eq!(said(&answer), OK);
+    assert_eq!(invited(&server, &room).await.len(), 3);
+    let again = server.come_in(&room.invite, Some(person)).await;
+    assert_eq!(again.role, Role::CoHost);
+    assert_eq!(meetings(&server, person).await.len(), 1);
+    let answer = take_out(&server, &room, &room.host, &again, Some("ask")).await;
+    assert_eq!(said(&answer), OK);
+    assert_eq!(invited(&server, &room).await.len(), 1);
+    let answer = server.try_to_join(&room.invite, person, None).await;
+    assert_eq!(said(&answer), MUST_ASK);
+}
+
+/// Whatever the host can see of the people on the list, without what is different for each row.
+async fn list_of(server: &Server, host: &Somebody, room: &RoomId) -> Vec<InvitedPerson> {
+    let meeting = server.meeting(host, room).await;
+    let mut list = meeting.control.unwrap().invited;
+    for row in &mut list {
+        row.id = InvitedId(String::new());
+    }
+    list
+}
+
+async fn people(server: &Server, who: &Somebody) -> Vec<(String, Option<String>)> {
+    let list: PeopleList = server.ask(Method::GET, "/api/people", who, None).await;
+    let people = list.people.into_iter();
+    people
+        .map(|person| (person.email, person.display_name))
+        .collect()
+}
+
+/// The host is not told the new address of somebody, also not by the name that would stand beside it at once.
+#[tokio::test]
+async fn a_name_does_not_tell_whose_address_it_is() {
+    let server = server().await;
+    let (host, person) = tokio::join!(server.account(), server.account());
+    let (old, new) = (&*person.account.email, "new@example.com");
+    let name = Some(person.account.display_name.clone());
+    let create = async |emails: &[&str]| {
+        let person = |email: &&str| json!({"email": email, "co_host": false});
+        let list: Vec<Value> = emails.iter().map(person).collect();
+        server.create(&host, json!({ "invited": list })).await
+    };
+    let first = create(&[old]).await;
+    server.join(&invite_of(&first), &person).await;
+    let change = format!(
+        "update accounts set email = '{new}' where id = '{}'",
+        person.id()
+    );
+    server.sql(&change).await;
+
+    let row = |email: &str, display_name: &Option<String>| InvitedPerson {
+        id: InvitedId(String::new()),
+        email: Some(email.to_owned()),
+        display_name: display_name.clone(),
+        co_host: false,
+    };
+    // Beside the address that the host knows them by the name stands at once.
+    let next = create(&[old, new, "nobody@example.com"]).await;
+    let expected = [
+        row(old, &name),
+        row(new, &None),
+        row("nobody@example.com", &None),
+    ];
+    assert_eq!(list_of(&server, &host, &next.room_id).await, expected);
+    let later = create(&[]).await;
+    for row in &expected {
+        let email = row.email.as_ref().unwrap();
+        let answer = server.invite(&host, &later.room_id, email, false).await;
+        assert_eq!(said(&answer), OK);
+    }
+    assert_eq!(list_of(&server, &host, &later.room_id).await, expected);
+    let unknown = |email: &str| (email.to_owned(), None);
+    let expected = [
+        unknown("nobody@example.com"),
+        unknown(new),
+        (old.to_owned(), name.clone()),
+    ];
+    assert_eq!(people(&server, &host).await, expected);
+    // They are who comes with the new one, and then the host sees it.
+    assert_eq!(
+        server.join(&invite_of(&later), &person).await.role,
+        Role::Invited
+    );
+    let list = list_of(&server, &host, &next.room_id).await;
+    assert_eq!(list[1], row(new, &name));
+    assert_eq!(people(&server, &host).await[1], (new.to_owned(), name));
+}
+
+/// Otherwise the host would learn the name behind an address just by inviting it.
+#[tokio::test]
+async fn a_name_appears_once_they_have_been_there() {
+    let server = server().await;
+    let host = server.account().await;
+    let (first, second) = tokio::join!(server.account(), server.account());
+    let list = json!({"invited": [
+        {"email": first.account.email, "co_host": false},
+        {"email": second.account.email, "co_host": false},
+        {"email": "nobody@example.com", "co_host": false},
+    ]});
+    let meeting = server.create(&host, list).await;
+    let names = async || -> Vec<Option<String>> {
+        let meeting = server.meeting(&host, &meeting.room_id).await;
+        let list = meeting.control.unwrap().invited.into_iter();
+        list.map(|row| row.display_name).collect()
+    };
+    assert_eq!(names().await, [None, None, None]);
+    let link = invite_of(&meeting);
+    server.join(&link, &first).await;
+    let name = |person: &Somebody| Some(person.account.display_name.clone());
+    assert_eq!(names().await, [name(&first), None, None]);
+    // As a guest at first, and with the login during the call.
+    let guest = server.come_in(&link, None).await;
+    let who = Caller {
+        login: Some(second.login.clone()),
+        ..guest.session()
+    };
+    assert_eq!(names().await, [name(&first), None, None]);
+    joined(server.rejoin(who, &meeting.room_id).await);
+    assert_eq!(names().await, [name(&first), name(&second), None]);
+    // It is the one that they have now.
+    let rename = Some(json!({"display_name": "参加者F"}));
+    let _: Account = server
+        .ask(Method::PUT, "/api/account", &second, rename)
+        .await;
+    assert_eq!(names().await, [name(&first), Some("参加者F".into()), None]);
+}
+
+/// The host has met them then, but nobody else has.
+#[tokio::test]
+async fn whoever_came_once_is_known_in_every_meeting_of_this_host() {
+    let server = server().await;
+    let (host, other, person) = tokio::join!(server.account(), server.account(), server.account());
+    let name = Some(person.account.display_name.clone());
+    let list = json!({"invited": [{"email": person.account.email, "co_host": false}]});
+    let (first, second) = (
+        server.create(&host, list.clone()).await,
+        server.create(&host, list.clone()).await,
+    );
+    let before = server.create(&other, list.clone()).await;
+    let shown = async |host: &Somebody, meeting: &Meeting| {
+        let list = list_of(&server, host, &meeting.room_id).await;
+        list[0].display_name.clone()
+    };
+    // Without the login nobody knows who it is.
+    let guest = server.join(&invite_of(&first), ()).await;
+    for meeting in [&first, &second] {
+        assert_eq!(shown(&host, meeting).await, None);
+    }
+    let who = Caller {
+        login: Some(person.login.clone()),
+        ..Caller::from(&guest)
+    };
+    joined(server.rejoin(&who, &first.room_id).await);
+    let third = server.create(&host, list.clone()).await;
+    for meeting in [&first, &second, &third] {
+        assert_eq!(shown(&host, meeting).await, name);
+    }
+    let after = server.create(&other, list).await;
+    for meeting in [&before, &after] {
+        assert_eq!(shown(&other, meeting).await, None);
+    }
+    assert_eq!(people(&server, &other).await[0].1, None);
+
+    // It is not forgotten with the meeting in which they were.
+    let row = server.meeting(&host, &first.room_id).await;
+    let row = row.control.unwrap().invited.remove(0).id;
+    let path = format!("/api/rooms/{}/invited/{row}", first.room_id);
+    let _: Meeting = server.ask(Method::DELETE, &path, &host, None).await;
+    assert_eq!(shown(&host, &second).await, name);
+    assert_eq!(people(&server, &host).await[0].1, name);
+}
+
+/// They have not typed them.
+#[tokio::test]
+async fn co_hosts_see_names_and_no_addresses() {
+    let server = server().await;
+    let room = server.room().await;
+    let seen = async |who: &InCall| {
+        let one = server.meeting(who, &room.id).await.control.unwrap();
+        let list = meetings(&server, who.somebody()).await.remove(0);
+        assert_eq!(list.control.unwrap().invited, one.invited);
+        one.invited
+    };
+    let mut expected = seen(&room.host).await;
+    assert_eq!(expected.len(), 2);
+    for row in &mut expected {
+        assert!(row.email.take().is_some() && row.display_name.is_some());
+    }
+    assert_eq!(seen(&room.co_host).await, expected);
+
+    // Not even that somebody is there who has not come yet, but that there is one.
+    let waits = server.invite(&room.host, &room.id, "nobody@example.com", false);
+    assert_eq!(said(&waits.await), OK);
+    let list = seen(&room.co_host).await;
+    assert_eq!((&list[2].email, &list[2].display_name), (&None, &None));
+    // Whatever they do, the answer has none in it. The host gets them with the same requests.
+    let guest = server.join(&room.invite, ()).await.participant_id;
+    let requests = [
+        (Method::GET, "/api/rooms".to_owned(), None),
+        (Method::GET, format!("/api/rooms/{}", room.id), None),
+        (
+            Method::PUT,
+            room.path("guest-entry"),
+            Some(json!({"guest_entry": "ask"})),
+        ),
+        (
+            Method::POST,
+            room.path("removals"),
+            Some(json!({"participant_id": guest, "guest_entry": null})),
+        ),
+        (Method::POST, room.path("invite"), None),
+    ];
+    for (method, path, body) in requests {
+        for (who, sees_them) in [(&room.co_host, false), (&room.host, true)] {
+            let answer = server.call(method.clone(), &path, who, body.clone()).await;
+            assert_eq!(said(&answer), OK, "{path}: {}", answer.1);
+            assert_eq!(answer.1.to_string().contains('@'), sees_them, "{path}");
+        }
+    }
+}
+
+/// Otherwise they would be one of those who have not been there yet, and count themselves.
+#[tokio::test]
+async fn a_co_host_finds_their_own_name_before_they_have_come() {
+    let server = server().await;
+    let (host, person, other) = tokio::join!(server.account(), server.account(), server.account());
+    let list = json!({"invited": [
+        {"email": person.account.email, "co_host": true},
+        {"email": other.account.email, "co_host": true},
+        {"email": "nobody@example.com", "co_host": false},
+    ]});
+    let meeting = server.create(&host, list).await.room_id;
+    let names = async |who: &Somebody| -> Vec<Option<String>> {
+        let one = list_of(&server, who, &meeting).await;
+        assert_eq!(
+            one.iter().any(|row| row.email.is_some()),
+            who.id() == host.id()
+        );
+        let all = meetings(&server, who).await.remove(0).control.unwrap();
+        let names = |list: Vec<InvitedPerson>| list.into_iter().map(|row| row.display_name);
+        let one: Vec<_> = names(one).collect();
+        assert!(names(all.invited).eq(one.iter().cloned()));
+        one
+    };
+    let name = |who: &Somebody| Some(who.account.display_name.clone());
+    assert_eq!(names(&person).await, [name(&person), None, None]);
+    assert_eq!(names(&other).await, [None, name(&other), None]);
+    // That they have looked tells the host nothing.
+    assert_eq!(names(&host).await, [None, None, None]);
+    assert_eq!(people(&server, &host).await[2].1, None);
+}
+
+/// Every address once, and never somebody whom the asker has not typed.
+#[tokio::test]
+async fn the_people_to_choose_from_are_those_who_were_invited_before() {
+    let server = server().await;
+    let (host, person) = tokio::join!(server.account(), server.account());
+    let people = async |who: &Somebody| people(&server, who).await;
+    assert_eq!(people(&host).await, []);
+    let theirs = &*person.account.email;
+    let create = async |emails: &[&str]| {
+        let person = |email: &&str| json!({"email": email, "co_host": false});
+        let list: Vec<Value> = emails.iter().map(person).collect();
+        server.create(&host, json!({ "invited": list })).await
+    };
+    let first = create(&[theirs, "a@example.com"]).await;
+    create(&["b@example.com", "a@example.com"]).await;
+    let nobody = |email: &str| (email.to_owned(), None);
+    let expected = [
+        nobody("a@example.com"),
+        nobody("b@example.com"),
+        nobody(theirs),
+    ];
+    assert_eq!(people(&host).await, expected);
+    server.join(&invite_of(&first), &person).await;
+    let name = Some(person.account.display_name.clone());
+    let expected = [
+        nobody("a@example.com"),
+        nobody("b@example.com"),
+        (theirs.to_owned(), name),
+    ];
+    assert_eq!(people(&host).await, expected);
+    // Whoever is invited has invited nobody by that, and what others do is nothing to the host.
+    assert_eq!(people(&person).await, []);
+    let list = json!({"invited": [{"email": "c@example.com", "co_host": false}]});
+    server.create(&person, list).await;
+    assert_eq!(people(&host).await, expected);
+
+    // Whoever is invited again comes first, and an address goes with the last meeting that has it.
+    create(&[theirs]).await;
+    let emails = async || -> Vec<String> {
+        let people = people(&host).await.into_iter();
+        people.map(|(email, _)| email).collect()
+    };
+    assert_eq!(emails().await, [theirs, "a@example.com", "b@example.com"]);
+    let list = server.meeting(&host, &first.room_id).await;
+    for row in list.control.unwrap().invited {
+        let path = format!("/api/rooms/{}/invited/{}", first.room_id, row.id);
+        let _: Meeting = server.ask(Method::DELETE, &path, &host, None).await;
+    }
+    assert_eq!(emails().await, [theirs, "a@example.com", "b@example.com"]);
+    server
+        .sql("delete from invited where email = 'b@example.com'")
+        .await;
+    assert_eq!(emails().await, [theirs, "a@example.com"]);
+
+    // A row without an address is nobody to choose, and the host is no guest of their own.
+    server
+        .sql("update invited set email = null where account_id is not null")
+        .await;
+    let own = format!(
+        "update invited set account_id = '{}' where email = 'a@example.com'",
+        host.id()
+    );
+    server.sql(&own).await;
+    assert!(emails().await.is_empty());
+}
+
+#[tokio::test]
+async fn only_the_last_five_hundred_are_there_to_choose_from() {
+    let server = server().await;
+    let host = server.account().await;
+    let meeting = server.create(&host, json!({})).await;
+    let add = format!(
+        "insert into invited (room_id, id, email, co_host, added_at)
+         select '{}', n, 'many' || n || '@example.com', false, now() + n * interval '1 second'
+         from generate_series(1, 501) as n",
+        meeting.room_id
+    );
+    server.sql(&add).await;
+    let people = people(&server, &host).await;
+    let ends = (&*people[0].0, &*people.last().unwrap().0);
+    assert_eq!(ends, ("many501@example.com", "many2@example.com"));
+    assert_eq!(people.len(), 500);
 }
 
 #[tokio::test]
@@ -1680,9 +2776,16 @@ async fn the_mark_and_the_list_during_a_call() {
     let server = server().await;
     let room = server.room().await;
     let file = large_file(&server, &room).await;
-    let (person, id) = (&room.invited, room.invited.somebody().id());
+    let (person, account) = (&room.invited, room.invited.somebody());
     assert_eq!(said(&server.put(person, "audio").await), NO);
-    invite(&server, &room, id, true).await;
+    let mark = async |co_host: bool| {
+        let row = row_of(&server, &room, account).await;
+        let path = room.path(&format!("invited/{}", row.id));
+        let mark = Some(json!({ "co_host": co_host }));
+        let answer = server.call(Method::PUT, &path, &room.host, mark).await;
+        assert_eq!(said(&answer), OK, "{}", answer.1);
+    };
+    mark(true).await;
     assert_eq!(said(&server.put(person, "audio").await), OK);
     server.until_shown(person, Role::CoHost).await;
     let (theirs, own) = (
@@ -1690,7 +2793,7 @@ async fn the_mark_and_the_list_during_a_call() {
         begin_download(&server, &file, &room.host).await,
     );
 
-    invite(&server, &room, id, false).await;
+    mark(false).await;
     assert_eq!(said(&server.delete(person).await), NO);
     server.until_shown(person, Role::Invited).await;
     let (theirs, own) = tokio::join!(breaks_off(theirs), breaks_off(own));
@@ -1700,7 +2803,7 @@ async fn the_mark_and_the_list_during_a_call() {
         "what they started goes on"
     );
 
-    take_off(&server, &room, id).await;
+    take_off(&server, &room, account).await;
     server.until_shown(person, Role::Guest).await;
     server.some_rounds().await;
     assert!(server.media.is_there(person));
@@ -1761,8 +2864,7 @@ async fn a_media_server_that_does_not_answer_hears_of_it_later() {
     let server = server().await;
     let (room, broken, stuck) = tokio::join!(server.room(), server.room(), server.room());
     server.media.down.store(true, SeqCst);
-    let id = |room: &Room| room.invited.somebody().id().clone();
-    invite(&server, &room, &id(&room), true).await;
+    mark(&server, &room, room.invited.somebody(), true).await;
     // The right counts at once.
     assert_eq!(said(&server.delete(&room.invited).await), OK);
     server.some_rounds().await;
@@ -1779,10 +2881,10 @@ async fn a_media_server_that_does_not_answer_hears_of_it_later() {
         .insert(broken.id.clone());
     server.media.stuck.lock().unwrap().insert(stuck.id.clone());
     for room in [&broken, &stuck] {
-        invite(&server, room, &id(room), true).await;
+        mark(&server, room, room.invited.somebody(), true).await;
     }
     for co_host in [false, true] {
-        invite(&server, &room, &id(&room), co_host).await;
+        mark(&server, &room, room.invited.somebody(), co_host).await;
         let role = if co_host { Role::CoHost } else { Role::Invited };
         server.until_shown(&room.invited, role).await;
     }
@@ -1805,7 +2907,7 @@ async fn a_token_from_before_a_change() {
         .await;
         let room = server.room().await;
         server.media.leave(&room.co_host);
-        take_off(&server, &room, room.co_host.somebody().id()).await;
+        take_off(&server, &room, room.co_host.somebody()).await;
         server.some_rounds().await;
         server.media.connect(&room.co_host);
         assert_eq!(server.media.shown(&room.co_host), Some(Role::CoHost));
@@ -1887,6 +2989,26 @@ async fn what_has_expired_is_removed() {
         ask(state, &format!("state = '{state}', {decided}")).await;
     }
     ask("recent", "asked_at = now() - interval '1 hour'").await;
+    let id = late.id();
+    let add = format!(
+        "insert into registration_links
+             (id, token_hash, ending, made_by, expires_at, max_uses, uses) values
+             ('works', 'a', 'abcd', '{id}', now() + interval '1 hour', 10, 9),
+             ('is used up', 'b', 'abcd', '{id}', now() + interval '1 hour', 10, 10),
+             ('is old', 'c', 'abcd', '{id}', now(), 10, 0)"
+    );
+    server.sql(&add).await;
+    let add =
+        "insert into proofs (token_hash, purpose, email, link_id, needs_code, expires_at) values
+        ('a', 'register', 'works', 'is old', true, now() + interval '1 hour'),
+        ('b', 'register', 'is old', 'works', true, now())";
+    server.sql(add).await;
+    let add = format!(
+        "insert into former_addresses (account_id, email, left_at) values
+             ('{id}', 'recent', now() - interval '29 days'),
+             ('{id}', 'is old', now() - interval '31 days')"
+    );
+    server.sql(&add).await;
     let marks = server.count("select count(*) from known_browsers").await;
     for change in [
         // Of one room everything is over, of the other the guest's session, one login, one mark and one link.
@@ -1927,6 +3049,14 @@ async fn what_has_expired_is_removed() {
     assert_eq!(count("known_browsers").await, marks - 1);
     assert_eq!(count("entry_requests").await, 1);
     assert_eq!(count("entry_requests where id = 'recent'").await, 1);
+    for left in [
+        "registration_links where id = 'works'",
+        "proofs where email = 'works' and link_id is null",
+        "former_addresses where email = 'recent'",
+    ] {
+        let table = left.split(' ').next().unwrap();
+        assert_eq!((count(left).await, count(table).await), (1, 1), "{left}");
+    }
     // The host expects to find these.
     assert_eq!(count("rooms").await, 2);
     joined(server.rejoin(&kept.host, &kept.id).await);
@@ -2096,6 +3226,8 @@ async fn serves_the_web_client() {
         "/settings",
         "/accounts",
         "/password",
+        "/register",
+        "/forgot",
         "/app-login",
         "/join",
         "/join/0123abcd",

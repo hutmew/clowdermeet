@@ -1,5 +1,5 @@
 import { test as base, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
-import type { CreateRoomRequest, GuestEntry, Meeting, PeopleList, RecordingAccess } from "../src/generated/protocol";
+import type { CreateRoomRequest, GuestEntry, Meeting, RecordingAccess } from "../src/generated/protocol";
 import { MockServer } from "./mock-server";
 import { WEB_ORIGIN } from "./ports";
 
@@ -71,7 +71,11 @@ export const test = base.extend<Fixtures, { mock: MockServer }>({
   person: async ({ browser, mock }, use) => {
     await mock.reset();
     for (const letter of letters) {
-      mock.accounts.add(emailOf(letter), nameOf(letter), { password: passwordOf(letter), is_admin: letter === "A" });
+      mock.accounts.add(emailOf(letter), nameOf(letter), {
+        password: passwordOf(letter),
+        email_proven: true,
+        is_admin: letter === "A",
+      });
     }
     const pages: Page[] = [];
     await use(async (letter) => {
@@ -98,17 +102,15 @@ type RoomOptions<Who> = {
 
 /** Like `createMeeting`, for the accounts of the mock. B is a co-host if nothing else is said. */
 export const createRoom = (host: Page, { coHosts = ["B"], invited = [], ...more }: RoomOptions<Letter> = {}) =>
-  createMeeting(host, { coHosts: coHosts.map(nameOf), invited: invited.map(nameOf), ...more });
+  createMeeting(host, { coHosts: coHosts.map(emailOf), invited: invited.map(emailOf), ...more });
 
 /**
  * A meeting of whoever is logged in on this page, without the form for it, which home.spec.ts looks at. Its people go
- * by the names of their accounts. Returns its one link.
+ * by their addresses. Returns its one link.
  */
 export async function createMeeting(host: Page, options: RoomOptions<string>): Promise<string> {
   const { title = "テスト放送", coHosts = [], invited = [], guestEntry = "open", access = "hosts" } = options;
-  const { people } = (await (await host.request.get("/api/people")).json()) as PeopleList;
-  const listed = (names: string[], co_host: boolean) =>
-    names.map((name) => ({ account_id: people.find((one) => one.display_name === name)!.id, co_host }));
+  const listed = (emails: string[], co_host: boolean) => emails.map((email) => ({ email, co_host }));
   const data: CreateRoomRequest = {
     title,
     invited: [...listed(coHosts, true), ...listed(invited, false)],

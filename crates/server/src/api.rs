@@ -1,7 +1,8 @@
 //! The HTTP routes about rooms and the people in them. Those about recordings are in `media`, those about
-//! accounts in `accounts`, and those for guests who ask to come in in `entry`.
+//! accounts in `accounts` and `registering`, and those for guests who ask to come in in `entry`.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection, StringRejection};
 use axum::extract::{Query, State};
@@ -10,9 +11,9 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use clowdermeet_protocol::{
-    AccountId, CreateRoomRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedSetting,
-    JoinRequest, JoinResponse, Meeting, MeetingList, ParticipantAttributes, RecordingAccessSetting,
-    RemovalRequest, Role, RoomId,
+    CreateRoomRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedAddress, InvitedId,
+    InvitedSetting, JoinRequest, JoinResponse, Meeting, MeetingList, ParticipantAttributes,
+    PeopleList, RecordingAccessSetting, RemovalRequest, Role, RoomId,
 };
 use serde::Deserialize;
 use tower_http::csrf::{CsrfLayer, ProtectionError};
@@ -22,8 +23,11 @@ use crate::accounts::{self, MAX_NAME_CHARS};
 use crate::entry::{self, entry_for, may_come_in, require_entry};
 use crate::http::{Credentials, Failure, LoggedIn, Path, body, text};
 use crate::media;
+use crate::registering;
 use crate::roles::turn_away;
-use crate::store::{Arrival, ListRefusal, MeetingRow, Member, NewRoom, Refusal, RemovalRefusal};
+use crate::store::{
+    Arrival, Inviting, ListRefusal, MeetingRow, Member, NewRoom, Refusal, RemovalRefusal,
+};
 use crate::web;
 
 const MAX_TITLE_CHARS: usize = 200;
@@ -37,8 +41,10 @@ pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/api/rooms", get(meetings).post(create_room))
         .route("/api/rooms/{room_id}", get(one_meeting))
+        .route("/api/people", get(people))
+        .route("/api/rooms/{room_id}/invited", post(invite))
         .route(
-            "/api/rooms/{room_id}/invited/{account_id}",
+            "/api/rooms/{room_id}/invited/{invited_id}",
             put(set_invited).delete(remove_invited),
         )
         .route("/api/rooms/{room_id}/invite", post(replace_invite))
@@ -52,6 +58,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/invites/{invite}/join", post(join))
         .route("/api/livekit/webhook", post(webhook))
         .merge(accounts::routes())
+        .merge(registering::routes())
         .merge(entry::routes())
         .merge(media::routes())
         .route("/api/{*unknown}", unknown)
@@ -153,14 +160,58 @@ async fn one_meeting(
     Ok(Json(meeting(&app, &who, &RoomId(room_id)).await?))
 }
 
-fn why_not(refusal: ListRefusal) -> &'static str {
+/// `is_full` is the code for a list with too many people.
+fn why_not(refusal: ListRefusal, is_full: ErrorCode) -> Failure {
     match refusal {
-        ListRefusal::Unknown => "there is no such account",
-        ListRefusal::IsHost => "the host has a place already",
-        ListRefusal::Twice => "somebody is on the list twice",
-        ListRefusal::TooMany => "too many invited people",
-        ListRefusal::TooManyCoHosts => "too many co-hosts",
+        ListRefusal::NotThere => {
+            Failure::new(ErrorCode::NotFound, "nobody on the list has this id")
+        }
+        ListRefusal::NobodyHas(email) => Failure::address_unknown(accounts::readable(&email)),
+        ListRefusal::IsHost => Failure::invalid("the host has a place already"),
+        ListRefusal::Twice => Failure::invalid("somebody is on the list twice"),
+        ListRefusal::TooMany => Failure::new(is_full, "too many invited people"),
+        ListRefusal::TooManyCoHosts => Failure::new(is_full, "too many co-hosts"),
     }
+}
+
+/// Also with an address that no mail reaches. People from before can have one, and if only theirs were taken, the
+/// answer would tell who has an account. One that nobody has waits and does no harm.
+fn person_to_invite(person: &InvitedAddress) -> Result<InvitedAddress, Failure> {
+    let email = accounts::address(&person.email);
+    Ok(InvitedAddress {
+        email: email.ok_or_else(|| Failure::invalid("email is no address"))?,
+        co_host: person.co_host,
+    })
+}
+
+/// Whom an address can mean on this server.
+fn inviting(app: &App) -> Inviting {
+    if app.has_mail() {
+        Inviting::Anybody
+    } else {
+        Inviting::PeopleWithAccounts
+    }
+}
+
+/// Without mail the answer to an invitation says whether an address has an account, because nobody can prove one
+/// later there. So those that are refused for that are counted.
+async fn counted<T>(
+    app: &App,
+    who: &LoggedIn,
+    people: &[InvitedAddress],
+    invite: impl AsyncFnOnce(Inviting) -> sqlx::Result<Result<T, ListRefusal>>,
+) -> Result<Result<T, ListRefusal>, Failure> {
+    let inviting = inviting(app);
+    if inviting == Inviting::Anybody || people.is_empty() {
+        return Ok(invite(inviting).await?);
+    }
+    app.limits.invite(&who.account.id, Instant::now())?;
+    let invited = invite(inviting).await;
+    // Whatever else goes wrong says nothing about an address.
+    if !matches!(invited, Ok(Err(ListRefusal::NobodyHas(_)))) {
+        app.limits.everybody_was_there(&who.account.id);
+    }
+    Ok(invited?)
 }
 
 async fn create_room(
@@ -169,36 +220,58 @@ async fn create_room(
     request: Result<Json<CreateRoomRequest>, JsonRejection>,
 ) -> Result<Json<Meeting>, Failure> {
     let request = body(request)?;
+    let title = text(&request.title, "title", MAX_TITLE_CHARS)?;
+    let invited = request.invited.iter();
+    let invited: Vec<_> = invited.map(person_to_invite).collect::<Result<_, _>>()?;
     let new = NewRoom {
-        title: &text(&request.title, "title", MAX_TITLE_CHARS)?,
-        invited: &request.invited,
+        title: &title,
+        invited: &invited,
         guest_entry: request.guest_entry,
         recording_access: request.recording_access,
     };
-    let created = app.store.create_room(&who.account.id, new).await?;
-    let room = created.map_err(|refusal| Failure::invalid(why_not(refusal)))?;
+    let created = counted(&app, &who, &invited, async |inviting| {
+        app.store.create_room(&who.account.id, new, inviting).await
+    });
+    let room = (created.await?).map_err(|why| why_not(why, ErrorCode::InvalidRequest))?;
+    Ok(Json(meeting(&app, &who, &room).await?))
+}
+
+async fn people(State(app): State<Arc<App>>, who: LoggedIn) -> Result<Json<PeopleList>, Failure> {
+    let people = app.store.people(&who.account.id, inviting(&app)).await?;
+    Ok(Json(PeopleList { people }))
+}
+
+async fn invite(
+    State(app): State<Arc<App>>,
+    who: LoggedIn,
+    Path(room_id): Path<String>,
+    request: Result<Json<InvitedAddress>, JsonRejection>,
+) -> Result<Json<Meeting>, Failure> {
+    let room = RoomId(room_id);
+    require_host(&app, &who, &room).await?;
+    let person = person_to_invite(&body(request)?)?;
+    let people = std::slice::from_ref(&person);
+    let invited = counted(&app, &who, people, async |inviting| {
+        app.store
+            .invite(&room, &who.account.id, &person, inviting)
+            .await
+    });
+    (invited.await?).map_err(|why| why_not(why, ErrorCode::Conflict))?;
+    app.roles_changed.notify_one();
     Ok(Json(meeting(&app, &who, &room).await?))
 }
 
 async fn set_invited(
     State(app): State<Arc<App>>,
     who: LoggedIn,
-    Path((room_id, account_id)): Path<(String, String)>,
+    Path((room_id, invited_id)): Path<(String, String)>,
     request: Result<Json<InvitedSetting>, JsonRejection>,
 ) -> Result<Json<Meeting>, Failure> {
-    let (room, account) = (RoomId(room_id), AccountId(account_id));
+    let (room, invited) = (RoomId(room_id), InvitedId(invited_id));
     require_host(&app, &who, &room).await?;
     let InvitedSetting { co_host } = body(request)?;
-    let set = app.store.set_invited(&room, &account, co_host).await?;
-    set.map_err(|refusal| {
-        let code = match refusal {
-            ListRefusal::Unknown | ListRefusal::IsHost | ListRefusal::Twice => {
-                ErrorCode::InvalidRequest
-            }
-            ListRefusal::TooMany | ListRefusal::TooManyCoHosts => ErrorCode::Conflict,
-        };
-        Failure::new(code, why_not(refusal))
-    })?;
+    let set = app.store.set_invited(&room, &invited, co_host).await?;
+    set.map_err(|why| why_not(why, ErrorCode::Conflict))?;
     app.roles_changed.notify_one();
     Ok(Json(meeting(&app, &who, &room).await?))
 }
@@ -207,13 +280,12 @@ async fn set_invited(
 async fn remove_invited(
     State(app): State<Arc<App>>,
     who: LoggedIn,
-    Path((room_id, account_id)): Path<(String, String)>,
+    Path((room_id, invited_id)): Path<(String, String)>,
 ) -> Result<Json<Meeting>, Failure> {
-    let room = RoomId(room_id);
+    let (room, invited) = (RoomId(room_id), InvitedId(invited_id));
     require_host(&app, &who, &room).await?;
-    app.store
-        .remove_invited(&room, &AccountId(account_id))
-        .await?;
+    let removed = app.store.remove_invited(&room, &invited).await?;
+    removed.map_err(|why| why_not(why, ErrorCode::Conflict))?;
     app.roles_changed.notify_one();
     Ok(Json(meeting(&app, &who, &room).await?))
 }

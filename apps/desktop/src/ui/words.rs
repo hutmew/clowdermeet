@@ -6,6 +6,7 @@ use clowdermeet_protocol::{GuestEntry, MAX_CO_HOSTS, MAX_INVITED, RecordingAcces
 pub mod account;
 pub mod entry;
 pub mod records;
+pub mod registering;
 pub mod room;
 
 pub fn role_name(role: Role) -> &'static str {
@@ -132,11 +133,40 @@ pub mod meeting {
 
     pub const CREATE_FAILED: &str = "ミーティングを作成できませんでした。もう一度お試しください。";
     pub const CREATED: &str = "ミーティングを作成しました。招待リンクを送って、参加してください。";
-    pub const INVITED_HINT: &str = "招待した人は、ログインしていれば許可なしで参加できます。共同ホストは、録画、参加のリクエスト、ゲストの退出も操作できます。";
-    pub const NOBODY_TO_INVITE: &str =
-        "ほかのアカウントはまだありません。管理者がアカウントを作ると、ここで選べます。";
+    pub const INVITED_HINT: &str = "招待した人は、そのメールアドレスのアカウントでログインすると、許可なしで参加できます。共同ホストは、録画、参加のリクエスト、ゲストの退出も操作できます。";
+    pub const INVITED_EMAIL: &str = "招待する人のメールアドレス";
+    pub const ADD: &str = "追加";
+    pub const NO_ACCOUNT_NEEDED: &str = "アカウントがまだない人も招待できます。招待のメールは送りません。招待リンクは自分で送ってください。";
+    /// On a server that sends no mail.
+    pub const ONLY_ACCOUNTS: &str = "登録した人だけを招待できます。招待のメールは送りません。招待リンクは自分で送ってください。";
+    pub const KNOWN_PEOPLE: &str = "前に招待した人から選ぶ";
     pub const PEOPLE_LOADING: &str = "読み込んでいます…";
-    pub const PEOPLE_FAILED: &str = "招待できる人を取得できませんでした。";
+    pub const PEOPLE_FAILED: &str =
+        "前に招待した人を読み込めませんでした。メールアドレスでは追加できます。";
+    pub const OWN_ADDRESS: &str = "自分は招待しなくても、ホストとして参加できます。";
+    pub const INVITED_ALREADY: &str = "このメールアドレスは、もう招待しています。";
+
+    /// The answer of a server that sends no mail. `Failure::AddressUnknown` says it.
+    pub fn unknown_person(email: &str) -> String {
+        format!(
+            "{email} のアカウントはまだありません。このサーバーでは、登録した人だけを招待できます。"
+        )
+    }
+
+    /// Somebody whom the account has invited before.
+    pub fn known_person(name: &str, email: &str) -> String {
+        format!("{name}（{email}）")
+    }
+
+    /// Below the name of somebody whose old address is somebody else's now.
+    pub const HAS_MOVED: &str = "今は別のメールアドレスを使っています";
+    /// In the place of the name, if nobody knows that either.
+    pub const MOVED_PERSON: &str = "メールアドレスを変更した人";
+
+    /// For co-hosts, who see no addresses.
+    pub fn not_yet_here(people: usize) -> String {
+        format!("ほかに、まだ参加していない人が{people}人います。")
+    }
 
     pub fn invited_full() -> String {
         format!("招待できるのは{MAX_INVITED}人までです。")
@@ -146,13 +176,19 @@ pub mod meeting {
         format!("共同ホストは{MAX_CO_HOSTS}人までです。")
     }
 
-    /// Beside somebody on the list of invited people.
-    pub fn co_host_mark(name: &str) -> String {
-        format!("{name}さん：共同ホスト")
+    // Beside somebody on the list of invited people.
+
+    /// How the next two call somebody whose name is known. All others have only an address, or `MOVED_PERSON`.
+    pub fn called(name: &str) -> String {
+        format!("{name}さん")
     }
 
-    pub fn take_off_the_list(name: &str) -> String {
-        format!("{name}さんを外す")
+    pub fn co_host_mark(called: &str) -> String {
+        format!("{called}：共同ホスト")
+    }
+
+    pub fn take_off_the_list(called: &str) -> String {
+        format!("{called}を外す")
     }
 
     pub const SAME_LINK: &str =

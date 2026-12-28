@@ -1,8 +1,7 @@
 // What the host and co-hosts can do in the call: letting people in, the settings of the meeting, and taking somebody out.
 import type { Page } from "@playwright/test";
-import type { GuestEntry } from "../src/generated/protocol";
+import type { GuestEntry, InvitedPerson } from "../src/generated/protocol";
 import {
-  accountOf,
   answerRequest,
   ask,
   createRoom,
@@ -408,6 +407,24 @@ test("a co-host is made and unmade during the call, and what was open goes with 
   await expect(voiceOf(host, "出演者")).toContainText("ゲスト");
 });
 
+test("somebody who is invited by their address during the call has the role at once", async ({ person }) => {
+  const [host, stranger] = [await person("A"), await person("D")];
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await join(stranger, link, "聞く人");
+  await openSettings(host);
+  const field = host.getByRole("textbox", { name: "招待する人のメールアドレス" });
+  await field.fill(emailOf("D"));
+  await field.press("Enter");
+  // The dialog stays, for the next one.
+  await expect(field).toHaveValue("");
+  await expect(field).toBeFocused();
+  await toast(stranger, "あなたの役割が「招待メンバー」に変わりました。");
+  await host.getByRole("checkbox", { name: `${emailOf("D")}：共同ホスト` }).check();
+  await toast(stranger, "あなたの役割が「共同ホスト」に変わりました。");
+  await expect(recordingMark(stranger)).toBeVisible();
+});
+
 type Taken = { entry: GuestEntry; text: string; after: (page: Page) => Promise<void> };
 const ways: Taken[] = [
   {
@@ -530,7 +547,7 @@ test("an invited person is taken out with every device and comes off the list, a
   await expect(member.getByRole("link", { name: "ホームに戻る" })).toBeVisible();
   await expect(people(host, 3)).toBeVisible();
   const { control } = await (await host.request.get(`/api/rooms/${mock.lastRoomId}`)).json();
-  expect(control.invited.map((one: { person: { display_name: string } }) => one.person.display_name)).toEqual([nameOf("B")]);
+  expect(control.invited.map(({ email }: InvitedPerson) => email)).toEqual([emailOf("B")]);
   await button(member, "もう一度参加する").click();
   await expect(button(member, "参加をリクエスト")).toBeVisible();
 });
@@ -557,8 +574,8 @@ test("whoever has become a co-host while the question is open stays", async ({ p
   await join(guest, link, "聞く人");
   await openPeople(coHost);
   await removeButton(coHost, "聞く人").click();
-  const invited = `/api/rooms/${mock.lastRoomId}/invited/${accountOf(mock, "D").id}`;
-  expect((await host.request.put(invited, { data: { co_host: true } })).status()).toBe(200);
+  const data = { email: emailOf("D"), co_host: true };
+  expect((await host.request.post(`/api/rooms/${mock.lastRoomId}/invited`, { data })).status()).toBe(200);
   const dialog = coHost.getByRole("dialog");
   await dialog.getByRole("button", { name: "退出させる" }).click();
   await expect(dialog.getByRole("alert")).toHaveText("この操作は許可されていません。");

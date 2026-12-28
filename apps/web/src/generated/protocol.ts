@@ -7,7 +7,11 @@ export type Account = { id: AccountId, email: string, display_name: string,
 /**
  * Manages accounts. It gives no right in the meetings of others.
  */
-is_admin: boolean, };
+is_admin: boolean,
+/**
+ * A mail has reached the person at this address. Without that nobody gets a new password by mail.
+ */
+email_proven: boolean, };
 
 /**
  * Stays the same when the address or the name of the account changes.
@@ -26,12 +30,38 @@ export type ApiError = { code: ErrorCode,
 /**
  * For people reading logs. Clients decide on `code`.
  */
-message: string, };
+message: string,
+/**
+ * With `TooOften`: when it goes on. Missing with everything else.
+ */
+wait_seconds?: number,
+/**
+ * With `AddressUnknown`: which one. Missing with everything else.
+ */
+email?: string, };
 
 /**
  * `PUT /api/app-logins/password`: the same as `PUT /api/account/password`, in the desktop app.
  */
 export type AppChangePasswordRequest = { current: Password, new: Password,
+/**
+ * The one that the app has, if it has one.
+ */
+mark: DeviceMark | null, };
+
+/**
+ * `POST /api/app-logins/password-reset`: the same in the desktop app.
+ */
+export type AppFinishPasswordResetRequest = { proof: ProofToken, password: Password,
+/**
+ * The one that the app has, if it has one.
+ */
+mark: DeviceMark | null, };
+
+/**
+ * `POST /api/app-logins/registration`: the same in the desktop app.
+ */
+export type AppFinishRegistrationRequest = { proof: ProofToken, display_name: string, password: Password,
 /**
  * The one that the app has, if it has one.
  */
@@ -58,8 +88,9 @@ export type AppLoginRequest = {
 challenge: string, };
 
 /**
- * A login of the app's own. The answer to `POST /api/app-logins/token` and to both routes at
- * `/api/app-logins/password`.
+ * A login of the app's own. The answer to `POST /api/app-logins/token`, to both routes at
+ * `/api/app-logins/password`, to `POST /api/app-logins/registration` and to
+ * `POST /api/app-logins/password-reset`.
  */
 export type AppLoginResponse = {
 /**
@@ -109,6 +140,11 @@ gaps: Array<Gap>, };
  */
 export type ChangePasswordRequest = { current: Password, new: Password, };
 
+/**
+ * `POST /api/proofs/code`
+ */
+export type CodeRequest = { proof: ProofToken, code: MailCode, };
+
 export type CompositeVideo = { file: string,
 /**
  * The moment of time 0 in the file. What is at `t` ms in the video is in the audio files at
@@ -118,19 +154,9 @@ export type CompositeVideo = { file: string,
 started_at: UnixMillis, };
 
 /**
- * `POST /api/accounts`
- */
-export type CreateAccountRequest = { email: string, display_name: string, };
-
-/**
- * The answer to `POST /api/accounts`.
- */
-export type CreateAccountResponse = { account: ManagedAccount, password_link: PasswordLink, };
-
-/**
  * `POST /api/rooms`. The answer is the `Meeting`.
  */
-export type CreateRoomRequest = { title: string, invited: Array<InvitedAccount>, guest_entry: GuestEntry, recording_access: RecordingAccess, };
+export type CreateRoomRequest = { title: string, invited: Array<InvitedAddress>, guest_entry: GuestEntry, recording_access: RecordingAccess, };
 
 /**
  * By this the server knows that an account has logged in on this computer before, so that wrong passwords
@@ -198,13 +224,32 @@ export type EntryRequestList = { requests: Array<EntryRequest>, };
  */
 export type EntryRequestProof = { request: RequestToken, };
 
-export type ErrorCode = "invalid_request" | "weak_password" | "unauthorized" | "login_required" | "login_failed" | "forbidden" | "must_ask" | "entry_closed" | "not_found" | "conflict" | "waiting_full" | "too_many_attempts" | "internal" | "unavailable";
+export type ErrorCode = "invalid_request" | "weak_password" | "code_wrong" | "unauthorized" | "login_required" | "login_failed" | "forbidden" | "must_ask" | "entry_closed" | "registering_closed" | "link_needed" | "address_not_allowed" | "not_found" | "address_unknown" | "conflict" | "waiting_full" | "address_taken" | "code_over" | "too_many_attempts" | "too_often" | "internal" | "unavailable" | "mail_unavailable";
 
 /**
  * What went wrong with the last recording. If several things did, this is the first of them in
  * the order below. The list of recordings has the files that were saved.
  */
 export type FailureReason = "could_not_start" | "audio_incomplete" | "interrupted" | "video_lost";
+
+/**
+ * `PUT /api/account/email`
+ */
+export type FinishNewEmailRequest = { proof: ProofToken,
+/**
+ * Can be missing only if `ProofStarted` has said that none is needed.
+ */
+code: MailCode | null, };
+
+/**
+ * `POST /api/password-resets/finish`: sets the password and logs this browser in.
+ */
+export type FinishPasswordResetRequest = { proof: ProofToken, password: Password, };
+
+/**
+ * `POST /api/registrations/finish`: makes the account and logs this browser in.
+ */
+export type FinishRegistrationRequest = { proof: ProofToken, display_name: string, password: Password, };
 
 export type Gap = {
 /**
@@ -245,12 +290,35 @@ recording_active: boolean | null,
  */
 logged_in_as: string | null, };
 
-export type InvitedAccount = { account_id: AccountId, co_host: boolean, };
-
-export type InvitedPerson = { person: Person, co_host: boolean, };
+/**
+ * Whoever has this address, or will prove it later. Also the body of `POST /api/rooms/{room_id}/invited`, which
+ * puts somebody on the list. An address that is there already keeps its mark, which [`InvitedSetting`] changes.
+ */
+export type InvitedAddress = { email: string, co_host: boolean, };
 
 /**
- * `PUT /api/rooms/{room_id}/invited/{account_id}`: puts somebody on the list, or changes their mark.
+ * Names an entry in the list of a meeting's invited people. It stays the same when its account changes its
+ * address.
+ */
+export type InvitedId = string;
+
+/**
+ * An entry in the list of invited people.
+ */
+export type InvitedPerson = { id: InvitedId,
+/**
+ * As people write it, with a Japanese domain in its letters. Only for the host, co-hosts get null. For the host it
+ * is null too, once somebody else has the address: this entry still means the person who had it before.
+ */
+email: string | null,
+/**
+ * Null until they have come into a meeting of this host. With an address that the host has not used for them
+ * before, null until they come again. Whoever asks always finds their own.
+ */
+display_name: string | null, co_host: boolean, };
+
+/**
+ * `PUT /api/rooms/{room_id}/invited/{invited_id}`: changes the mark of somebody on the list.
  */
 export type InvitedSetting = { co_host: boolean, };
 
@@ -285,6 +353,21 @@ role: Role,
  * Name of the account, if a login that works was sent along.
  */
 logged_in_as: string | null, session_token: SessionToken, livekit_url: string, livekit_token: LivekitToken, recording: RecordingState, recording_access: RecordingAccess, guest_entry: GuestEntry, };
+
+/**
+ * Somebody whom the asker has invited before. Inviting this address again means the same person, also if they
+ * have another one by now.
+ */
+export type KnownPerson = {
+/**
+ * As people write it, with a Japanese domain in its letters.
+ */
+email: string,
+/**
+ * Null until they have come into a meeting of the asker. With an address that the asker has not used for them
+ * before, null until they come again.
+ */
+display_name: string | null, };
 
 /**
  * Who replaced the link last, and when. Whoever has sent the old one around has to know.
@@ -326,6 +409,20 @@ export type LoginKind = "browser" | "app";
 export type LoginList = { logins: Array<LoginEntry>, };
 
 /**
+ * `GET /api/login`: what the pages for people without a login have to know about this server.
+ */
+export type LoginOptions = { registering: RegisteringOffer,
+/**
+ * Whether this server sends mail. Without it there are no codes, and no new password for whoever has
+ * forgotten theirs.
+ */
+mail: boolean,
+/**
+ * One line that whoever runs the server has set for people who need help.
+ */
+contact: string | null, };
+
+/**
  * `POST /api/login`
  */
 export type LoginRequest = { email: string, password: Password, };
@@ -337,13 +434,22 @@ export type LoginRequest = { email: string, password: Password, };
 export type LoginToken = string;
 
 /**
+ * The code from a mail, as it was typed. Spaces, hyphens and full-width digits do not matter.
+ */
+export type MailCode = string;
+
+/**
  * An account as the administrator sees it. Also the answer to `PUT /api/accounts/{account_id}`.
  */
 export type ManagedAccount = { id: AccountId, email: string, display_name: string, is_admin: boolean,
 /**
  * Stopped: nobody can log in to it, and its logins have ended.
  */
-disabled: boolean, has_password: boolean, };
+disabled: boolean, has_password: boolean,
+/**
+ * As in `Account`.
+ */
+email_proven: boolean, };
 
 /**
  * A meeting as its host and the invited people see it. The answer to `GET /api/rooms/{room_id}` and to most
@@ -394,6 +500,28 @@ export type MeetingList = { meetings: Array<Meeting>,
 more: boolean, };
 
 /**
+ * `POST /api/account/email`
+ */
+export type NewEmailRequest = { email: string,
+/**
+ * Can be missing only for the address that the account has already, to prove it.
+ */
+current_password: Password | null,
+/**
+ * From the app, if it has one.
+ */
+mark: DeviceMark | null, };
+
+/**
+ * `POST /api/registration-links`
+ */
+export type NewRegistrationLink = {
+/**
+ * How many people can register with it: 1, 10 or 100.
+ */
+max_uses: number, };
+
+/**
  * The attributes of a participant in the media room, where every client reads them. Only the server
  * can set them, and it changes them during the call when the role changes. The recorders in the room have
  * none.
@@ -411,15 +539,6 @@ export type ParticipantId = string;
 export type Password = string;
 
 /**
- * The answer to `POST /api/accounts/{account_id}/password-link`.
- */
-export type PasswordLink = {
-/**
- * The page that sets a password: `{WEB_ORIGIN}/password#{token}`. The server cannot repeat it.
- */
-url: string, };
-
-/**
  * Whose link it is.
  */
 export type PasswordLinkInfo = { email: string, display_name: string, };
@@ -435,14 +554,48 @@ export type PasswordLinkRequest = { token: PasswordLinkToken, };
 export type PasswordLinkToken = string;
 
 /**
- * `GET /api/people`: every account that is not stopped, without the one that asks.
+ * `POST /api/password-resets`
  */
-export type PeopleList = { people: Array<Person>, };
+export type PasswordResetRequest = { email: string,
+/**
+ * From the app, if it has one. A browser has its cookie.
+ */
+mark: DeviceMark | null, };
 
 /**
- * What everybody with an account may know about another one, to invite them.
+ * `GET /api/people`: whom the asker has invited to meetings, the last invited first, at most 500. On a server without
+ * mail nobody whose address is still nobody's.
+ */
+export type PeopleList = { people: Array<KnownPerson>, };
+
+/**
+ * An account as others see it who have to do with it: the host of a meeting, whoever replaced its link, and
+ * whoever made a link for registering.
  */
 export type Person = { id: AccountId, display_name: string, };
+
+/**
+ * `POST /api/proofs/mail`: another mail with a new code.
+ */
+export type ProofRequest = { proof: ProofToken,
+/**
+ * From the app, if it has one.
+ */
+mark: DeviceMark | null, };
+
+/**
+ * The answer to every start. It is the same for every address, whether somebody has it or not.
+ */
+export type ProofStarted = { proof: ProofToken,
+/**
+ * False on a server without mail, where the step with the code is left out.
+ */
+needs_code: boolean, };
+
+/**
+ * Belongs to the client that has begun to prove an address. With it and the code from the mail they finish.
+ */
+export type ProofToken = string;
 
 /**
  * What became of the video of a recording that has been stopped.
@@ -542,6 +695,73 @@ interrupted: boolean,
 files: Array<RecordingFile>, };
 
 /**
+ * `PUT /api/registering`
+ */
+export type RegisteringChange = { who: WhoMayRegister, domains: Array<string>, };
+
+/**
+ * What a stranger has to know about registering.
+ */
+export type RegisteringOffer = "link" | "free" | "closed";
+
+/**
+ * `GET /api/registering`, and the answer to `PUT` there.
+ */
+export type RegisteringSettings = { who: WhoMayRegister,
+/**
+ * Up to [`MAX_DOMAINS`]. `example.com` does not cover `sub.example.com`.
+ */
+domains: Array<string>,
+/**
+ * Whether this server sends mail. Without it `domains` and `anybody` work like `link`.
+ */
+mail: boolean, };
+
+/**
+ * The answer to `POST /api/registration-links`.
+ */
+export type RegistrationLinkCreated = { link: RegistrationLinkEntry,
+/**
+ * `{WEB_ORIGIN}/register#{token}`. The server cannot repeat it.
+ */
+url: string, };
+
+export type RegistrationLinkEntry = { id: RegistrationLinkId, made_by: Person, created_at: UnixMillis, expires_at: UnixMillis, max_uses: number,
+/**
+ * How many have registered with it.
+ */
+uses: number,
+/**
+ * The last four characters of the link, so that people can tell the links of the list apart.
+ */
+ending: string, };
+
+/**
+ * Names a link with which people register, to take it back. It is not its secret and gives nothing.
+ */
+export type RegistrationLinkId = string;
+
+/**
+ * `GET /api/registration-links`: those that work, the newest first.
+ */
+export type RegistrationLinkList = { links: Array<RegistrationLinkEntry>, };
+
+/**
+ * `POST /api/registration-links/read`: whether the link works.
+ */
+export type RegistrationLinkRequest = { link: RegistrationLinkToken, };
+
+/**
+ * The part after `#` in the link with which people register.
+ */
+export type RegistrationLinkToken = string;
+
+/**
+ * `POST /api/registrations`
+ */
+export type RegistrationRequest = { email: string, link: RegistrationLinkToken | null, };
+
+/**
  * `POST /api/rooms/{room_id}/removals`: takes somebody out of the call. An invited person also leaves the
  * list, with all their devices.
  */
@@ -595,9 +815,22 @@ export type StartRecordingRequest = { mode: RecordingMode, };
 export type UnixMillis = number;
 
 /**
- * `PUT /api/accounts/{account_id}`: all three, also those that stay as they are.
+ * `PUT /api/accounts/{account_id}`: only what is there is changed, so that two administrators with lists of
+ * different age do not undo each other.
  */
-export type UpdateAccountRequest = { email: string, display_name: string, disabled: boolean, };
+export type UpdateAccountRequest = {
+/**
+ * Stops the account, or starts it again. Whoever is stopped is no administrator any more.
+ */
+disabled: boolean | null, is_admin: boolean | null,
+/**
+ * Of whoever asks. Needed to make somebody an administrator, and for nothing else.
+ */
+current_password: Password | null,
+/**
+ * From the app, if it has one.
+ */
+mark: DeviceMark | null, };
 
 /**
  * `PUT /api/account`
@@ -613,3 +846,8 @@ export type WebAddress = {
  * `WEB_ORIGIN` in the form that browsers send, without a slash at the end.
  */
 origin: string, };
+
+/**
+ * It is about registering and nothing else: an account can change to any address that its owner can prove.
+ */
+export type WhoMayRegister = "link" | "domains" | "anybody" | "nobody";

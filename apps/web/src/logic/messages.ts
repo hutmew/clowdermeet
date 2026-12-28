@@ -1,10 +1,19 @@
 import type { ApiFailure } from "../api";
-import type { FailureReason, GuestEntry, RecordingAccess, RecordingFile, Role } from "../generated/protocol";
+import type {
+  FailureReason,
+  GuestEntry,
+  RecordingAccess,
+  RecordingFile,
+  Role,
+  WhoMayRegister,
+} from "../generated/protocol";
 import type { ConnectFailure, EndReason, MediaFailure, MicrophoneProblem } from "../media";
+import { waitOf, type Wait } from "./proof";
 import type { RecordingPhase } from "./recording";
 
 // The sentences that the screens say, and the words that several of them share. A word that stands at one place only,
-// such as the label of a button, is written there. The desktop app says the same, and its tests look for them here.
+// such as the label of a button, can be written there. The desktop app says the same, and its tests look for them here:
+// one sentence for each name.
 
 export const roleName: Record<Role, string> = {
   host: "ホスト",
@@ -43,22 +52,136 @@ export const pageText = {
 
 export const loginText = {
   notNeeded: "ミーティングに参加するだけなら、ログインは要りません。受け取った招待リンクを開いてください。",
-  help: "パスワードを忘れた人と、アカウントがない人は、管理者に連絡してください。",
+  /** The way to `forgotText`, below the login form and wherever the present password is asked for. */
+  forgotten: "パスワードを忘れた方はこちら",
+  /** In place of the way to `registerText`, on a server that takes nobody. */
+  closed: "このサーバーでは、新しい登録を受け付けていません。",
   duringCall: "通話はつながったままです。",
   /** Somebody has logged in during a call, or before it, and stays a guest. */
   notInvited: (name: string) =>
     `${name}さんは、このミーティングに招待されていません。ホストに招待してもらってください。`,
+  /** On the pages for registering and for a forgotten password, for whoever is logged in while they open them. */
+  willBeReplaced: (name: string) =>
+    `${name}さんでログイン中です。最後まで進むと、この端末のログインは新しいものに替わります。`,
+};
+
+/** What is wrong with an address that somebody has typed. */
+export const addressText = {
+  wrong: "メールアドレスが正しくありません。入力を見直してください。",
+  /** Letters outside ASCII before the @. Only where a mail has to arrive. */
+  notReachable: "このメールアドレスには送れません。@ の前が半角の英数字と記号のアドレスを使ってください。",
+};
+
+/** Whom to ask for help, from the settings of the server. */
+export const contactLine = (contact: string) => `問い合わせ先：${contact}`;
+
+/** The code that proves an address: when registering, for a forgotten password, and for another address. */
+export const codeText = {
+  /** The button that sends it. */
+  send: "確認コードを送る",
+  sending: "送っています…",
+  title: "確認コードを入力",
+  sent: (email: string) =>
+    `${email} にメールを送りました。メールにある8桁の確認コードを入力してください。`,
+  field: "確認コード",
+  next: "次へ",
+  checking: "確認しています…",
+  notThere:
+    "数分たっても届かないときは、迷惑メールのフォルダーを見るか、「もう一度送る」を押してください。",
+  sendAgain: "もう一度送る",
+  otherAddress: "別のメールアドレスにする",
+  sentAgain: "もう一度送りました。前の確認コードは使えません。",
+  /** Told before it is sent. */
+  notEightDigits: "確認コードは8桁の数字です。",
+  wrong: "確認コードが違います。何度か送ったときは、最後に届いたメールのコードを入力してください。",
+  /** Too many wrong ones. */
+  over: "間違いが続いたため、この確認コードは使えなくなりました。「もう一度送る」で新しいコードを受け取ってください。",
+  /** At the first step, to which it leads back. */
+  tooLate: "時間がたったため、続きから進めません。もう一度、確認コードを送ってください。",
+};
+
+/** Making an account. The way there has the words of its title. */
+export const registerText = {
+  title: "アカウントを作る",
+  about: "ミーティングを作る人のためのアカウントです。招待リンクで参加するだけなら要りません。",
+  /** What administrators hand out, here as a field and in `linksText` as a heading. */
+  link: "登録用リンク",
+  linkHint:
+    "登録用リンクは、このサーバーの管理者から受け取ってください。ミーティングの招待リンクでは登録できません。",
+  emailHint: "このメールアドレスに確認コードを送ります。ログインにも使います。",
+  /** On a server that sends no mail. */
+  emailHintNoMail:
+    "ログインに使います。このサーバーはメールを送れないため、確認はありません。間違いがないか見直してください。",
+  /** Pages of their own, in place of the form. */
+  closed: {
+    title: "新しい登録は受け付けていません",
+    text: "このサーバーでは、今はアカウントを作れません。アカウントを持っている人は、ログインしてください。",
+  },
+  linkUnusable: {
+    title: "この登録用リンクは使えません",
+    text: "期限が切れたか、使える人数に達したか、取り消されています。送ってくれた人に確認してください。",
+  },
+  /** The same about one that was pasted, at its field. */
+  pastedUnusable:
+    "この登録用リンクは使えません。期限が切れたか、使える人数に達したか、取り消されています。送ってくれた人に確認してください。",
+  /** Told before it is sent, for instance about the invite of a meeting. */
+  notALink: "これは登録用リンクではありません。「/register#」が入ったリンクを貼り付けてください。",
+  linkNeeded: "登録には登録用リンクが要ります。受け取ったリンクを貼り付けてください。",
+  notAllowed:
+    "このメールアドレスでは登録できません。登録用リンクを受け取っているときは、そのリンクを貼り付けてください。",
+  /** The last step. */
+  nameTitle: "名前とパスワードを決める",
+  finish: "登録してログイン",
+  finishing: "登録しています…",
+  taken: "このメールアドレスのアカウントはもうあります。ログインしてください。",
+  /** Used up or taken back since the first step. */
+  linkGone: "登録用リンクが途中で使えなくなりました。送ってくれた人に確認してください。",
+};
+
+/** A new password for whoever has forgotten theirs. */
+export const forgotText = {
+  title: "パスワードの再設定",
+  about: "登録したメールアドレスを入力してください。確認コードを送ります。",
+  /** In place of the form. */
+  noMail: {
+    title: "ここからは再設定できません",
+    text: "このサーバーはメールを送れません。サーバーを動かしている人に、パスワード設定用リンクを頼んでください。",
+  },
+  /** Unlike `codeText.sent` it does not say that there is a mail: a stranger may be reading it. */
+  sent: (email: string) =>
+    `${email} のアカウントがあれば、メールを送りました。メールにある8桁の確認コードを入力してください。`,
+  passwordTitle: "新しいパスワードを決める",
+};
+
+/** Too many mails, by how long it takes until the next one goes out. */
+export const tooOften: Record<Wait, string> = {
+  minute: "メールの送信が続いたため、今は送れません。1分ほど待ってから、もう一度お試しください。",
+  hour: "メールの送信が続いたため、今は送れません。1時間ほど待ってから、もう一度お試しください。",
+  day: "メールの送信が続いたため、今は送れません。明日、もう一度お試しください。",
+};
+
+/** The same on a server without mail, where nobody has sent anything. */
+export const tooOftenNoMail: Record<Wait, string> = {
+  minute: "短い間に続いたため、今は受け付けていません。1分ほど待ってから、もう一度お試しください。",
+  hour: "短い間に続いたため、今は受け付けていません。1時間ほど待ってから、もう一度お試しください。",
+  day: "短い間に続いたため、今は受け付けていません。明日、もう一度お試しください。",
 };
 
 export const passwordText = {
+  current: "現在のパスワード",
+  /** The button after a password link or a proven address. */
+  set: "設定してログイン",
+  setting: "設定しています…",
   hint: "15文字以上。関係のない言葉をいくつか並べると、覚えやすく、推測されにくくなります。",
   endsOthers: "設定すると、ほかの端末でのログインは終了します。",
   tooShort: "パスワードは15文字以上にしてください。",
   wrongCurrent: "現在のパスワードが違います。",
   changed: "パスワードを変更しました。ほかの端末はすべてログアウトしました。",
+  /** Where a new password was sent and the server has too much to do. */
+  busy: "サーバーが混み合っています。1分ほど待ってから、もう一度お試しください。",
   linkUnusable: {
     title: "このリンクは使えません",
-    text: "使用済みか、期限が切れています。管理者に新しいリンクを頼んでください。",
+    text: "使用済みか、期限が切れています。このリンクをくれた人に、新しいリンクを頼んでください。",
   },
 };
 
@@ -83,10 +206,9 @@ export const meetingText = {
   createFailed: "ミーティングを作成できませんでした。もう一度お試しください。",
   created: "ミーティングを作成しました。招待リンクを送って、参加してください。",
   invitedHint:
-    "招待した人は、ログインしていれば許可なしで参加できます。共同ホストは、録画、参加のリクエスト、ゲストの退出も操作できます。",
-  nobodyToInvite: "ほかのアカウントはまだありません。管理者がアカウントを作ると、ここで選べます。",
+    "招待した人は、そのメールアドレスのアカウントでログインすると、許可なしで参加できます。共同ホストは、録画、参加のリクエスト、ゲストの退出も操作できます。",
   peopleLoading: "読み込んでいます…",
-  peopleFailed: "招待できる人を取得できませんでした。",
+  peopleFailed: "前に招待した人を読み込めませんでした。メールアドレスでは追加できます。",
   invitedFull: "招待できるのは100人までです。",
   coHostsFull: "共同ホストは10人までです。",
   sameLink: "全員に同じリンクを送ってください。ホストと招待した人は、ログインで見分けます。",
@@ -98,6 +220,30 @@ export const meetingText = {
   },
   hostOnly: "変更できるのはホストだけです。",
   changeFailed: "変更できませんでした。もう一度お試しください。",
+};
+
+/** Inviting people to a meeting by their addresses. `meetingText` has what is said about the whole list. */
+export const invitedText = {
+  /** Grey in the field, and its name. */
+  address: "招待する人のメールアドレス",
+  add: "追加",
+  withMail:
+    "アカウントがまだない人も招待できます。招待のメールは送りません。招待リンクは自分で送ってください。",
+  noMail: "登録した人だけを招待できます。招待のメールは送りません。招待リンクは自分で送ってください。",
+  choose: "前に招待した人から選ぶ",
+  /** Of those to choose from. Whoever has not come yet stands there with the address only. */
+  known: (name: string, email: string) => `${name}（${email}）`,
+  /** Below the name, when somebody else has the address now. */
+  moved: "今は別のメールアドレスを使っています",
+  /** In place of the name, if that is not known either. */
+  movedAway: "メールアドレスを変更した人",
+  /** The last line for a co-host, who sees no addresses. */
+  notYetHere: (count: number) => `ほかに、まだ参加していない人が${count}人います。`,
+  own: "自分は招待しなくても、ホストとして参加できます。",
+  already: "このメールアドレスは、もう招待しています。",
+  /** Only on a server without mail. */
+  unknown: (email: string) =>
+    `${email} のアカウントはまだありません。このサーバーでは、登録した人だけを招待できます。`,
 };
 
 /** The page before a call: who may come in, and asking for it. */
@@ -127,7 +273,7 @@ export const requestText = {
   /** Of the browser's tab, as long as somebody waits. */
   tabTitle: (count: number) => `(${count}) 参加のリクエスト - clowdermeet`,
   typed: "ゲスト（名前は本人が入力）",
-  loggedIn: "ログイン中のアカウント：",
+  loggedIn: "ログイン中のアカウント（名前は本人が設定）：",
   answerFailed: "返事を送れませんでした。もう一度お試しください。",
 };
 
@@ -151,23 +297,113 @@ export const removalText = {
 export const settingsText = {
   nameIsSeen: "ほかの人にも表示されます。",
   nameSaved: "名前を変更しました。",
-  nameTaken: "この名前はほかの人が使っています。別の名前にしてください。",
-  changingEmail: "メールアドレスの変更は、管理者に頼んでください。",
   loginDates: (used: string, created: string) => `最終利用 ${used}・ログイン ${created}`,
   endOthers: "この端末のほかは、すべてログアウトします。通話中の端末は、ゲストになります。よろしいですか？",
   loginEnded: "ログアウトさせました。",
 };
 
+/** The own address in the settings: another one, and proving the one that is there. */
+export const emailText = {
+  change: "変更",
+  /** Beside an address that no mail has reached yet, and below it. */
+  unproven: "未確認",
+  unprovenHint: "まだ確認されていません。確認するまで、パスワードを忘れたときにメールで再設定できません。",
+  confirm: "確認する",
+  /** The dialog for another one. `codeText` has what is not here. */
+  title: "メールアドレスを変更",
+  field: "新しいメールアドレス",
+  noMailHint:
+    "このサーバーはメールを送れないため、確認はありません。間違えると、このアカウントにログインできなくなることがあります。",
+  save: "変更する",
+  sent: (email: string) =>
+    `${email} にメールを送りました。メールにある8桁の確認コードを入力してください。変更するまでは、今のメールアドレスのままです。`,
+  changed: "メールアドレスを変更しました。",
+  taken: "このメールアドレスは使えません。別のメールアドレスにしてください。",
+  /** The same dialog for the address that is there. It says `codeText.sent`. */
+  confirmTitle: "メールアドレスを確認",
+  confirmed: "メールアドレスを確認しました。",
+};
+
+export const whoMayRegister: Record<WhoMayRegister, string> = {
+  link: "リンク",
+  domains: "ドメイン",
+  anybody: "だれでも",
+  nobody: "拒否",
+};
+
+/** What the chosen one means. */
+export const whoMayRegisterHint: Record<WhoMayRegister, string> = {
+  link: "リンク：登録用リンクを受け取った人だけが登録できます。",
+  domains:
+    "ドメイン：下のドメインのメールアドレスで登録できます。見るのは登録のときだけです。ほかの人には、登録用リンクが要ります。",
+  anybody: "だれでも：このサーバーを開ける人なら、だれでも登録できます。",
+  nobody: "拒否：だれも登録できません。登録用リンクも使えません。今あるアカウントは、そのまま使えます。",
+};
+
+/** The card in which administrators say who may register. */
+export const registeringText = {
+  title: "登録できる人",
+  anybody:
+    "インターネットから開けるサーバーでは、知らない人も登録できます。だれでも登録できるようにしますか？",
+  anybodyConfirm: "変更する",
+  domainsHint: "example.com のように書きます。いくつかあるときは、空白で区切ってください。",
+  noDomain: "ドメインを1つ以上入力してください。",
+  notADomain: "ドメインは example.com のように書いてください。",
+  tooManyDomains: "ドメインは20個までです。",
+  changed: "登録できる人を変更しました。",
+  noMail: "このサーバーはメールを送れないため、「リンク」と「拒否」だけを選べます。",
+  /** In place of what the chosen one means, if it is from before and does nothing now. */
+  withoutEffect: (choice: string) =>
+    `このサーバーはメールを送れないため、「${choice}」は今は働きません。登録には、登録用リンクが要ります。`,
+};
+
+/** The card with the links for registering. Its heading is `registerText.link`. */
+export const linksText = {
+  uses: "使える人数",
+  people: (count: number) => `${count}人`,
+  make: "リンクを作る",
+  making: "作っています…",
+  /** Below one that was just made, by the number of people. */
+  newForOne:
+    "登録してほしい人に送ってください。使えるのは1人だけで、期限は7日です。この画面を離れると、もう一度表示することはできません。",
+  newForMore: (count: number) =>
+    `登録してほしい人に送ってください。${count}人まで使えて、期限は7日です。この画面を離れると、もう一度表示することはできません。`,
+  one: (ending: string) => `末尾が ${ending} のリンク`,
+  used: (uses: number, most: number, until: string) => `${uses} / ${most}人が登録・期限 ${until}`,
+  made: (when: string, name: string) => `作成 ${when}・${name}`,
+  end: "取り消す",
+  endThis: (ending: string) => `末尾が ${ending} のリンクを取り消す`,
+  ended: "登録用リンクを取り消しました。",
+  none: "使えるリンクはありません。",
+  full: "登録用リンクは50個までです。使わないものを取り消してください。",
+  /** In place of everything that makes one. */
+  closed: "登録を受け付けていないため、リンクは使えません。",
+};
+
+/** The list of all accounts. A name does not tell two of them apart, so the address stands beside it. */
 export const accountsText = {
-  passwordLinkOf: (name: string) => `${name}さんのパスワード設定用リンク`,
-  passwordLinkOnce:
-    "このリンクを本人だけに送ってください。使えるのは一度だけで、期限は3日です。この画面を離れると、もう一度表示することはできません。",
-  stop: (name: string) =>
-    `${name}さんはログインできなくなり、参加中のミーティングではゲストになります。ミーティングと録画は残ります。停止しますか？`,
-  /** For an account that has a password. */
-  newLink: (name: string) =>
-    `${name}さんの今のパスワードはすぐに使えなくなり、すべての端末がログアウトします。参加中のミーティングではゲストになります。リンクを発行しますか？`,
-  taken: "同じメールアドレスか名前のアカウントがあります。",
+  unproven: "メール未確認",
+  actions: (name: string, email: string) => `${name}さん（${email}）の操作`,
+  own: "自分の名前やメールアドレスは「設定」で変えられます。",
+  makeAdmin: "管理者にする",
+  makeAdminQuestion: (name: string, email: string) =>
+    `${name}さん（${email}）は、登録できる人を決めたり、ほかの人のアカウントを停止したりできるようになります。管理者にしますか？`,
+  removeAdmin: "管理者から外す",
+  removeAdminQuestion: (name: string, email: string) =>
+    `${name}さん（${email}）は、このページを開けなくなります。${name}さんが作った登録用リンクも使えなくなります。管理者から外しますか？`,
+  removeAdminConfirm: "外す",
+  stop: (name: string, email: string) =>
+    `${name}さん（${email}）はログインできなくなり、参加中のミーティングではゲストになります。今のパスワードは、再開したあとも使えません。ミーティングと録画は残ります。停止しますか？`,
+  stopAdmin: (name: string, email: string) =>
+    `${name}さん（${email}）はログインできなくなり、参加中のミーティングではゲストになります。今のパスワードは、再開したあとも使えません。管理者からも外れます。${name}さんが作った登録用リンクも使えなくなります。ミーティングと録画は残ります。停止しますか？`,
+  /** For a proven address on a server that sends mail. */
+  resumed: "再開しました。本人が「パスワードを忘れた方はこちら」から、新しいパスワードを決められます。",
+  resumedNeedsLink:
+    "再開しました。ログインするには、サーバーのコマンド password-link で作るリンクが要ります。",
+  unprovenHint:
+    "「メール未確認」の人は、パスワードを忘れても、メールでは再設定できません。本人が「設定」の「確認する」で確認できます。",
+  noMail:
+    "このサーバーはメールを送れないため、パスワードを忘れた人は、自分では再設定できません。サーバーのコマンド password-link で、本人に渡すリンクを作れます。",
 };
 
 /** Letting the desktop app in to an account. */
@@ -224,7 +460,25 @@ export function apiMessage(failure: ApiFailure): string {
     case "login_failed":
       return "メールアドレスかパスワードが違います。";
     case "too_many_attempts":
-      return "ログインの試行が続いたため、今は受け付けていません。1分ほど待ってからお試しください。続くときは管理者に連絡してください。";
+      return "ログインの試行が続いたため、今は受け付けていません。1分ほど待ってからお試しください。続くときは、サーバーの管理者に連絡してください。";
+    case "code_wrong":
+      return codeText.wrong;
+    case "code_over":
+      return codeText.over;
+    case "registering_closed":
+      return loginText.closed;
+    case "link_needed":
+      return registerText.linkNeeded;
+    case "address_not_allowed":
+      return registerText.notAllowed;
+    case "address_taken":
+      return registerText.taken;
+    case "address_unknown":
+      return invitedText.unknown(failure.email ?? "");
+    case "too_often":
+      return tooOften[waitOf(failure.waitSeconds)];
+    case "mail_unavailable":
+      return "サーバーが今メールを送れません。しばらく待ってから、もう一度お試しください。続くときは、サーバーの管理者に連絡してください。";
     case "must_ask":
       return entryText.mustAsk;
     case "entry_closed":
@@ -242,6 +496,17 @@ export function apiMessage(failure: ApiFailure): string {
     case "internal":
       return "サーバーでエラーが起きました。もう一度お試しください。";
   }
+}
+
+/**
+ * Why the server has not taken an address: for registering, for a forgotten password, as the own new one, or for the
+ * list of a meeting. `mail` is whether this server sends mail.
+ */
+export function addressMessage(failure: ApiFailure, mail: boolean): string {
+  if (failure.kind === "unreachable") return apiMessage(failure);
+  if (failure.code === "invalid_request") return addressText.wrong;
+  if (failure.code === "too_often" && !mail) return tooOftenNoMail[waitOf(failure.waitSeconds)];
+  return apiMessage(failure);
 }
 
 function fileLabel({ kind }: RecordingFile): string {

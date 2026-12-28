@@ -53,6 +53,29 @@ export function useFocusOnMount<T extends HTMLElement>() {
   return ref;
 }
 
+/**
+ * For a form that is one step of several, or stands in a dialog: its first field has the focus when it comes. With a
+ * problem the focus goes to the field that has `aria-invalid`, or else to the first one again. A `Landing` around the
+ * form leaves it there. Another step needs another `key`. An object that is made anew each time brings the focus back
+ * also when the same thing is wrong once more.
+ */
+export function useFormFocus(problem?: string | object | null) {
+  const form = useRef<HTMLFormElement>(null);
+  const isOpen = useRef(false);
+  useEffect(() => {
+    if (isOpen.current && !problem) return;
+    isOpen.current = true;
+    const fields = [...(form.current?.querySelectorAll<HTMLInputElement>("input:not([hidden])") ?? [])];
+    const field = fields.find((input) => input.ariaInvalid === "true") ?? fields[0];
+    // Ready to be typed over.
+    field?.focus();
+    field?.select();
+  }, [problem]);
+  // While we develop, React takes every new part away once and puts it back. A dialog takes the focus again then.
+  useEffect(() => () => void (isOpen.current = false), []);
+  return form;
+}
+
 /** Calls `then` when this element goes while the focus is in it. Otherwise the keyboard would be nowhere. */
 export function useLostFocus(element: RefObject<HTMLElement | null>, then: () => void) {
   const latest = useRef(then);

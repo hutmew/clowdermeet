@@ -1,6 +1,7 @@
 import type { FormEvent, ReactNode } from "react";
-import { loginText } from "../../logic/messages";
-import { pages } from "../../logic/pages";
+import { loginText, registerText } from "../../logic/messages";
+import { linkWith, pages } from "../../logic/pages";
+import { thisPage } from "../../logic/proof";
 import { Button, SubmitButton } from "../parts/Button";
 import { Dialog } from "../parts/Dialog";
 import { Field, refuseBlank } from "../parts/Field";
@@ -19,10 +20,20 @@ export type LoginFormProps = {
   busy: boolean;
   /** Why it did not work, from `apiMessage`. */
   problem: string | null;
+  /** Nobody can register on this server. Absent as long as it has not said so. */
+  closed?: boolean;
   onLogin: () => void;
 };
 
-function LoginForm({ className, children, ...form }: LoginFormProps & { className: string; children: ReactNode }) {
+type FormProps = LoginFormProps & {
+  className: string;
+  /** The page below has to stay as it is. */
+  inDialog?: boolean;
+  children: ReactNode;
+};
+
+function LoginForm({ className, inDialog, children, ...form }: FormProps) {
+  const way = { inDialog, email: form.email };
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!form.busy && !refuseBlank(event.currentTarget)) form.onLogin();
@@ -46,8 +57,38 @@ function LoginForm({ className, children, ...form }: LoginFormProps & { classNam
       />
       {form.problem && <Notice problem>{form.problem}</Notice>}
       <SubmitButton busy={form.busy && "確認しています…"}>ログイン</SubmitButton>
+      <div className="extra">
+        <Way to={pages.forgot} {...way}>
+          {loginText.forgotten}
+        </Way>
+        {form.closed ? (
+          <p className="helper">{loginText.closed}</p>
+        ) : (
+          <Way to={pages.register} {...way}>
+            {registerText.title}
+          </Way>
+        )}
+      </div>
       {children}
     </form>
+  );
+}
+
+type WayProps = { to: string; email: string; inDialog?: boolean; children: ReactNode };
+
+/**
+ * For whoever cannot log in. From a page it takes along what they wanted and have typed. From a dialog it leads to a
+ * new tab, which could only get that in its address.
+ */
+function Way({ to, email, inDialog, children }: WayProps) {
+  const link = inDialog
+    ? { href: to, target: "_blank", rel: "noopener noreferrer" }
+    : linkWith(to, { next: thisPage(), email });
+  return (
+    <a className="btn add sm fit" {...link}>
+      {inDialog && <Icon name="link" />}
+      {children}
+    </a>
   );
 }
 
@@ -66,7 +107,6 @@ export function LoginView(form: LoginFormProps) {
         <LoginForm className="fields" {...form}>
           <div className="helper">
             <p>{loginText.notNeeded}</p>
-            <p>{loginText.help}</p>
           </div>
         </LoginForm>
       </Landing>
@@ -114,11 +154,8 @@ export function LoginDialog({ duringCall, onClose, form, stranger }: DialogProps
   }
   return (
     <Dialog key="form" title="ログイン" onClose={onClose}>
-      <LoginForm className="parts" {...form}>
-        <div className="helper">
-          {connected}
-          <p>{loginText.help}</p>
-        </div>
+      <LoginForm className="parts" inDialog {...form}>
+        {connected && <div className="helper">{connected}</div>}
       </LoginForm>
     </Dialog>
   );

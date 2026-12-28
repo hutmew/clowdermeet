@@ -12,19 +12,21 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use clowdermeet_desktop::api::{Api, Failure};
 use clowdermeet_desktop::backend::{
-    Backend as _, By, FileOf, FileStream, LostCall, MeetingChange, NewLogin, NotJoined, Online,
-    RecordingsOf, RoomAccess,
+    AccountChange, Backend as _, By, FileOf, FileStream, LostCall, MeetingChange, NewLogin,
+    NotJoined, Online, RecordingsOf, RoomAccess,
 };
 use clowdermeet_desktop::call::{CallError, Choices, Colour, Equipment};
 use clowdermeet_protocol::{
     Account, AccountId, AccountList, ApiError, AppLoginCode, AppLoginResponse, AppLoginVerifier,
-    CreateAccountRequest, CreateAccountResponse, CreateRoomRequest, DeviceMark, EntryAnswer,
-    EntryDecision, EntryRequest, EntryRequestCreated, EntryRequestId, EntryRequestList, ErrorCode,
-    GuestEntry, InviteInfo, InviteToken, InvitedAccount, JoinResponse, LivekitToken, LoginId,
-    LoginKind, LoginList, LoginToken, MeetingList, ParticipantId, Password, PasswordLink,
-    PeopleList, RecordingAccess, RecordingAccessSetting, RecordingId, RecordingList, RecordingMode,
-    RecordingState, RemovalRequest, RequestToken, Role, RoomId, SessionToken,
-    StartRecordingRequest, UnixMillis, UpdateAccountRequest, WebAddress,
+    CreateRoomRequest, DeviceMark, EntryAnswer, EntryDecision, EntryRequest, EntryRequestCreated,
+    EntryRequestId, EntryRequestList, ErrorCode, GuestEntry, InviteInfo, InviteToken,
+    InvitedAddress, InvitedId, JoinResponse, LivekitToken, LoginId, LoginKind, LoginList,
+    LoginOptions, LoginToken, MailCode, MeetingList, ParticipantId, Password, PeopleList,
+    ProofStarted, ProofToken, RecordingAccess, RecordingAccessSetting, RecordingId, RecordingList,
+    RecordingMode, RecordingState, RegisteringChange, RegisteringOffer, RegisteringSettings,
+    RegistrationLinkCreated, RegistrationLinkId, RegistrationLinkList, RegistrationLinkToken,
+    RemovalRequest, RequestToken, Role, RoomId, SessionToken, StartRecordingRequest, UnixMillis,
+    UpdateAccountRequest, WebAddress, WhoMayRegister,
 };
 use futures_util::stream;
 use serde::Serialize;
@@ -35,7 +37,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
 
 mod support;
-use support::fake::{login_entry, managed, meeting, person, recorded};
+use support::fake::registering::{registration_link, registration_link_entry};
+use support::fake::{known, login_entry, managed, meeting, person, recorded};
 
 async fn serve(router: Router) -> (Api, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -46,8 +49,7 @@ async fn serve(router: Router) -> (Api, SocketAddr) {
 }
 
 fn refuse(status: StatusCode, code: ErrorCode) -> (StatusCode, Json<ApiError>) {
-    let message = String::new();
-    (status, Json(ApiError { code, message }))
+    (status, Json(ApiError::new(code, "")))
 }
 
 fn online(api: Api) -> Online {
@@ -221,6 +223,23 @@ fn account_b() -> AccountId {
     person("b").id
 }
 
+fn invited_b() -> InvitedId {
+    InvitedId("invited-b".into())
+}
+
+fn proof() -> ProofToken {
+    ProofToken("proof".into())
+}
+
+fn mail_code() -> MailCode {
+    MailCode("1234 5678".into())
+}
+
+/// Whoever has it may register.
+fn link_token() -> RegistrationLinkToken {
+    RegistrationLinkToken::from_link(&registration_link("one")).unwrap()
+}
+
 fn recording() -> RecordingId {
     RecordingId("recording".into())
 }
@@ -239,18 +258,24 @@ fn account() -> Account {
         email: "a@example.com".into(),
         display_name: "参加者A".into(),
         is_admin: false,
+        email_proven: true,
     }
 }
 
 fn new_meeting() -> CreateRoomRequest {
     CreateRoomRequest {
         title: "定例".into(),
-        invited: vec![InvitedAccount {
-            account_id: account_b(),
-            co_host: true,
-        }],
+        invited: vec![address_b()],
         guest_entry: GuestEntry::Ask,
         recording_access: RecordingAccess::Everyone,
+    }
+}
+
+/// As a co-host.
+fn address_b() -> InvitedAddress {
+    InvitedAddress {
+        email: "b@example.com".into(),
+        co_host: true,
     }
 }
 
@@ -389,7 +414,7 @@ async fn every_question_about_accounts_goes_to_its_own_route() {
     assert_eq!(address.as_str(), "https://meet.example.com/");
     server.expect("GET /api/web-address", Value::Null);
 
-    let people = vec![person("b"), person("c")];
+    let people = vec![known("b"), known("c")];
     server.answers(PeopleList {
         people: people.clone(),
     });
@@ -412,6 +437,115 @@ async fn every_question_about_accounts_goes_to_its_own_route() {
     server.expect("DELETE /api/account/logins/one", Value::Null);
     assert_eq!(api.end_other_logins().await, Ok(()));
     server.expect("DELETE /api/account/logins", Value::Null);
+
+    server.answers(account());
+    let finished = api.finish_new_email(proof(), Some(mail_code())).await;
+    assert_eq!(finished, Ok(account()));
+    server.expect(
+        "PUT /api/account/email",
+        json!({"proof": "proof", "code": "1234 5678"}),
+    );
+    // On a server without mail there is none.
+    assert_eq!(api.finish_new_email(proof(), None).await, Ok(account()));
+    server.expect(
+        "PUT /api/account/email",
+        json!({"proof": "proof", "code": null}),
+    );
+}
+
+#[tokio::test]
+async fn every_step_to_an_account_goes_to_its_own_route() {
+    let server = Recorder::start().await;
+    let api = &server.api;
+
+    let options = LoginOptions {
+        registering: RegisteringOffer::Free,
+        mail: true,
+        contact: Some("内線 1234".into()),
+    };
+    server.answers(options.clone());
+    assert_eq!(api.login_options().await, Ok(options));
+    server.expect("GET /api/login", Value::Null);
+
+    let started = ProofStarted {
+        proof: proof(),
+        needs_code: true,
+    };
+    server.answers(started.clone());
+    let email = || String::from("e@example.com");
+    let registering = api.start_registering(email(), Some(link_token()));
+    assert_eq!(registering.await, Ok(started.clone()));
+    server.expect(
+        "POST /api/registrations",
+        json!({"email": "e@example.com", "link": link_token().0}),
+    );
+    let registering = api.start_registering(email(), None);
+    assert_eq!(registering.await, Ok(started));
+    server.expect(
+        "POST /api/registrations",
+        json!({"email": "e@example.com", "link": null}),
+    );
+
+    server.answers_nothing();
+    assert_eq!(api.prove(proof(), mail_code()).await, Ok(()));
+    server.expect(
+        "POST /api/proofs/code",
+        json!({"proof": "proof", "code": "1234 5678"}),
+    );
+}
+
+/// By it the server knows this Mac, so that strangers cannot keep its owner from a new password.
+#[tokio::test]
+async fn the_mark_goes_along_wherever_there_is_a_place_for_it() {
+    let server = Recorder::start().await;
+    let api = &server.api;
+    for mark in [None, Some("mark-of-the-last-time")] {
+        if let Some(mark) = mark {
+            api.resume_mark(DeviceMark(mark.into()));
+        }
+        let started = ProofStarted {
+            proof: proof(),
+            needs_code: true,
+        };
+        server.answers(started.clone());
+        let resetting = api.start_password_reset("a@example.com".into()).await;
+        assert_eq!(resetting, Ok(started.clone()));
+        server.expect(
+            "POST /api/password-resets",
+            json!({"email": "a@example.com", "mark": mark}),
+        );
+        let new_email = api.start_new_email("f@example.com".into(), Some(password()));
+        assert_eq!(new_email.await, Ok(started.clone()));
+        server.expect(
+            "POST /api/account/email",
+            json!({
+                "email": "f@example.com",
+                "current_password": "four quiet otters",
+                "mark": mark,
+            }),
+        );
+        let same_email = api.start_new_email("a@example.com".into(), None);
+        assert_eq!(same_email.await, Ok(started));
+        server.expect(
+            "POST /api/account/email",
+            json!({"email": "a@example.com", "current_password": null, "mark": mark}),
+        );
+        server.answers_nothing();
+        assert_eq!(api.send_code_again(proof()).await, Ok(()));
+        server.expect(
+            "POST /api/proofs/mail",
+            json!({"proof": "proof", "mark": mark}),
+        );
+        server.answers(managed(person("b")));
+        let change = UpdateAccountRequest {
+            is_admin: Some(true),
+            current_password: Some(password()),
+            ..Default::default()
+        };
+        let changed = api.change_account(&account_b(), change).await;
+        assert_eq!(changed, Ok(managed(person("b"))));
+        assert_eq!(server.take()[0].body["mark"], json!(mark));
+    }
 }
 
 #[tokio::test]
@@ -427,29 +561,105 @@ async fn every_question_of_an_administrator_goes_to_its_own_route() {
     assert_eq!(api.accounts().await, Ok(accounts));
     server.expect("GET /api/accounts", Value::Null);
 
-    let password_link = PasswordLink {
-        url: "https://meet.example.com/password#token".into(),
+    let settings = RegisteringSettings {
+        who: WhoMayRegister::Domains,
+        domains: vec!["example.com".into()],
+        mail: true,
     };
-    let created = CreateAccountResponse {
-        account: one.clone(),
-        password_link: password_link.clone(),
+    server.answers(settings.clone());
+    assert_eq!(api.registering().await, Ok(settings.clone()));
+    server.expect("GET /api/registering", Value::Null);
+    let set = api.set_registering(&only_example()).await;
+    assert_eq!(set, Ok(settings));
+    server.expect(
+        "PUT /api/registering",
+        json!({"who": "domains", "domains": ["example.com"]}),
+    );
+
+    let link = registration_link_entry("one");
+    server.answers(RegistrationLinkList {
+        links: vec![link.clone()],
+    });
+    assert_eq!(api.registration_links().await, Ok(vec![link.clone()]));
+    server.expect("GET /api/registration-links", Value::Null);
+    let created = RegistrationLinkCreated {
+        url: registration_link("one"),
+        link,
     };
     server.answers(created.clone());
-    assert_eq!(api.create_account(&new_account()).await, Ok(created));
-    server.expect(
-        "POST /api/accounts",
-        json!({"email": "b@example.com", "display_name": "参加者B"}),
-    );
+    assert_eq!(api.make_registration_link(10).await, Ok(created));
+    server.expect("POST /api/registration-links", json!({"max_uses": 10}));
+    server.answers_nothing();
+    assert_eq!(api.end_registration_link(&link_id()).await, Ok(()));
+    server.expect("DELETE /api/registration-links/one", Value::Null);
+}
+
+/// Two administrators with lists of different age do not undo each other.
+#[tokio::test]
+async fn a_change_of_an_account_names_only_what_changes() {
+    let server = Recorder::start().await;
+    let backend = online(server.api.clone());
+    let one = managed(person("b"));
     server.answers(one.clone());
-    let changed = api.change_account(&account_b(), &changed_account()).await;
-    assert_eq!(changed, Ok(one));
-    server.expect(
-        "PUT /api/accounts/account-b",
-        json!({"email": "b@example.com", "display_name": "参加者B", "disabled": true}),
-    );
-    server.answers(password_link.clone());
-    assert_eq!(api.password_link(&account_b()).await, Ok(password_link));
-    server.expect("POST /api/accounts/account-b/password-link", Value::Null);
+    let with = |field: &str, value: Value| {
+        let mut body = json!({
+            "disabled": null,
+            "is_admin": null,
+            "current_password": null,
+            "mark": null,
+        });
+        body[field] = value;
+        body
+    };
+    for (change, body) in [
+        (AccountChange::Stop, with("disabled", true.into())),
+        (AccountChange::Resume, with("disabled", false.into())),
+        (AccountChange::TakeRoleAway, with("is_admin", false.into())),
+    ] {
+        let changed = backend.change_account(account_b(), change, None).await;
+        assert_eq!(changed, Ok(one.clone()));
+        server.expect("PUT /api/accounts/account-b", body);
+    }
+    let change = AccountChange::MakeAdministrator;
+    let changed = backend.change_account(account_b(), change, Some(password()));
+    assert_eq!(changed.await, Ok(one));
+    let mut body = with("is_admin", true.into());
+    body["current_password"] = "four quiet otters".into();
+    server.expect("PUT /api/accounts/account-b", body);
+}
+
+#[tokio::test]
+async fn a_refusal_says_how_long_to_wait_and_whom_nobody_knows() {
+    let server = Recorder::start().await;
+    let answers = |error: ApiError| {
+        let error = serde_json::to_string(&error).unwrap();
+        *server.answer.lock().unwrap() = (StatusCode::BAD_REQUEST, error);
+    };
+    answers(ApiError {
+        wait_seconds: Some(3600),
+        ..ApiError::new(ErrorCode::TooOften, "")
+    });
+    let refused = server
+        .api
+        .start_password_reset("a@example.com".into())
+        .await;
+    let wait_seconds = 3600;
+    assert_eq!(refused, Err(Failure::TooOften { wait_seconds }));
+
+    answers(ApiError {
+        email: Some("e@example.com".into()),
+        ..ApiError::new(ErrorCode::AddressUnknown, "")
+    });
+    let refused = server.api.create(&new_meeting()).await;
+    let unknown = Failure::AddressUnknown("e@example.com".into());
+    assert_eq!(refused, Err(unknown));
+
+    // Even if it leaves them out there is something to say.
+    for code in [ErrorCode::TooOften, ErrorCode::AddressUnknown] {
+        answers(ApiError::new(code, ""));
+        let refused = server.api.create(&new_meeting()).await;
+        assert_eq!(refused, Err(Failure::Refused(code)));
+    }
 }
 
 /// The mark of the last login goes along with the next one, whichever way that takes.
@@ -501,6 +711,34 @@ async fn every_way_to_a_login_goes_to_its_own_route() {
     let _ = api.people().await;
     assert_eq!(server.take()[0].login.as_deref(), Some("third"));
 
+    server.answers(logged_in("fourth", account()));
+    let registered = api.register(proof(), "参加者A".into(), password()).await;
+    assert_eq!(registered, Ok(account()));
+    server.expect(
+        "POST /api/app-logins/registration",
+        json!({
+            "proof": "proof",
+            "display_name": "参加者A",
+            "password": "four quiet otters",
+            "mark": "mark-of-third",
+        }),
+    );
+    expect_news("fourth", By::Proof);
+    server.answers(logged_in("fifth", account()));
+    let reset = api.reset_password(proof(), new_password()).await;
+    assert_eq!(reset, Ok(account()));
+    server.expect(
+        "POST /api/app-logins/password-reset",
+        json!({
+            "proof": "proof",
+            "password": "nine quiet otters",
+            "mark": "mark-of-fourth",
+        }),
+    );
+    expect_news("fifth", By::Proof);
+    let _ = api.people().await;
+    assert_eq!(server.take()[0].login.as_deref(), Some("fifth"));
+
     // Somebody who is not logged in has no password to change. A mark from before is older than the one there is.
     api.log_out();
     api.resume_mark(DeviceMark("mark-of-the-last-time".into()));
@@ -509,7 +747,7 @@ async fn every_way_to_a_login_goes_to_its_own_route() {
     assert_eq!(changed, refused);
     assert_eq!(server.take(), []);
     let _ = api.log_in("a@example.com".into(), password()).await;
-    assert_eq!(server.take()[0].body["mark"], "mark-of-third");
+    assert_eq!(server.take()[0].body["mark"], "mark-of-fifth");
 }
 
 #[tokio::test]
@@ -697,20 +935,25 @@ async fn every_question_about_meetings_goes_to_its_own_route() {
         "POST /api/rooms",
         json!({
             "title": "定例",
-            "invited": [{"account_id": "account-b", "co_host": true}],
+            "invited": [{"email": "b@example.com", "co_host": true}],
             "guest_entry": "ask",
             "recording_access": "everyone",
         }),
     );
     assert_eq!(api.meeting(&room()).await, one);
     server.expect("GET /api/rooms/room", Value::Null);
-    assert_eq!(api.invite_account(&room(), &account_b(), true).await, one);
+    assert_eq!(api.invite_address(&room(), &address_b()).await, one);
     server.expect(
-        "PUT /api/rooms/room/invited/account-b",
-        json!({"co_host": true}),
+        "POST /api/rooms/room/invited",
+        json!({"email": "b@example.com", "co_host": true}),
     );
-    assert_eq!(api.uninvite_account(&room(), &account_b()).await, one);
-    server.expect("DELETE /api/rooms/room/invited/account-b", Value::Null);
+    assert_eq!(api.set_co_host(&room(), &invited_b(), false).await, one);
+    server.expect(
+        "PUT /api/rooms/room/invited/invited-b",
+        json!({"co_host": false}),
+    );
+    assert_eq!(api.uninvite(&room(), &invited_b()).await, one);
+    server.expect("DELETE /api/rooms/room/invited/invited-b", Value::Null);
     let closed = GuestEntry::Closed;
     assert_eq!(api.set_guest_entry(&room(), closed).await, one);
     server.expect(
@@ -813,23 +1056,19 @@ async fn every_question_about_coming_in_goes_to_its_own_route() {
     );
 }
 
-fn new_account() -> CreateAccountRequest {
-    CreateAccountRequest {
-        email: "b@example.com".into(),
-        display_name: "参加者B".into(),
+fn only_example() -> RegisteringChange {
+    RegisteringChange {
+        who: WhoMayRegister::Domains,
+        domains: vec!["example.com".into()],
     }
 }
 
-fn changed_account() -> UpdateAccountRequest {
-    UpdateAccountRequest {
-        email: "b@example.com".into(),
-        display_name: "参加者B".into(),
-        disabled: true,
-    }
+fn link_id() -> RegistrationLinkId {
+    RegistrationLinkId("one".into())
 }
 
 /// Without the change of the password, for which there has to be a login.
-const QUESTIONS: usize = 34;
+const QUESTIONS: usize = 47;
 
 /// What comes back does not matter here.
 async fn ask_everything(api: &Api) {
@@ -845,9 +1084,26 @@ async fn ask_everything(api: &Api) {
     let _ = api.end_other_login(&LoginId("one".into())).await;
     let _ = api.end_other_logins().await;
     let _ = api.accounts().await;
-    let _ = api.create_account(&new_account()).await;
-    let _ = api.change_account(&account_b(), &changed_account()).await;
-    let _ = api.password_link(&account_b()).await;
+    let stopped = UpdateAccountRequest {
+        disabled: Some(true),
+        ..Default::default()
+    };
+    let _ = api.change_account(&account_b(), stopped).await;
+    let _ = api.login_options().await;
+    let email = || String::from("a@example.com");
+    let _ = api.start_registering(email(), Some(link_token())).await;
+    let _ = api.start_password_reset(email()).await;
+    let _ = api.prove(proof(), mail_code()).await;
+    let _ = api.send_code_again(proof()).await;
+    let _ = api.register(proof(), "参加者A".into(), password()).await;
+    let _ = api.reset_password(proof(), password()).await;
+    let _ = api.start_new_email(email(), Some(password())).await;
+    let _ = api.finish_new_email(proof(), Some(mail_code())).await;
+    let _ = api.registering().await;
+    let _ = api.set_registering(&only_example()).await;
+    let _ = api.registration_links().await;
+    let _ = api.make_registration_link(1).await;
+    let _ = api.end_registration_link(&link_id()).await;
     let of = RecordingsOf {
         room: room(),
         session: None,
@@ -858,8 +1114,9 @@ async fn ask_everything(api: &Api) {
     let _ = api.meetings(20).await;
     let _ = api.create(&new_meeting()).await;
     let _ = api.meeting(&room()).await;
-    let _ = api.invite_account(&room(), &account_b(), true).await;
-    let _ = api.uninvite_account(&room(), &account_b()).await;
+    let _ = api.invite_address(&room(), &address_b()).await;
+    let _ = api.set_co_host(&room(), &invited_b(), true).await;
+    let _ = api.uninvite(&room(), &invited_b()).await;
     let _ = api.set_guest_entry(&room(), GuestEntry::Ask).await;
     let hosts = RecordingAccess::Hosts;
     let _ = api.set_recording_access(&room(), hosts).await;
@@ -967,7 +1224,7 @@ async fn a_login_never_crosses_the_network_in_the_clear() {
 
 /// This address leads to this computer too, but nothing says so.
 #[tokio::test]
-async fn no_password_is_sent_in_the_clear() {
+async fn no_password_and_no_proof_is_sent_in_the_clear() {
     let server = Recorder::start().await;
     let open = format!("http://0.0.0.0:{}", server.address.port());
     let backend = online(Api::new(open.parse().unwrap()).unwrap());
@@ -976,6 +1233,31 @@ async fn no_password_is_sent_in_the_clear() {
     assert_eq!(logged_in, not_encrypted);
     let changed = backend.change_password(password(), new_password()).await;
     assert_eq!(changed, not_encrypted);
+    let registered = backend.register(proof(), "参加者A".into(), password());
+    assert_eq!(registered.await, not_encrypted);
+    let reset = backend.reset_password(proof(), password()).await;
+    assert_eq!(reset, not_encrypted);
+    let finished = backend.finish_new_email(proof(), Some(mail_code())).await;
+    assert_eq!(finished, not_encrypted);
+    let not_encrypted = Err(Failure::NotEncrypted);
+    let email = || String::from("a@example.com");
+    for started in [
+        backend.start_registering(email(), Some(link_token())),
+        backend.start_password_reset(email()),
+        backend.start_new_email(email(), Some(password())),
+    ] {
+        assert_eq!(started.await, not_encrypted);
+    }
+    let not_encrypted = Err(Failure::NotEncrypted);
+    for done in [
+        backend.prove(proof(), mail_code()),
+        backend.send_code_again(proof()),
+    ] {
+        assert_eq!(done.await, not_encrypted);
+    }
+    let change = AccountChange::MakeAdministrator;
+    let changed = backend.change_account(account_b(), change, Some(password()));
+    assert_eq!(changed.await, Err(Failure::NotEncrypted));
     assert_eq!(server.take(), []);
 
     let _ = backend.people().await;
@@ -992,11 +1274,13 @@ async fn of_two_who_log_in_at_once_the_first_one_counts() {
     let first = backend.log_in(email(), password());
     let (_, answer) = server.next().await;
     let second = backend.log_in(email(), password());
+    let proven = backend.register(proof(), "参加者A".into(), password());
     server.expect_nothing().await;
     let response = Json(logged_in("first", account())).into_response();
     answer.send(response).unwrap();
     assert_eq!(first.await, Ok(account()));
     assert_eq!(second.await, Err(Failure::OtherLogin));
+    assert_eq!(proven.await, Err(Failure::OtherLogin));
     server.expect_nothing().await;
     assert_eq!(news.recv().await.unwrap().by, By::Password);
     assert!(news.is_empty());
@@ -1205,14 +1489,21 @@ async fn changes_of_a_meeting_return_it_as_it_is_then() {
         ),
         (
             MeetingChange::Invite {
-                account: account_b(),
+                email: "b@example.com".into(),
                 co_host: false,
             },
-            "PUT /api/rooms/room/invited/account-b",
+            "POST /api/rooms/room/invited",
         ),
         (
-            MeetingChange::Uninvite(account_b()),
-            "DELETE /api/rooms/room/invited/account-b",
+            MeetingChange::CoHost {
+                id: invited_b(),
+                co_host: true,
+            },
+            "PUT /api/rooms/room/invited/invited-b",
+        ),
+        (
+            MeetingChange::Uninvite(invited_b()),
+            "DELETE /api/rooms/room/invited/invited-b",
         ),
         (MeetingChange::NewLink, "POST /api/rooms/room/invite"),
     ] {

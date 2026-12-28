@@ -154,6 +154,7 @@ impl SettingsDialog {
             title: SETTINGS.into(),
             content,
             foot: Some(foot.into_any_element()),
+            stays_open: false,
         };
         sheet
             .render(&self.opened, close, window, cx)

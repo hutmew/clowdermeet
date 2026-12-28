@@ -2,6 +2,7 @@
 // scripts/with-stack.sh --server pnpm --filter @clowdermeet/web e2e
 import { stat } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
+import { codeIn } from "../../../e2e/lib/mail.ts";
 import type { AppLoginResponse, RecordingManifest } from "../src/generated/protocol";
 import { waitLikeTheApp } from "./app";
 import {
@@ -17,7 +18,7 @@ import {
   people,
   voiceOf,
 } from "./fixtures";
-import { adminLink, newAccount, realPeople } from "./real-accounts";
+import { linkFor, newAccount, realPeople, serverWithMail, type RealAccount } from "./real-accounts";
 
 /** Three in the room, each with their role, and no recorder among them. */
 async function expectRoles(page: Page) {
@@ -39,7 +40,7 @@ test("real server: record, come back after a reload, share, play, seek and save"
   test.setTimeout(240_000);
   const [{ page: host }, { page: coHost, account }] = await realPeople(browser, ["参加者A", "参加者B"]);
   const guest = await newPage(browser);
-  const link = await createMeeting(host, { title: "実サーバー確認", coHosts: [account.name] });
+  const link = await createMeeting(host, { title: "実サーバー確認", coHosts: [account.email] });
   await join(host, link, "司会", true);
   await join(coHost, link, "相方");
   await join(guest, link, "参加者E", true);
@@ -169,6 +170,20 @@ async function setPassword(page: Page, link: string, password: string) {
   await button(page, "設定してログイン").click();
 }
 
+/** As the administrator. For one person. */
+async function registrationLink(page: Page): Promise<string> {
+  await page.goto("/accounts");
+  await button(page, "リンクを作る").click();
+  return page.getByRole("textbox", { name: "登録用リンク" }).inputValue();
+}
+
+/** The last step. */
+async function finishRegistering(page: Page, { name, password }: RealAccount) {
+  await page.getByLabel("名前", { exact: true }).fill(name);
+  await page.getByLabel("パスワード", { exact: true }).fill(password);
+  await button(page, "登録してログイン").click();
+}
+
 /** Presses, and waits until the server has saved what that changes. */
 async function save(page: Page, press: () => Promise<unknown>) {
   const answer = page.waitForResponse((response) => response.request().method() !== "GET");
@@ -183,7 +198,7 @@ test("real server: from the first account to a meeting of two, and its settings"
   const wrong = "メールアドレスかパスワードが違います。";
 
   // The page that the server's command leads to, and the own name.
-  const link = await adminLink(first.email);
+  const link = await linkFor("admin-link", first.email);
   await setPassword(host, link, "too short");
   await expect(alert(host)).toHaveText("パスワードは15文字以上にしてください。");
   await setPassword(host, link, first.password);
@@ -196,13 +211,11 @@ test("real server: from the first account to a meeting of two, and its settings"
   await button(host, "保存する").click();
   await expect(host.getByText("名前を変更しました。")).toBeVisible();
 
-  // Somebody else gets an account.
-  await host.goto("/accounts");
-  await host.getByLabel("メールアドレス").fill(second.email);
-  await host.getByLabel("名前", { exact: true }).fill(second.name);
-  await button(host, "作成してリンクを発行").click();
-  const passwordLink = host.getByRole("textbox", { name: `${second.name}さんのパスワード設定用リンク` });
-  await setPassword(other, await passwordLink.inputValue(), second.password);
+  // Somebody else makes an account with a link from there. This server sends no mail, so it takes no code.
+  await other.goto(await registrationLink(host));
+  await other.getByLabel("メールアドレス").fill(second.email);
+  await button(other, "次へ").click();
+  await finishRegistering(other, second);
   await expect(heading(other, "ホーム")).toBeVisible();
   await other.goto("/accounts");
   await expect(heading(other, "このページは表示できません")).toBeVisible();
@@ -210,8 +223,15 @@ test("real server: from the first account to a meeting of two, and its settings"
   // A meeting, which the co-host finds without a link.
   await host.goto("/new");
   await expect(radio(host, "リクエスト")).toBeChecked();
-  await host.getByRole("combobox", { name: "追加する人を選ぶ" }).selectOption({ label: second.name });
-  const mark = host.getByRole("checkbox", { name: `${second.name}さん：共同ホスト` });
+  const invited = host.getByRole("textbox", { name: "招待する人のメールアドレス" });
+  await invited.fill(newAccount("").email);
+  await button(host, "追加").click();
+  await button(host, "作成する").click();
+  await expect(alert(host)).toContainText("のアカウントはまだありません。このサーバーでは、登録した人だけを招待できます。");
+  await host.reload();
+  await invited.fill(second.email);
+  await button(host, "追加").click();
+  const mark = host.getByRole("checkbox", { name: `${second.email}：共同ホスト` });
   await mark.check();
   await button(host, "作成する").click();
   const title = `${first.name}さんのミーティング`;
@@ -278,10 +298,10 @@ test("real server: from the first account to a meeting of two, and its settings"
   await elsewhere.getByRole("menuitem", { name: "ログアウト" }).click();
   await expect(heading(elsewhere, "ログイン")).toBeVisible();
 
-  // A stopped account is out at once, and in again when it goes on.
+  // A stopped account is out at once. When it goes on, it takes another password, which nobody makes for themselves here.
   await host.goto("/accounts");
   const choose = async (action: string) => {
-    await button(host, `${second.name}さんの操作`).click();
+    await button(host, `${second.name}さん（${second.email}）の操作`).click();
     await host.getByRole("menuitem", { name: action, exact: true }).click();
   };
   await choose("停止する");
@@ -292,20 +312,22 @@ test("real server: from the first account to a meeting of two, and its settings"
   await expect(alert(other)).toHaveText(wrong);
   await choose("再開する");
   await expect(host.getByText("停止中")).toHaveCount(0);
+  await expect(host.getByText(/^再開しました。ログインするには、サーバーのコマンド password-link/)).toBeVisible();
   await button(other, "ログイン").click();
+  await expect(alert(other)).toHaveText(wrong);
+  await other.getByRole("link", { name: "パスワードを忘れた方はこちら" }).click();
+  await expect(heading(other, "ここからは再設定できません")).toBeVisible();
+  const third = newAccount("").password;
+  await setPassword(other, await linkFor("password-link", second.email), third);
   await expect(heading(other, "ホーム")).toBeVisible();
 
-  // So is somebody who gets a new password link, until they have used it. Nobody makes one for themselves.
-  await choose("パスワード設定用リンクを発行");
-  await host.getByRole("dialog").getByRole("button", { name: "発行する" }).click();
-  await expect(passwordLink).toBeFocused();
+  // So does another link for somebody who has a password, until they have used it. Nobody has a menu for themselves.
+  await linkFor("password-link", second.email);
   await other.reload();
-  await logIn(other, second.email, second.password);
+  await logIn(other, second.email, third);
   await expect(alert(other)).toHaveText(wrong);
-  await setPassword(other, await passwordLink.inputValue(), newAccount("").password);
-  await expect(heading(other, "ホーム")).toBeVisible();
-  await button(host, `${first.name}さんの操作`).click();
-  await expect(host.getByRole("menuitem")).toHaveText(["変更"]);
+  await expect(host.getByText(first.email)).toBeVisible();
+  await expect(button(host, `${first.name}さん（${first.email}）の操作`)).toHaveCount(0);
 
   for (const page of [host, other, elsewhere]) await page.context().close();
 });
@@ -314,7 +336,7 @@ test("real server: ask and be let in, log in during the call, record, and take s
   test.setTimeout(180_000);
   const [{ page: host }, { page: elsewhere, account }] = await realPeople(browser, ["参加者A", "参加者B"]);
   const [guest, partner] = [await newPage(browser), await newPage(browser)];
-  const link = await createMeeting(host, { title: "お便りの会", coHosts: [account.name], guestEntry: "ask" });
+  const link = await createMeeting(host, { title: "お便りの会", coHosts: [account.email], guestEntry: "ask" });
   await join(host, link, "司会");
   await ask(guest, link, "参加者E");
   await expect(host.getByTestId("requests-notice")).toContainText("参加のリクエストが1件あります。");
@@ -405,4 +427,78 @@ test("real server: the desktop app gets a login through the browser", async ({ b
     app.close();
   }
   await page.context().close();
+});
+
+test("real server with mail: register with a code, forget the password, and change the address", async ({ browser }) => {
+  const server = await serverWithMail();
+  const { mail } = server;
+  const newPerson = async () => (await browser.newContext({ baseURL: server.origin, locale: "ja-JP" })).newPage();
+  const [host, person, elsewhere] = [await newPerson(), await newPerson(), await newPerson()];
+  const [first, second] = [newAccount("参加者A"), newAccount("参加者B")];
+  const wrong = "メールアドレスかパスワードが違います。";
+  /** The first step, wherever it is. Types the code from the mail that comes. */
+  const prove = async (page: Page, email: string, goOn = "次へ") => {
+    const number = mail.to(email).length + 1;
+    await button(page, "確認コードを送る").click();
+    await page.getByLabel("確認コード", { exact: true }).fill(codeIn(await mail.wait(email, number)));
+    await button(page, goOn).click();
+  };
+  try {
+    await setPassword(host, await linkFor("admin-link", first.email, server.env), first.password);
+    await expect(heading(host, "ホーム")).toBeVisible();
+    const link = await registrationLink(host);
+    await person.goto(link);
+    await person.getByLabel("メールアドレス").fill(second.email);
+    await prove(person, second.email);
+    await finishRegistering(person, second);
+    await expect(heading(person, "ホーム")).toBeVisible();
+    await person.goto("/settings");
+    await expect(person.getByText(second.email)).toBeVisible();
+    await expect(person.getByText("未確認")).toHaveCount(0);
+
+    // A stranger with the same address sees the same page as anybody, and the mail is for whoever has the account.
+    await elsewhere.goto(await registrationLink(host));
+    await elsewhere.getByLabel("メールアドレス").fill(second.email);
+    await button(elsewhere, "確認コードを送る").click();
+    await expect(heading(elsewhere, "確認コードを入力")).toBeVisible();
+    const notice = await mail.wait(second.email, 2);
+    expect(notice.subject).toBe("【clowdermeet】このメールアドレスのアカウントはもうあります");
+    expect(notice.text).not.toMatch(/\d{4} ?\d{4}/);
+
+    // Forgotten. Whoever was logged in with the old password is out.
+    await elsewhere.goto("/");
+    await logIn(elsewhere, second.email, second.password);
+    await expect(heading(elsewhere, "ホーム")).toBeVisible();
+    const next = newAccount("").password;
+    await person.getByRole("link", { name: "パスワードを忘れた方はこちら" }).click();
+    await expect(person.getByLabel("メールアドレス")).toHaveValue(second.email);
+    await prove(person, second.email);
+    await person.getByLabel("新しいパスワード", { exact: true }).fill(next);
+    await button(person, "設定してログイン").click();
+    await expect(heading(person, "設定")).toBeVisible();
+    await elsewhere.reload();
+    await logIn(elsewhere, second.email, second.password);
+    await expect(alert(elsewhere)).toHaveText(wrong);
+    expect((await mail.wait(second.email, 4)).subject).toBe("【clowdermeet】パスワードが変更されました");
+
+    // Another address, by which they log in from then on. The old one hears of it.
+    const { email } = newAccount("参加者B");
+    await button(person, "変更").click();
+    const dialog = person.getByRole("dialog");
+    await dialog.getByLabel("新しいメールアドレス").fill(email);
+    await dialog.getByLabel("現在のパスワード", { exact: true }).fill(next);
+    await prove(person, email, "変更する");
+    await expect(person.getByText("メールアドレスを変更しました。")).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+    await expect(person.getByText(email)).toBeVisible();
+    expect((await mail.wait(second.email, 5)).subject).toBe("【clowdermeet】メールアドレスが変更されました");
+    await logIn(elsewhere, second.email, next);
+    await expect(alert(elsewhere)).toHaveText(wrong);
+    await logIn(elsewhere, email, next);
+    await expect(heading(elsewhere, "ホーム")).toBeVisible();
+    expect([mail.to(second.email).length, mail.to(email).length]).toEqual([5, 1]);
+  } finally {
+    for (const page of [host, person, elsewhere]) await page.context().close();
+    await server.stop();
+  }
 });

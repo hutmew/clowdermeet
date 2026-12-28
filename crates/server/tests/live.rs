@@ -554,15 +554,27 @@ async fn is_refused(url: &str, token: &str) -> bool {
     }
 }
 
+/// On the list with this mark, or off it.
 async fn set_invited(server: &Server, host: &InCall, person: &Somebody, co_host: Option<bool>) {
-    let path = format!("/api/rooms/{}/invited/{}", host.room_id, person.id());
-    let _: Meeting = match co_host {
-        Some(co_host) => {
-            let mark = Some(json!({ "co_host": co_host }));
-            server.json(Method::PUT, &path, host, mark).await
+    let (room, email) = (
+        format!("/api/rooms/{}", host.room_id),
+        &person.account.email,
+    );
+    let list = format!("{room}/invited");
+    let meeting: Meeting = server.json(Method::GET, &room, host, None).await;
+    let control = meeting.control.expect("they are the host");
+    let mut invited = control.invited.iter();
+    let row = invited.find(|row| row.email.as_ref() == Some(email));
+    let row = row.map(|row| format!("{list}/{}", row.id));
+    let (method, path, body) = match (co_host, row) {
+        (Some(co_host), None) => {
+            let person = json!({"email": email, "co_host": co_host});
+            (Method::POST, list, Some(person))
         }
-        None => server.json(Method::DELETE, &path, host, None).await,
+        (Some(co_host), Some(row)) => (Method::PUT, row, Some(json!({ "co_host": co_host }))),
+        (None, row) => (Method::DELETE, row.expect("they are on the list"), None),
     };
+    let _: Meeting = server.json(method, &path, host, body).await;
 }
 
 async fn new_link(server: &Server, who: &InCall) {

@@ -183,6 +183,7 @@ impl Removal {
                 .failed
                 .as_ref()
                 .map(|failure| failure.to_string().into()),
+            password: None,
             opened: &self.opened,
         };
         let removing = move |window: &mut Window, cx: &mut gpui_kit::App| {

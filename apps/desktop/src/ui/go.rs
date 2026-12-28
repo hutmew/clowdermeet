@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use clowdermeet_protocol::{Meeting, RecordingAccess, Role, RoomId};
+use clowdermeet_protocol::{Meeting, RecordingAccess, RegistrationLinkToken, Role, RoomId};
 use gpui_kit::SharedString;
 
 use super::assistant::Assistant;
@@ -35,6 +35,19 @@ pub enum Go {
     Accounts,
     /// Ends the login, and leads to the first page.
     LogOut,
+    /// Making an account. This and the next two never leave the place of a page that needs a login, so what somebody wanted
+    /// there comes after it. From a dialog the first two open a window of their own, which begins with nothing filled in.
+    Register {
+        link: Option<RegistrationLinkToken>,
+        /// What stood in the form for logging in.
+        email: String,
+    },
+    /// A new password for whoever has forgotten theirs.
+    Forgot {
+        email: String,
+    },
+    /// From those two back to logging in, and on after their last step. With a login it leads to what was wanted.
+    LogIn,
     /// The page before joining, or straight back into the call if the place there is still good.
     Prejoin(Box<Prefill>),
     /// Into the call. Whoever handles it takes it out.
@@ -50,6 +63,22 @@ impl Go {
 
     pub fn joined(entered: Entered) -> Self {
         Self::Joined(Rc::new(Cell::new(Some(entered))))
+    }
+}
+
+/// What a window begins with.
+pub enum First {
+    /// With a link the page before joining, whoever is logged in, and otherwise the first page.
+    Prefill(Box<Prefill>),
+    /// The page for making an account, and the first page after it.
+    Register,
+    /// The page for a new password, and the first page after it.
+    Forgot,
+}
+
+impl From<Prefill> for First {
+    fn from(prefill: Prefill) -> Self {
+        Self::Prefill(Box::new(prefill))
     }
 }
 

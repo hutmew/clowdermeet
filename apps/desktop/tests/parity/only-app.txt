@@ -12,6 +12,8 @@ GET /web-address
 POST /app-logins/token
 POST /app-logins/password
 PUT /app-logins/password
+POST /app-logins/registration
+POST /app-logins/password-reset
 
 # The app sends no login over a connection that everybody can read. A browser says that at its address.
 このサーバーとの通信は暗号化されていないため、ログインできません。ゲストとして参加できます。

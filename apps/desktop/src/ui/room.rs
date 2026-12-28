@@ -115,7 +115,7 @@ enum Over {
     Removal(Removal),
     Login {
         dialog: Entity<LoginDialog>,
-        _closed: Subscription,
+        _subscriptions: [Subscription; 2],
     },
 }
 
@@ -522,15 +522,19 @@ impl RoomView {
         self.close_dialog(window, cx);
         let place = LoginPlace::InCall(self.access.clone());
         let dialog = cx.new(|cx| LoginDialog::new(place, self.shared.clone(), window, cx));
-        let closed = cx.subscribe(&dialog, |this, _, LoginClosed, cx| {
-            if let Some(Over::Login { .. }) = this.over {
-                this.over = None;
-                cx.notify();
-            }
-        });
+        let subscriptions = [
+            cx.subscribe(&dialog, |this, _, LoginClosed, cx| {
+                if let Some(Over::Login { .. }) = this.over {
+                    this.over = None;
+                    cx.notify();
+                }
+            }),
+            // `AppView` opens a window for it, and the call goes on in this one.
+            cx.subscribe(&dialog, |_, _, go: &Go, cx| cx.emit(go.clone())),
+        ];
         self.over = Some(Over::Login {
             dialog,
-            _closed: closed,
+            _subscriptions: subscriptions,
         });
         cx.notify();
     }

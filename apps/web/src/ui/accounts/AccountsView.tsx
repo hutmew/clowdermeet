@@ -1,76 +1,56 @@
-import { useId, useRef, type FormEvent } from "react";
+import { useRef, type ComponentProps } from "react";
 import type { AccountId, ManagedAccount } from "../../generated/protocol";
-import { accountsText, settingsText } from "../../logic/messages";
+import { accountsText, registeringText } from "../../logic/messages";
 import { useFocusOnMount } from "../hooks";
 import { AccountButton, type AccountMenu } from "../parts/AccountButton";
 import { Avatar } from "../parts/Avatar";
-import { Button, IconButton, SubmitButton } from "../parts/Button";
-import { Dialog } from "../parts/Dialog";
-import { Field, refuseBlank } from "../parts/Field";
+import { IconButton } from "../parts/Button";
 import { HomeLink } from "../parts/HomeLink";
-import { LinkField } from "../parts/LinkField";
 import { Menu, type MenuItem } from "../parts/Menu";
 import { Notice } from "../parts/Notice";
 import { Outside } from "../parts/Outside";
 import { Question } from "../parts/Question";
+import { LinksCard } from "./LinksCard";
+import { RegisteringCard } from "./RegisteringCard";
 
-/** Address and name of an account that is made or changed. */
-export type AccountForm = {
-  email: string;
-  onEmail: (email: string) => void;
-  name: string;
-  onName: (name: string) => void;
+/** What is asked before it is done to somebody. */
+export type Step = "make-admin" | "remove-admin" | "stop";
+
+export type AccountsQuestion = {
   /** On its way. */
   busy: boolean;
-  /** `accountsText.taken`, or from `apiMessage`. */
   problem: string | null;
-  onSend: () => void;
-};
-
-const questions = {
-  stop: { title: "アカウントを停止", confirm: "停止する", text: accountsText.stop },
-  link: { title: "パスワード設定用リンクを発行", confirm: "発行する", text: accountsText.newLink },
-};
-
-/** What takes the login away from somebody, and is only done after a question. */
-export type Loss = keyof typeof questions;
+  onConfirm: () => void;
+  onCancel: () => void;
+} & (
+  | { step: Step; about: ManagedAccount; password: ComponentProps<typeof Question>["password"] }
+  /** Whether everybody may register. */
+  | { step: "anybody" }
+);
 
 type Props = {
   account: AccountMenu;
-  /** Nobody can stop their own account, or make a password link for it. */
+  /** Nobody can stop their own account, or take the role of an administrator from themselves. */
   ownId: AccountId;
-  create: AccountForm;
-  /** The password link that was just made. Nobody can ask for it again. */
-  link: { name: string; url: string; onCopy: () => void } | null;
+  registering: ComponentProps<typeof RegisteringCard>;
+  links: ComponentProps<typeof LinksCard>;
   accounts: ManagedAccount[];
   /** What was done in the list and did not work. */
   problem: string | null;
   /** The account whose actions are open. */
   menu: AccountId | null;
   onMenu: (id: AccountId | null) => void;
-  /** Asks first, by `question`, if there is a password to lose. */
-  onPasswordLink: (account: ManagedAccount) => void;
-  /** Opens `edit`. */
-  onEdit: (account: ManagedAccount) => void;
   /** Asks first, by `question`. */
-  onStop: (account: ManagedAccount) => void;
+  onStep: (step: Step, account: ManagedAccount) => void;
   onResume: (account: ManagedAccount) => void;
-  /** The dialog for changing an account. */
-  edit: (AccountForm & { onCancel: () => void }) | null;
-  question: {
-    about: Loss;
-    name: string;
-    busy: boolean;
-    problem: string | null;
-    onConfirm: () => void;
-    onCancel: () => void;
-  } | null;
+  question: AccountsQuestion | null;
 };
 
-/** Where an administrator makes accounts, and helps those who cannot get in. */
+/** Where administrators say who may register, and see who has. */
 export function AccountsView(props: Props) {
-  const { account, create, link, accounts, problem, edit, question } = props;
+  const { account, registering, links, accounts, problem, question } = props;
   const heading = useFocusOnMount<HTMLHeadingElement>();
+  const { mail } = registering;
   return (
     <Outside beside={<AccountButton {...account} />}>
       <main className="archive">
@@ -80,26 +60,8 @@ export function AccountsView(props: Props) {
           </h1>
           <HomeLink />
         </div>
-        <form className="fields" onSubmit={send(create)}>
-          <h2>アカウントを作成</h2>
-          <Fields {...create} />
-          <SubmitButton busy={create.busy && "作成しています…"}>作成してリンクを発行</SubmitButton>
-        </form>
-        {link && (
-          <div className="fields">
-            <div className="extra">
-              {/* Another link is a new field, which takes the focus again. */}
-              <LinkField
-                key={link.url}
-                label={accountsText.passwordLinkOf(link.name)}
-                url={link.url}
-                onCopy={link.onCopy}
-                autoFocus
-              />
-              <p className="helper">{accountsText.passwordLinkOnce}</p>
-            </div>
-          </div>
-        )}
+        <RegisteringCard {...registering} />
+        <LinksCard {...links} />
         <section className="files" aria-labelledby="accounts">
           <h2 id="accounts">アカウント</h2>
           {problem && <Notice problem>{problem}</Notice>}
@@ -108,90 +70,67 @@ export function AccountsView(props: Props) {
               <Row key={managed.id} managed={managed} {...props} />
             ))}
           </ul>
+          <div className="helper">
+            <p>{accountsText.own}</p>
+            {mail && accounts.some(({ email_proven }) => !email_proven) && <p>{accountsText.unprovenHint}</p>}
+            {!mail && <p>{accountsText.noMail}</p>}
+          </div>
         </section>
       </main>
-      {edit && <EditDialog {...edit} />}
-      {question && <AccountQuestion {...question} />}
+      {question && <AccountsDialog {...question} />}
     </Outside>
   );
 }
 
-const send =
-  ({ busy, onSend }: AccountForm) =>
-  (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!busy && !refuseBlank(event.currentTarget)) onSend();
-  };
-
-function Fields({ email, onEmail, name, onName, problem }: AccountForm) {
-  const hint = useId();
-  return (
-    <>
-      <Field
-        label="メールアドレス"
-        type="email"
-        value={email}
-        onChange={(e) => onEmail(e.target.value)}
-        maxLength={254}
-        required
-      />
-      <div className="extra">
-        <Field label="名前" value={name} onChange={(e) => onName(e.target.value)} aria-describedby={hint} required />
-        <p className="helper" id={hint}>
-          {settingsText.nameIsSeen}
-        </p>
-      </div>
-      {problem && <Notice problem>{problem}</Notice>}
-    </>
-  );
+function AccountsDialog(question: AccountsQuestion) {
+  if (question.step === "anybody") {
+    return (
+      <Question title={registeringText.title} confirm={registeringText.anybodyConfirm} {...question}>
+        <p>{registeringText.anybody}</p>
+      </Question>
+    );
+  }
+  const { step, about, password, ...rest } = question;
+  const { display_name: name, email, is_admin } = about;
+  switch (step) {
+    // The only one that takes the present password of whoever does it.
+    case "make-admin":
+      return (
+        <Question title={accountsText.makeAdmin} confirm={accountsText.makeAdmin} password={password} {...rest}>
+          <p>{accountsText.makeAdminQuestion(name, email)}</p>
+        </Question>
+      );
+    case "remove-admin":
+      return (
+        <Question title={accountsText.removeAdmin} confirm={accountsText.removeAdminConfirm} {...rest}>
+          <p>{accountsText.removeAdminQuestion(name, email)}</p>
+        </Question>
+      );
+    case "stop":
+      return (
+        <Question title="アカウントを停止" confirm="停止する" {...rest}>
+          <p>{(is_admin ? accountsText.stopAdmin : accountsText.stop)(name, email)}</p>
+        </Question>
+      );
+  }
 }
 
-function EditDialog({ onCancel, ...form }: NonNullable<Props["edit"]>) {
-  return (
-    <Dialog title="アカウントを変更" onClose={onCancel}>
-      <form className="parts" onSubmit={send(form)}>
-        <Fields {...form} />
-        <div className="flex">
-          <Button type="submit" className="btn primary wide" aria-disabled={form.busy || undefined}>
-            変更
-          </Button>
-          <Button className="btn wide" onClick={onCancel}>
-            やめる
-          </Button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
+type RowProps = { managed: ManagedAccount } & Pick<Props, "ownId" | "menu" | "onMenu" | "onStep" | "onResume">;
 
-function AccountQuestion({ about, name, ...question }: NonNullable<Props["question"]>) {
-  const { text, ...words } = questions[about];
-  return (
-    <Question {...words} {...question}>
-      <p>{text(name)}</p>
-    </Question>
-  );
-}
-
-type RowProps = { managed: ManagedAccount } & Pick<
-  Props,
-  "ownId" | "menu" | "onMenu" | "onPasswordLink" | "onEdit" | "onStop" | "onResume"
->;
-
-function Row({ managed, ownId, menu, onMenu, ...on }: RowProps) {
-  const { id, display_name: name, email, is_admin, has_password, disabled } = managed;
+function Row({ managed, ownId, menu, onMenu, onStep, onResume }: RowProps) {
+  const { id, display_name: name, email, email_proven, is_admin, has_password, disabled } = managed;
   const button = useRef<HTMLButtonElement>(null);
   const open = menu === id;
-  const label = `${name}さんの操作`;
-  const isOwn = id === ownId;
-  const items: MenuItem[] = [];
-  // Nobody could use a link to a stopped account, and one to the own account would end this login.
-  if (!disabled && !isOwn) {
-    items.push({ icon: "link", label: questions.link.title, onSelect: () => on.onPasswordLink(managed) });
-  }
-  items.push({ icon: "settings", label: "変更", onSelect: () => on.onEdit(managed) });
-  if (disabled) items.push({ icon: "check", label: "再開する", onSelect: () => on.onResume(managed) });
-  else if (!isOwn) items.push({ icon: "close", label: "停止する", onSelect: () => on.onStop(managed) });
+  // Two people can have the same name, so the address is in it too.
+  const label = accountsText.actions(name, email);
+  const items: MenuItem[] = [
+    is_admin
+      ? { icon: "users", label: accountsText.removeAdmin, onSelect: () => onStep("remove-admin", managed) }
+      : { icon: "users", label: accountsText.makeAdmin, onSelect: () => onStep("make-admin", managed) },
+    disabled
+      ? { icon: "check", label: "再開する", onSelect: () => onResume(managed) }
+      : { icon: "close", label: "停止する", onSelect: () => onStep("stop", managed) },
+  ];
   return (
     <li className="file">
       <Avatar name={name} />
@@ -202,19 +141,22 @@ function Row({ managed, ownId, menu, onMenu, ...on }: RowProps) {
           </span>
           {is_admin && <span className="tag">管理者</span>}
           {!has_password && <span className="tag">パスワード未設定</span>}
+          {!email_proven && <span className="tag">{accountsText.unproven}</span>}
           {disabled && <span className="tag">停止中</span>}
         </div>
         <small className="address">{email}</small>
       </div>
-      <IconButton
-        ref={button}
-        icon="more"
-        label={label}
-        className="ico sm"
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => onMenu(open ? null : id)}
-      />
+      {id !== ownId && (
+        <IconButton
+          ref={button}
+          icon="more"
+          label={label}
+          className="ico sm"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={() => onMenu(open ? null : id)}
+        />
+      )}
       {open && <Menu anchor={button} label={label} items={items} onClose={() => onMenu(null)} />}
     </li>
   );

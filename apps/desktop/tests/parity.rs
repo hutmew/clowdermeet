@@ -229,6 +229,18 @@ fn every_sentence_that_could_be_mistaken_has_its_pair() {
     assert_nothing("a function in ui/words has to say this", in_views);
 }
 
+/// One in `ui/words` alone would count as said, although nobody can read it.
+#[test]
+fn every_sentence_of_the_app_is_on_a_screen() {
+    let (words, screens): (Vec<_>, Vec<_>) = APP
+        .files
+        .keys()
+        .map(String::as_str)
+        .partition(|path| module_of_words(path).is_some());
+    let (words, screens) = (said(&APP, &words, &[]), said(&APP, &screens, &[]));
+    assert_nothing("no screen shows", only_in(&words, &screens).map(with_files));
+}
+
 #[test]
 fn whatever_the_web_client_calls_the_app_calls_too() {
     let (web, app, known) = (routes::of_the_web(), routes::of_the_app(), list("only-web"));

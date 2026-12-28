@@ -8,6 +8,7 @@ import { API_PORT } from "./ports";
 const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 const alert = (page: Page) => page.getByRole("alert");
+const link = (page: Page, name: string) => page.getByRole("link", { name, exact: true });
 const account = (page: Page, name: string) => button(page, `アカウント：${name}`);
 
 async function logOut(page: Page, name: string) {
@@ -65,7 +66,7 @@ test("what is wrong with a login is said, and how long to wait", async ({ person
   await expect(password).toHaveValue("wrong 4");
   await fillLogin(page, "A");
   const wait =
-    "ログインの試行が続いたため、今は受け付けていません。1分ほど待ってからお試しください。続くときは管理者に連絡してください。";
+    "ログインの試行が続いたため、今は受け付けていません。1分ほど待ってからお試しください。続くときは、サーバーの管理者に連絡してください。";
   await expect(alert(page)).toHaveText(wait);
   mock.putForward(61_000);
   await button(page, "ログイン").click();
@@ -192,6 +193,66 @@ test("the desktop app gets a login only after somebody has allowed it", async ({
   } finally {
     app.close();
   }
+});
+
+test("whoever has no account yet makes one on the way from the desktop app, and lets it in with that", async ({ person, mock }) => {
+  mock.registering.who = "anybody";
+  const app = await waitLikeTheApp();
+  try {
+    const page = await person();
+    await page.goto(app.address);
+    await link(page, "アカウントを作る").click();
+    await expect(heading(page, "アカウントを作る")).toBeVisible();
+    // What the app has asked for is not in the address here.
+    expect(new URL(page.url()).href).toBe(new URL("/register", page.url()).href);
+    await page.getByLabel("メールアドレス").fill("g@example.com");
+    await button(page, "確認コードを送る").click();
+    await page.getByLabel("確認コード").fill(mock.registering.codeFor("g@example.com"));
+    await button(page, "次へ").click();
+    await page.getByLabel("名前", { exact: true }).fill("参加者G");
+    await page.getByLabel("パスワード", { exact: true }).fill("seven quiet lanterns G");
+    await button(page, "登録してログイン").click();
+    await expect(page.getByText("この Mac の clowdermeet アプリに、参加者Gさんとしてログイン")).toBeVisible();
+    expect(new URL(page.url()).pathname + new URL(page.url()).hash).toBe(app.address);
+    expect(app.codes).toEqual([]);
+    await button(page, "許可する").click();
+    await expect.poll(() => app.codes.length).toBe(1);
+  } finally {
+    app.close();
+  }
+});
+
+test("the form leads to a new account and to a new password, unless this server takes nobody", async ({ person, mock }) => {
+  const page = await person();
+  const forgotten = link(page, "パスワードを忘れた方はこちら");
+  const register = link(page, "アカウントを作る");
+  const closed = page.getByText("このサーバーでは、新しい登録を受け付けていません。");
+  await page.goto("/new");
+  await expect(forgotten).toHaveAttribute("href", "/forgot");
+  await expect(register).toHaveAttribute("href", "/register");
+  await expect(closed).toHaveCount(0);
+
+  // A new tab begins there without what is on this page.
+  await page.getByLabel("メールアドレス").fill(emailOf("B"));
+  const opened = page.context().waitForEvent("page");
+  await forgotten.click({ modifiers: ["ControlOrMeta"] });
+  const tab = await opened;
+  await expect(heading(tab, "パスワードの再設定")).toBeVisible();
+  await expect(tab.getByLabel("メールアドレス")).toHaveValue("");
+  await expect(heading(page, "ログイン")).toBeVisible();
+
+  mock.registering.who = "nobody";
+  await page.reload();
+  await expect(closed).toBeVisible();
+  await expect(register).toHaveCount(0);
+  await expect(forgotten).toBeVisible();
+  // Not known yet, or not to be found out: whoever presses it is told there.
+  await page.route("**/api/login", (route) => (route.request().method() === "GET" ? route.abort() : route.continue()));
+  await page.reload();
+  await expect(register).toBeVisible();
+  await expect(closed).toHaveCount(0);
+  await fillLogin(page, "B");
+  await expect(heading(page, "ミーティングを作成")).toBeVisible();
 });
 
 test("an address that the app has not made asks nothing", async ({ person }) => {

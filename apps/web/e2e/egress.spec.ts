@@ -24,9 +24,10 @@ function longestStandstill(page: Page, ms: number): Promise<number> {
 }
 
 const relay = new Relay();
+const secondRelay = new Relay();
 const brokenWay = new Relay();
 const longWay = new Relay({ delayMs: 150, loseOneIn: 50 });
-test.afterAll(() => [relay, brokenWay, longWay].forEach((each) => each.close()));
+test.afterAll(() => [relay, secondRelay, brokenWay, longWay].forEach((each) => each.close()));
 /** infra/compose.yaml gives the media this port. */
 const mediaPort = Number(new URL(LIVEKIT_URL).port) + 2;
 
@@ -84,6 +85,42 @@ test("a camera goes on soon after pictures were lost for good", async ({ person,
   // Chromium alone takes 3 s.
   expect(standstill).toBeLessThan(600);
   expect(await height()).toBe(720);
+});
+
+test("a camera that has needed a whole picture already goes on as soon when pictures are lost after that", async ({ person, mock }) => {
+  const [host, recorder] = [await person("A"), await person()];
+  const link = await createRoom(host);
+  await join(host, link, "司会", true);
+  await secondRelay.takeOver(recorder, mediaPort);
+  const counts = await count(recorder);
+  await recorder.addInitScript(() => {
+    const { requestVideoFrameCallback } = HTMLVideoElement.prototype;
+    HTMLVideoElement.prototype.requestVideoFrameCallback = function (callback) {
+      const show: VideoFrameRequestCallback = (now, picture) => {
+        if ("holdBack" in window) requestVideoFrameCallback.call(this, show);
+        else callback(now, picture);
+      };
+      return requestVideoFrameCallback.call(this, show);
+    };
+  });
+  await open(recorder, mock.lastRoomId);
+  expect(await longestStandstill(recorder, 2000)).toBeLessThan(500);
+  const before = await counts();
+  // As at the start of many tracks: pictures come and are not shown, but not for so long that it begins anew. A real
+  // loss would make the media server send small and few pictures for the next seconds.
+  await recorder.evaluate(async () => {
+    Object.assign(window, { holdBack: true });
+    await new Promise((over) => setTimeout(over, 500));
+    delete (window as { holdBack?: true }).holdBack;
+  });
+  await recorder.waitForTimeout(1000);
+  expect(await counts()).toEqual({ requests: before.requests + 1, tracks: before.tracks });
+
+  secondRelay.losePictures(4);
+  const standstill = await longestStandstill(recorder, 1500);
+  expect(standstill).toBeGreaterThan(200);
+  expect(standstill).toBeLessThan(600);
+  expect(await counts()).toEqual({ requests: before.requests + 2, tracks: before.tracks });
 });
 
 test("a camera whose pictures are held back is asked for again", async ({ person, mock }) => {
@@ -214,6 +251,6 @@ test("a camera that is far away is seldom asked for a whole picture", async ({ p
   // It often waits for a packet that has to be sent again.
   expect(await longestStandstill(recorder, 25_000)).toBeGreaterThan(300);
   const after = await counts();
-  // A subscription that was made again begins with a new track, which may need a request of its own.
-  expect(after.requests - before.requests).toBeLessThanOrEqual(1 + after.tracks - before.tracks);
+  // Twice at most in this time. A subscription that was made again begins with a new track, which counts anew.
+  expect(after.requests - before.requests).toBeLessThanOrEqual(2 * (1 + after.tracks - before.tracks));
 });

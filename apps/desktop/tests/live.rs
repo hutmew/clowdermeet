@@ -20,7 +20,7 @@ use clowdermeet_desktop::call::{
 use clowdermeet_desktop::permission::Permission;
 use clowdermeet_desktop::ui::shared::GOODBYE;
 use clowdermeet_protocol::{
-    AudioTrack, InviteToken, InvitedAccount, JoinResponse, LivekitToken, ParticipantId,
+    AudioTrack, InviteToken, InvitedAddress, JoinResponse, LivekitToken, ParticipantId,
     RecordingManifest, RecordingMode, RecordingState, Role, RoomId, UnixMillis,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy, copy_bidirectional};
@@ -66,18 +66,22 @@ struct Client {
 
 impl Client {
     fn new() -> Self {
+        Self::of(&server())
+    }
+
+    fn of(server: &str) -> Self {
         let runtime = Runtime::new().unwrap();
-        let api = Api::new(server().parse().unwrap()).unwrap();
+        let api = Api::new(server.parse().unwrap()).unwrap();
         let backend = Online::new(runtime.handle().clone(), api, SYNTHETIC);
         Self { runtime, backend }
     }
 
     /// With an account that nobody has used before.
-    async fn log_in(&self, co_host: bool) -> InvitedAccount {
+    async fn log_in(&self, co_host: bool) -> InvitedAddress {
         let login = log_in().await;
         let account = self.backend.resume_login(login.login_token).await;
-        InvitedAccount {
-            account_id: account.unwrap().id,
+        InvitedAddress {
+            email: account.unwrap().email,
             co_host,
         }
     }
@@ -87,7 +91,7 @@ impl Client {
         self.host_with(Vec::new()).await
     }
 
-    async fn host_with(&self, invited: Vec<InvitedAccount>) -> InviteToken {
+    async fn host_with(&self, invited: Vec<InvitedAddress>) -> InviteToken {
         let login = log_in().await.login_token;
         self.backend.resume_login(login.clone()).await.unwrap();
         let meeting = create_meeting(&login, invited).await;

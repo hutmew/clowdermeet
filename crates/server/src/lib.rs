@@ -8,6 +8,9 @@
 //! - `http::require` tells `media` what somebody may do, and `store::Store` what the host has set.
 //! - `http` has what the routes of all parts need.
 //!
+//! `registering`, `mail` and `limits` are how people make an account and prove an address on their own: the routes, the
+//! mails with the codes, and how often somebody may have one.
+//!
 //! What somebody may do in a meeting follows from their login alone, and a room session gives the rights of a
 //! guest at most. The database answers this for every request (`Store::standing`), so a change counts at once.
 //! `roles` brings the media room after it.
@@ -16,13 +19,17 @@ mod accounts;
 mod api;
 mod entry;
 mod http;
+pub mod limits;
+pub mod mail;
 pub mod media;
 mod passwords;
+mod registering;
 mod roles;
 mod store;
 mod web;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,10 +41,14 @@ use tokio::sync::{Notify, oneshot};
 use tracing::warn;
 use url::{Host, Url};
 
+pub use accounts::{admin_link, password_link, set_address};
 pub use media::{Control, Timing};
 pub use passwords::Place;
 pub use store::{AccountRefusal, Device, Entered, OpenError, PasswordRefusal, Store};
 
+use limits::{Limits, TrustedProxies};
+use mail::texts::Texts;
+use mail::{MailSettings, Mailer, Post};
 use media::backends::{AudioRecorder, MediaServer, VideoRecorder};
 use passwords::Passwords;
 
@@ -57,8 +68,13 @@ pub async fn serve(
 ) -> sqlx::Result<()> {
     // Before anybody can start a new recording in a room whose last one is not over.
     app.control.recover().await?;
+    if let Some(post) = &app.post {
+        post.begin();
+    }
     let (close, closed) = oneshot::channel::<()>();
-    let serving = axum::serve(listener, api::router(app.clone())).with_graceful_shutdown(async {
+    // With the address of whoever has connected, see `limits::Origin`.
+    let router = api::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let serving = axum::serve(listener, router).with_graceful_shutdown(async {
         let _ = closed.await;
     });
     let serving = tokio::spawn(serving.into_future());
@@ -117,13 +133,17 @@ fn is_this_computer(url: &Url) -> bool {
     }
 }
 
-/// The page on which the administrator with this address sets a password. Makes the account if there is none,
-/// and shuts everybody out of it who is in.
-pub async fn admin_link(store: &Store, web_origin: &str, typed: &str) -> anyhow::Result<String> {
-    let email = accounts::address(typed).context("this is no mail address")?;
-    let name = email.split('@').next().unwrap_or_default();
-    let token = store.admin_link(&email, name).await?;
-    Ok(accounts::password_link_url(web_origin, &token))
+/// The value of `TRUSTED_PROXIES` for a server that people reach at `web_origin`. This server speaks only http, so with
+/// https there is a proxy in front of it for certain. Refuses to go on if nobody has said which: all people would
+/// count as one then, and a single stranger could keep everybody from registering.
+pub fn trusted_proxies(web_origin: &str, text: &str) -> anyhow::Result<TrustedProxies> {
+    let proxies = TrustedProxies::read(text).context("TRUSTED_PROXIES does not work")?;
+    ensure!(
+        !proxies.is_empty() || !web_origin.starts_with("https://"),
+        "TRUSTED_PROXIES is not set. WEB_ORIGIN begins with https, so a proxy stands in front of this server, and the \
+         server has to know its address. For a proxy on the same machine: TRUSTED_PROXIES=127.0.0.1"
+    );
+    Ok(proxies)
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +159,11 @@ pub struct Config {
     pub login_ttl: Duration,
     /// How long a room session lasts from coming in. Nothing renews it.
     pub session_ttl: Duration,
+    /// None: this server sends no mail.
+    pub mail: Option<MailSettings>,
+    pub trusted_proxies: TrustedProxies,
+    /// One line for people who need help. Everybody who opens the server can read it.
+    pub contact: Option<String>,
     pub timing: Timing,
 }
 
@@ -154,6 +179,10 @@ pub struct App {
     config: Config,
     media: Arc<dyn MediaServer>,
     store: Store,
+    /// None on a server without mail.
+    post: Option<Post>,
+    pub texts: Texts,
+    limits: Limits,
     app_codes: accounts::AppCodes,
     /// Told whenever somebody's role may be another one, or their right to be in a call may have ended.
     roles_changed: Notify,
@@ -162,17 +191,22 @@ pub struct App {
 }
 
 impl App {
+    /// `mailer` is what `Config::mail` describes, and there if that is.
     pub fn new(
         config: Config,
         store: Store,
         media: Arc<dyn MediaServer>,
         audio: Arc<dyn AudioRecorder>,
         video: Arc<dyn VideoRecorder>,
+        mailer: Option<Arc<dyn Mailer>>,
     ) -> Arc<Self> {
         let control = Control::new(&config, media.clone(), audio, video, store.clone());
         Arc::new(Self {
             control,
             passwords: Passwords::new(config.timing.password_patience),
+            limits: Limits::new(mailer.is_some()),
+            post: mailer.map(|mailer| Post::new(mailer, config.timing.mail)),
+            texts: Texts::new(&config.web_origin, config.contact.as_deref()),
             config,
             media,
             store,
@@ -180,6 +214,11 @@ impl App {
             roles_changed: Notify::new(),
             inside: Mutex::default(),
         })
+    }
+
+    /// Whether people can prove an address on this server.
+    fn has_mail(&self) -> bool {
+        self.post.is_some()
     }
 }
 
@@ -213,6 +252,24 @@ mod tests {
             "https://user:secret@meet.example.com",
         ] {
             assert!(web_origin(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn with_https_the_proxy_has_to_be_named() {
+        for origin in ["http://localhost:5183", "https://meet.example.com"] {
+            assert!(!trusted_proxies(origin, "127.0.0.1").unwrap().is_empty());
+            let wrong = trusted_proxies(origin, "proxy").unwrap_err().to_string();
+            assert!(wrong.contains("TRUSTED_PROXIES"), "{wrong}");
+        }
+        assert!(
+            trusted_proxies("http://localhost:5183", "")
+                .unwrap()
+                .is_empty()
+        );
+        for text in ["", " ", ","] {
+            let refusal = trusted_proxies("https://meet.example.com", text).unwrap_err();
+            assert!(refusal.to_string().contains("TRUSTED_PROXIES=127.0.0.1"));
         }
     }
 

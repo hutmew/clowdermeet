@@ -12,6 +12,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import type {
+  Account,
   AccountList,
   LoginList,
   Meeting,
@@ -19,9 +20,13 @@ import type {
   RecordingFileKind,
   RecordingList,
   RecordingSummary,
+  RegisteringSettings,
+  RegistrationLinkList,
+  WhoMayRegister,
 } from "../apps/web/src/generated/protocol.ts";
 import { round, say, videoIsRight } from "./lib/finished.ts";
 import { Line } from "./lib/line.ts";
+import { codeIn } from "./lib/mail.ts";
 import { allAreTold, allSee, createMeeting, Files, inviteOf, loudest, notices, recordings } from "./lib/meeting.ts";
 import { DesktopPerson, desktopHertz, newLogin, WebPerson } from "./lib/people.ts";
 import { roleNames } from "./lib/reading.ts";
@@ -31,8 +36,12 @@ const stack = new Stack("parity", 18280);
 after(() => stack.stop());
 
 const login = newLogin("sanka-a");
+/** 参加者A changes it later. */
+const firstEmail = login.email;
 const loginOfB = newLogin("sanka-b");
 const loginOfC = newLogin("sanka-c");
+const loginOfD = newLogin("sanka-d");
+const loginOfE = newLogin("sanka-e");
 const loginOfF = newLogin("sanka-f");
 
 /** 参加者A, who manages the accounts and is the host. */
@@ -40,9 +49,9 @@ let app: DesktopPerson;
 let line: Line;
 /** The browser of the same person, in no call. */
 let own: WebPerson;
-/** 参加者B, whose account the app makes. The co-host. */
+/** 参加者B, who registers with a link that the app has made. The co-host. */
 let coHost: WebPerson;
-/** 参加者C, who has an account and is invited. */
+/** 参加者C, who has registered in the app and is invited. */
 let invited: WebPerson;
 /** 参加者D. */
 let guest: WebPerson;
@@ -55,9 +64,6 @@ let openLink: string;
 /** The meeting of all that comes after it is made: its id and its link. */
 let room: string;
 let link: string;
-/** The accounts of the co-host and of whoever is invited. */
-let idOfB: string;
-let idOfC: string;
 /** The first recording, with everybody in it. */
 let recording: RecordingSummary;
 
@@ -78,12 +84,19 @@ async function accountOf(name: string) {
 }
 
 /** What can be done with the account of somebody, from the button in its line. */
-async function manage(name: string, what: "password-link" | "edit" | "stop" | "resume") {
+async function manage(name: string, what: "make-administrator" | "take-role-away" | "stop" | "resume") {
   await app.press(`more-${(await accountOf(name)).id}`);
   await app.press(what);
 }
 
 const meeting = () => ask<Meeting>(`rooms/${room}`);
+
+/** What the list of the invited calls somebody, once the meeting is made. */
+async function entryOf({ email }: { email: string }): Promise<string> {
+  const entry = (await meeting()).control!.invited.find((one) => one.email === email);
+  assert.ok(entry, `${email} is on the list`);
+  return entry.id;
+}
 
 /** In the meeting, as their dashboard has it. Undefined if it has none. */
 const roleOf = async (person: WebPerson) =>
@@ -119,6 +132,18 @@ async function opens(id: string): Promise<string> {
 async function goHome() {
   await app.press("brand");
   await app.waitFor("home-page");
+}
+
+/** All accounts, as they are now. */
+async function openAccounts() {
+  await goHome();
+  await app.chooseInAccount("accounts");
+  await app.waitFor("account-list");
+}
+
+async function logOut() {
+  await app.chooseInAccount("logout");
+  await app.waitFor("login-page");
 }
 
 /** The own settings, as they are now. */
@@ -168,7 +193,7 @@ describe("logging in", () => {
   before(async () => {
     await stack.start();
     own = await WebPerson.open(stack, "参加者A", { hertz: 600, colour: "red" });
-    await own.setPassword(await stack.account(login.email), login);
+    await own.setPassword(await stack.command("admin-link", login.email), login);
     await own.nameAccount();
     openLink = await createMeeting(own, { title: "だれでも", guestEntry: "許可" });
     line = await Line.lay(stack);
@@ -252,49 +277,85 @@ describe("logging in", () => {
 });
 
 describe("the accounts of others", () => {
+  /** With the link that the app has made last. */
+  let made = "";
+
+  async function makeLink(): Promise<string> {
+    await app.press("make-link");
+    const before = made;
+    return until("the new link", async () => (made = await app.copy("copy-link")) !== before && made);
+  }
+
   before(async () => {
     await app.logInWith(login);
     await app.waitFor("home-page");
-    await app.chooseInAccount("accounts");
-    await app.waitFor("account-list");
+    await openAccounts();
     coHost = await WebPerson.open(stack, "参加者B", { hertz: 1000, colour: "blue" });
   });
 
-  it("makes an account, whose owner sets the password with the link", async () => {
-    await app.fill("new-email", loginOfB.email);
-    await app.fill("new-name", "参加者F");
-    await app.press("create-account");
-    await app.waitForWords("account-link", "参加者Fさんのパスワード設定用リンク");
-    await coHost.setPassword(await app.copy("copy-link"), loginOfB);
-    assert.equal((await accountOf("参加者F")).has_password, true);
-  });
-
-  it("changes the name in it, which its owner sees", async () => {
-    await manage("参加者F", "edit");
-    await app.fill("edit-name", "参加者B");
-    await app.press("edit-save");
-    await app.waitUntilGone("edit-dialog");
-    await coHost.page.goto("/settings");
-    await until("the new name", async () => (await coHost.page.getByLabel("名前", { exact: true }).inputValue()) === "参加者B");
-  });
-
-  it("makes a new link after a question, and the old password ends", async () => {
-    const before = await app.copy("copy-link");
-    await manage("参加者B", "password-link");
-    assert.equal(await isLoggedIn(coHost), true, "nothing ends before the question is answered");
+  it("changes who may register, and the web client knows it at once", async () => {
+    const { page } = coHost;
+    const settings = () => ask<RegisteringSettings>("registering");
+    const counts = async (who: WhoMayRegister, title: string, fieldsForLinks: number) => {
+      await until("the server to know", async () => (await settings()).who === who);
+      await page.goto("/register");
+      await page.getByRole("heading", { name: title }).waitFor();
+      assert.equal(await page.getByLabel("登録用リンク", { exact: true }).count(), fieldsForLinks, who);
+    };
+    const open = "アカウントを作る";
+    await app.press("who-nobody");
+    await counts("nobody", "新しい登録は受け付けていません", 0);
+    await app.press("who-domains");
+    await app.fill("domains", "example.org sales.example.org");
+    await app.press("save-domains");
+    await counts("domains", open, 0);
+    await app.press("who-anybody");
+    await app.waitFor("anybody-question");
+    assert.equal((await settings()).who, "domains", "nothing changes before the question is answered");
     await app.press("account-confirm");
-    await app.waitForWords("account-link", "参加者Bさんのパスワード設定用リンク");
-    const link = await app.copy("copy-link");
-    assert.notEqual(link, before);
-    assert.equal(await isLoggedIn(coHost), false);
-    const answer = await coHost.page.request.post("/api/login", { data: loginOfB, headers: { origin: stack.origin } });
-    assert.equal((await answer.json()).code, "login_failed");
-    Object.assign(loginOfB, { password: newLogin("sanka-b").password });
-    await coHost.setPassword(link, loginOfB);
+    await counts("anybody", open, 0);
+    await app.press("who-link");
+    await counts("link", open, 1);
+    assert.deepEqual((await settings()).domains, ["example.org", "sales.example.org"], "they are kept");
+  });
+
+  it("makes a link, with which somebody registers in the web client", async () => {
+    await coHost.register(await makeLink(), loginOfB);
+    const { is_admin, email_proven } = await accountOf("参加者B");
+    assert.deepEqual([is_admin, email_proven], [false, true]);
+  });
+
+  it("takes a link back, and it does not work any more", async () => {
+    await app.press("uses-10");
+    const link = await makeLink();
+    const { links } = await ask<RegistrationLinkList>("registration-links");
+    const { id } = links.find(({ max_uses }) => max_uses === 10)!;
+    await app.press(`end-link-${id}`);
+    await app.waitUntilGone(`link-${id}`);
+    await coHost.page.goto(link);
+    await coHost.page.getByRole("heading", { name: "この登録用リンクは使えません" }).waitFor();
+  });
+
+  it("makes somebody an administrator with the own password, and takes the role away again", async () => {
+    const mayManage = async () => (await coHost.page.request.get("/api/accounts")).ok();
+    await openAccounts();
+    await manage("参加者B", "make-administrator");
+    await app.fill("現在のパスワード", loginOfB.password);
+    await app.press("account-confirm");
+    await app.waitForWords("dialog-problem", "現在のパスワードが違います。");
+    assert.equal(await mayManage(), false);
+    await app.fill("現在のパスワード", login.password);
+    await app.press("account-confirm");
+    await app.waitUntilGone("make-administrator-question");
+    assert.equal(await mayManage(), true);
+    await manage("参加者B", "take-role-away");
+    await app.press("account-confirm");
+    await app.waitUntilGone("take-role-away-question");
+    assert.equal(await mayManage(), false);
   });
 
   it("stops an account, and its owner is a guest at once", async () => {
-    await coHost.join(await createMeeting(own, { title: "停止", invited: ["参加者B"] }));
+    await coHost.join(await createMeeting(own, { title: "停止", invited: [loginOfB.email] }));
     assert.deepEqual(await coHost.people(), { 参加者B: roleNames.invited });
     await manage("参加者B", "stop");
     await app.press("account-confirm");
@@ -304,10 +365,17 @@ describe("the accounts of others", () => {
     await coHost.leave();
   });
 
-  it("lets them in again", async () => {
+  it("lets them in again, with another password, for which they have a mail", async () => {
     await manage("参加者B", "resume");
-    await until("the account to go on", async () => !(await accountOf("参加者B")).disabled);
-    await coHost.logIn(loginOfB);
+    await app.waitForWords(
+      "toast",
+      "再開しました。本人が「パスワードを忘れた方はこちら」から、新しいパスワードを決められます。",
+    );
+    const answer = await coHost.page.request.post("/api/login", { data: loginOfB, headers: { origin: stack.origin } });
+    assert.equal((await answer.json()).code, "login_failed", "the old one stays without effect");
+    Object.assign(loginOfB, { password: newLogin("sanka-b").password });
+    await coHost.resetPassword(loginOfB);
+    assert.equal(await isLoggedIn(coHost), true);
   });
 });
 
@@ -326,6 +394,32 @@ describe("the own account", () => {
       await own.page.getByRole("button", { name: `アカウント：${name}` }).waitFor();
       await app.waitUntilGone("toast");
     }
+  });
+
+  it("proves the address with the code from a mail", async () => {
+    assert.equal((await ask<Account>("account")).email_proven, false);
+    await app.waitForWords("own-email", `${login.email} 未確認`);
+    await app.prove(login.email, "prove-email");
+    await app.waitForWords("toast", "メールアドレスを確認しました。");
+    await app.waitForWords("own-email", login.email);
+    assert.equal((await ask<Account>("account")).email_proven, true);
+  });
+
+  it("changes the address with the password and a code, and a mail to the old one says so", async () => {
+    const { email } = newLogin("sanka-a.new");
+    const mailsToTheOldOne = stack.mail.to(login.email).length;
+    await app.press("change-email");
+    await app.fill("new-email", email);
+    // The page below has a field for the present password too.
+    await app.key("tab");
+    await app.type(login.password);
+    await app.prove(email, "email-send");
+    await app.waitForWords("toast", "メールアドレスを変更しました。");
+    await app.waitForWords("own-email", email);
+    const { subject } = await stack.mail.wait(login.email, mailsToTheOldOne + 1);
+    assert.match(subject, /メールアドレスが変更されました$/);
+    assert.deepEqual(await ask<Account>("account").then(({ email, email_proven }) => [email, email_proven]), [email, true]);
+    Object.assign(login, { email });
   });
 
   it("changes the password: the browser is logged out, and the app stays", async () => {
@@ -378,23 +472,74 @@ describe("the own account", () => {
   });
 });
 
-describe("the dashboard and a meeting", () => {
-  before(async () => {
+describe("whoever has no login yet, or no password any more", () => {
+  it("registers with a link, and only the code of the last mail counts", async () => {
+    const link = await own.makeRegistrationLink();
+    await logOut();
+    await app.startRegistering(link, loginOfC.email);
+    const first = codeIn(await stack.mail.wait(loginOfC.email, 1));
+    assert.equal((await app.waitFor("code-again")).disabled, true, "the mail may still be on its way");
+    await until("a minute to be over", async () => !(await app.find("code-again"))!.disabled, 70);
+    await app.press("code-again");
+    await app.waitForWords("code-sent-again", "もう一度送りました。前の確認コードは使えません。");
+    const second = codeIn(await stack.mail.wait(loginOfC.email, 2));
+    // Once in a hundred million times they are the same.
+    if (first !== second) {
+      await app.fill("code", first);
+      await app.press("code-next");
+      await app.waitForWords(
+        "code-problem",
+        "確認コードが違います。何度か送ったときは、最後に届いたメールのコードを入力してください。",
+      );
+    }
+    await app.fill("code", second);
+    await app.press("code-next");
+    await app.finishRegistering("参加者C", loginOfC);
+    await app.waitFor("home-page");
+    assert.equal(await app.label("account"), "アカウント：参加者C");
     invited = await WebPerson.open(stack, "参加者C", { hertz: 1200, colour: "green" });
-    await invited.setPassword(await own.makeAccount("参加者C", loginOfC), loginOfC);
-    [idOfB, idOfC] = [(await accountOf("参加者B")).id, (await accountOf("参加者C")).id];
+    await invited.logIn(loginOfC);
   });
 
+  it("was invited before it registered, and the meeting is there at once", async () => {
+    await createMeeting(own, { title: "招待が先", invited: [loginOfF.email] });
+    const link = await own.makeRegistrationLink();
+    await logOut();
+    await app.startRegistering(link, loginOfF.email);
+    await app.fill("code", codeIn(await stack.mail.wait(loginOfF.email, 1)));
+    await app.press("code-next");
+    await app.finishRegistering("参加者F", loginOfF);
+    await app.waitFor("home-page");
+    const [invitation, ...others] = (await ask<MeetingList>("rooms")).meetings.filter(({ title }) => title === "招待が先");
+    assert.equal(others.length, 0);
+    const line = await app.label(`meeting-${invitation!.room_id}`);
+    assert.ok(line?.startsWith(`招待が先　ホスト：参加者A・${roleNames.invited}・`), line ?? "not in the list");
+  });
+
+  it("gets another password with a code, and the browser is logged out", async () => {
+    await logOut();
+    Object.assign(login, { password: newLogin("sanka-a").password });
+    await app.resetPassword(login);
+    await app.waitFor("home-page");
+    assert.equal(await app.label("account"), "アカウント：参加者A");
+    assert.equal(await isLoggedIn(own), false);
+    await own.logIn(login);
+  });
+});
+
+describe("the dashboard and a meeting", () => {
   it("makes a meeting with a co-host and somebody who is invited", async () => {
     await app.press("new-meeting");
     await app.waitFor("meeting-title");
     await app.type("機能の確認");
-    for (const id of [idOfB, idOfC]) {
-      await app.press("add-person");
-      await app.press(`add-${id}`);
-      await app.waitFor(`invited-${id}`);
-    }
-    await app.press(`co-host-${idOfB}`);
+    // One of them was invited before, to the meeting that the browser has made.
+    await app.press("add-person");
+    await app.press(`add-${loginOfB.email}`);
+    await app.waitFor(`invited-${loginOfB.email}`);
+    await app.press(`co-host-${loginOfB.email}`);
+    await app.fill("invite-email", loginOfC.email);
+    await app.press("invite-add");
+    await app.waitFor(`invited-${loginOfC.email}`);
     await app.press("create");
     await app.waitFor("meeting-page");
     const [newest] = (await ask<MeetingList>("rooms")).meetings;
@@ -425,14 +570,15 @@ describe("the dashboard and a meeting", () => {
   });
 
   it("takes somebody off the list and puts them on it again", async () => {
-    await app.press(`uninvite-${idOfC}`);
+    await app.press(`uninvite-${await entryOf(loginOfC)}`);
     await until("the meeting to be gone for them", async () => (await roleOf(invited)) === undefined);
     await app.press("add-person");
-    await app.press(`add-${idOfC}`);
+    await app.press(`add-${loginOfC.email}`);
     await until("the meeting to be back", async () => (await roleOf(invited)) === "invited");
-    await app.press(`co-host-${idOfC}`);
+    const mark = `co-host-${await entryOf(loginOfC)}`;
+    await app.press(mark);
     await until("them to be a co-host", async () => (await roleOf(invited)) === "co_host");
-    await app.press(`co-host-${idOfC}`);
+    await app.press(mark);
     await until("them to be none any more", async () => (await roleOf(invited)) === "invited");
   });
 
@@ -865,7 +1011,7 @@ describe("the app as somebody who is invited, and then as a co-host", () => {
 
   before(async () => {
     stranger = await WebPerson.open(stack, "参加者F", { hertz: 740, colour: "red" });
-    await stranger.setPassword(await own.makeAccount("参加者F", loginOfF), loginOfF);
+    await stranger.logIn(loginOfF);
   });
 
   it("logs in at the closed door, first with an account that has no place there", async () => {
@@ -896,7 +1042,8 @@ describe("the app as somebody who is invited, and then as a co-host", () => {
   });
 
   it("becomes a co-host, and answers everybody who asks at once", async () => {
-    await changeSettings(app, () => app.press(`co-host-${idOfC}`));
+    const mark = `co-host-${await entryOf(loginOfC)}`;
+    await changeSettings(app, () => app.press(mark));
     await guestApp.waitForWords("own-role", roleNames.co_host);
     await chooseEntry(app, "ask");
     const bothAsk = async () => {
@@ -1053,7 +1200,58 @@ describe("the next day", () => {
   });
 });
 
+describe("a server that sends no mail", () => {
+  before(async () => {
+    await stack.withoutMail();
+    await goHome();
+  });
+
+  it("needs no code of somebody who registers with a link, in the app and in the web client", async () => {
+    const [first, second] = [await own.makeRegistrationLink(), await own.makeRegistrationLink()];
+    await logOut();
+    await app.startRegistering(first, loginOfE.email);
+    await app.finishRegistering("参加者E", loginOfE);
+    await app.waitFor("home-page");
+    await guest.register(second, loginOfD);
+    for (const name of ["参加者D", "参加者E"]) assert.equal((await accountOf(name)).email_proven, false, name);
+  });
+
+  it("cannot help whoever has forgotten the password, and both clients say who can", async () => {
+    const title = "ここからは再設定できません";
+    const text =
+      "このサーバーはメールを送れません。サーバーを動かしている人に、パスワード設定用リンクを頼んでください。";
+    await logOut();
+    await app.press("forgot");
+    await app.waitForWords("title", title);
+    await app.waitForWords("page-text", text);
+    await guest.page.goto("/forgot");
+    await guest.page.getByRole("heading", { name: title }).waitFor();
+    await guest.page.getByText(text).waitFor();
+  });
+
+  it("whoever runs the server makes a link, and the person is back", async () => {
+    Object.assign(loginOfE, { password: newLogin("sanka-e").password });
+    await guest.setPassword(await stack.command("password-link", loginOfE.email), loginOfE);
+    await app.press("to-login");
+    await app.logInWith(loginOfE);
+    await app.waitFor("home-page");
+    assert.equal(await app.label("account"), "アカウント：参加者E");
+  });
+});
+
 describe("all of it", () => {
+  it("has sent everybody the mails that they should have, and no other", () => {
+    const [set, proof] = ["【clowdermeet】パスワードが変更されました", "【clowdermeet】メールアドレスの確認コード"];
+    const [register, reset] = ["【clowdermeet】登録の確認コード", "【clowdermeet】パスワード再設定の確認コード"];
+    assert.deepEqual(stack.mail.subjects(), {
+      [firstEmail]: [set, proof, "【clowdermeet】メールアドレスが変更されました"],
+      [login.email]: [proof, set, reset, set],
+      [loginOfB.email]: [register, reset, set],
+      [loginOfC.email]: [register, register],
+      [loginOfF.email]: [register],
+    });
+  });
+
   it("has used everything that the server can do for the app", () => {
     const table = readFileSync(join(root, "crates/protocol/src/lib.rs"), "utf8");
     const routes = [...table.matchAll(/^\/\/! \| `([A-Z]+ \/\S+)` \|/gm)].map(([, route]) => route!);

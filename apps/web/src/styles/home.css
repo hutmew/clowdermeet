@@ -111,6 +111,16 @@
   border-bottom: 0;
 }
 
+/* The circle of a letter, with a sign in it */
+.avatar.nobody {
+  background: #555e7a;
+}
+
+.avatar.nobody .ic {
+  margin: auto;
+  color: #fff;
+}
+
 /* A dialog that can get long: only what is between its heading and its buttons scrolls. */
 .dialog.long[open] {
   --pad: 23px;
@@ -146,6 +156,27 @@
 
 .plain:hover {
   color: var(--text);
+}
+
+/* It stays where it is and can have the focus, but it does nothing yet. */
+.plain[aria-disabled="true"] {
+  color: var(--quiet);
+  opacity: 0.52;
+  cursor: default;
+}
+
+/* One of a few that cannot be chosen here. The one that counts looks as always, even if it is one of these. */
+.choice label:has(:disabled:not(:checked)) {
+  background: none;
+  opacity: 0.52;
+}
+
+.choice label:has(:disabled) {
+  transform: none;
+}
+
+.choice :disabled {
+  cursor: default;
 }
 
 /* What a dialog says */
@@ -224,6 +255,20 @@
 
 .archive .files > .btn.wide {
   margin-top: 14px;
+}
+
+/* What there is to do in the card of a list, between its title and its rows */
+.files > h2 + .parts {
+  padding: 20px 0;
+}
+
+.files > .parts:last-child {
+  padding-bottom: 0;
+}
+
+/* What there is to know about all rows */
+.files > ul + .helper {
+  margin-top: 10px;
 }
 
 .file .title {
@@ -370,5 +415,10 @@
 @media (max-width: 370px) {
   .file > .actions {
     padding-left: 0;
+  }
+
+  /* So that four of them fit into 320 pixels. */
+  .choice label {
+    padding: 0 6px;
   }
 }

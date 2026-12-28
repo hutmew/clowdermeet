@@ -1,7 +1,5 @@
 //! Accounts, and the logins to them.
 
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -23,6 +21,8 @@ pub struct Account {
     pub display_name: String,
     /// Manages accounts. It gives no right in the meetings of others.
     pub is_admin: bool,
+    /// A mail has reached the person at this address. Without that nobody gets a new password by mail.
+    pub email_proven: bool,
 }
 
 /// `PUT /api/account`
@@ -112,6 +112,8 @@ pub struct ManagedAccount {
     /// Stopped: nobody can log in to it, and its logins have ended.
     pub disabled: bool,
     pub has_password: bool,
+    /// As in `Account`.
+    pub email_proven: bool,
 }
 
 /// `GET /api/accounts`
@@ -121,47 +123,26 @@ pub struct AccountList {
     pub accounts: Vec<ManagedAccount>,
 }
 
-/// `POST /api/accounts`
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "protocol.ts")]
-pub struct CreateAccountRequest {
-    pub email: String,
-    pub display_name: String,
-}
-
-/// `PUT /api/accounts/{account_id}`: all three, also those that stay as they are.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// `PUT /api/accounts/{account_id}`: only what is there is changed, so that two administrators with lists of
+/// different age do not undo each other.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
 pub struct UpdateAccountRequest {
-    pub email: String,
-    pub display_name: String,
-    pub disabled: bool,
+    /// Stops the account, or starts it again. Whoever is stopped is no administrator any more.
+    #[serde(default)]
+    pub disabled: Option<bool>,
+    #[serde(default)]
+    pub is_admin: Option<bool>,
+    /// Of whoever asks. Needed to make somebody an administrator, and for nothing else.
+    #[serde(default)]
+    pub current_password: Option<Password>,
+    /// From the app, if it has one.
+    #[serde(default)]
+    pub mark: Option<DeviceMark>,
 }
 
-/// The answer to `POST /api/accounts/{account_id}/password-link`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "protocol.ts")]
-pub struct PasswordLink {
-    /// The page that sets a password: `{WEB_ORIGIN}/password#{token}`. The server cannot repeat it.
-    pub url: String,
-}
-
-/// The address has the token in it, so it stays out of debug output like the token itself.
-impl fmt::Debug for PasswordLink {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PasswordLink(redacted)")
-    }
-}
-
-/// The answer to `POST /api/accounts`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "protocol.ts")]
-pub struct CreateAccountResponse {
-    pub account: ManagedAccount,
-    pub password_link: PasswordLink,
-}
-
-/// What everybody with an account may know about another one, to invite them.
+/// An account as others see it who have to do with it: the host of a meeting, whoever replaced its link, and
+/// whoever made a link for registering.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
 pub struct Person {
@@ -169,11 +150,24 @@ pub struct Person {
     pub display_name: String,
 }
 
-/// `GET /api/people`: every account that is not stopped, without the one that asks.
+/// Somebody whom the asker has invited before. Inviting this address again means the same person, also if they
+/// have another one by now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "protocol.ts")]
+pub struct KnownPerson {
+    /// As people write it, with a Japanese domain in its letters.
+    pub email: String,
+    /// Null until they have come into a meeting of the asker. With an address that the asker has not used for them
+    /// before, null until they come again.
+    pub display_name: Option<String>,
+}
+
+/// `GET /api/people`: whom the asker has invited to meetings, the last invited first, at most 500. On a server without
+/// mail nobody whose address is still nobody's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
 pub struct PeopleList {
-    pub people: Vec<Person>,
+    pub people: Vec<KnownPerson>,
 }
 
 /// `GET /api/web-address`: where the pages are. The desktop app only knows where the server is, and opens pages
@@ -233,8 +227,9 @@ pub struct AppChangePasswordRequest {
     pub mark: Option<DeviceMark>,
 }
 
-/// A login of the app's own. The answer to `POST /api/app-logins/token` and to both routes at
-/// `/api/app-logins/password`.
+/// A login of the app's own. The answer to `POST /api/app-logins/token`, to both routes at
+/// `/api/app-logins/password`, to `POST /api/app-logins/registration` and to
+/// `POST /api/app-logins/password-reset`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
 pub struct AppLoginResponse {

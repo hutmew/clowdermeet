@@ -41,17 +41,18 @@ pnpm --filter @clowdermeet/web licenses list --prod
 
 ## ライセンスごとのまとめ
 
-2026年12月の `Cargo.lock` では、サーバーとデスクトップアプリが使う他者の Rust のライブラリは537個です。
+2026年12月の `Cargo.lock` では、サーバーとデスクトップアプリが使う他者の Rust のライブラリは552個です。
 
 | ライセンス | 数 | 例 |
 |---|---|---|
-| MIT。または、MIT を選べるもの | 450 | tokio、axum、serde、sqlx、argon2、chelys-aac |
+| MIT。または、MIT を選べるもの | 460 | tokio、axum、serde、sqlx、argon2、lettre、rustls、chelys-aac |
 | Apache-2.0。または、Apache-2.0 を選べるもの | 40 | livekit、gpui、gpui-kit、prost |
 | Unicode-3.0 | 22 | ICU4X（icu_*、zerovec など） |
 | MPL-2.0 | 8 | symphonia、progenitor-client、option-ext |
 | BSD-3-Clause、BSD-2-Clause | 6 | subtle、exr、lebe、tiny-skia、arrayref |
 | 2つを合わせたもの（MIT か Apache-2.0 と、Unicode-3.0 か BSD-3-Clause） | 4 | unicode-ident、unicode-normalization、encoding_rs、matchit |
-| Zlib、0BSD、ISC、BSL-1.0、CC0-1.0 | 7 | foldhash、slotmap、enum-iterator、libloading、xxhash-rust、notify |
+| いくつかを合わせたもの（ISC、Apache-2.0、MIT、BSD-3-Clause） | 2 | aws-lc-rs、aws-lc-sys（[AWS-LC](#aws-lc)） |
+| Zlib、0BSD、ISC、BSL-1.0、CC0-1.0 | 10 | foldhash、slotmap、enum-iterator、quoted_printable、libloading、rustls-webpki、xxhash-rust、notify |
 
 ビルドした Web クライアントに入るものは、MIT（react、react-dom など）、Apache-2.0（livekit-client、@livekit/protocol、@livekit/mutex、rxjs）、BSD-3-Clause（webrtc-adapter）、Apache-2.0 と BSD-3-Clause の両方（@bufbuild/protobuf）、0BSD（tslib）です。
 
@@ -77,6 +78,46 @@ find target -path '*livekit_webrtc*' -name LICENSE.md
 ### rust_h264
 
 録画した映像を読むために使います。クレートの表示は MIT OR Apache-2.0 です。ただし、作者の説明では、インターレースの映像の一部を処理するコード（`src/deblock.rs` の `filter_mb_mbaff`）は FFmpeg の `ff_h264_filter_mb` から移したものです。FFmpeg のその部分は LGPL-2.1-or-later なので、ここでは rust_h264 にも LGPL-2.1-or-later の条件が及ぶものとして扱います。AGPL-3.0-or-later と一緒に使うことはできます。
+
+### メールを送るためのライブラリ
+
+サーバーは、メールサーバーに SMTP と TLS でつなぎます。そのために、次のライブラリがサーバーに入ります。デスクトップアプリには入りません。
+
+| ライブラリ | ライセンス |
+|---|---|
+| lettre | MIT |
+| email-encoding、email_address | MIT OR Apache-2.0 |
+| nom | MIT |
+| quoted_printable | 0BSD |
+| rustls、rustls-native-certs | Apache-2.0 OR ISC OR MIT |
+| tokio-rustls、rustls-pki-types | MIT OR Apache-2.0 |
+| rustls-webpki、untrusted | ISC |
+| security-framework、security-framework-sys | MIT OR Apache-2.0 |
+| aws-lc-rs、aws-lc-sys | 次の [AWS-LC](#aws-lc) に |
+
+次のものは、渡すバイナリには入りません。
+
+| 使うとき | ライブラリ | ライセンス |
+|---|---|---|
+| ビルド | cmake | MIT OR Apache-2.0 |
+| テスト。自分で起動するメールサーバーの証明書を作る | rcgen、yasna | MIT OR Apache-2.0 |
+| 同じ | pem | MIT |
+| 使わない。上のライブラリが選べる機能のために、`Cargo.lock` に名前だけがある | asn1-rs、asn1-rs-derive、asn1-rs-impl、bit-vec、der-parser、minimal-lexical、oid-registry、rusticata-macros、time-macros、x509-parser | MIT OR Apache-2.0。minimal-lexical には、Go から来た BSD-3-Clause の部分もある |
+| 同じ | nom 7、synstructure 0.13 | MIT |
+| 同じ | untrusted 0.7 | ISC |
+
+### AWS-LC
+
+rustls が使う暗号の部品です。`aws-lc-sys` のクレートがソースコードを含み、サーバーのビルドのときに組み込みます。BoringSSL と OpenSSL から分かれたもので、部分ごとに ISC、Apache-2.0、MIT、BSD-3-Clause が付いています。
+
+- 全部の著作権表示とライセンス文は、クレートの `LICENSE` にあります。サーバーのバイナリを渡すときは、このファイルを付けてください。
+- 中の Jitter Entropy は、BSD-3-Clause と GPL-2.0 から選べます。AWS-LC は BSD-3-Clause を選んで配っています。
+
+次のコマンドで見つかります。
+
+```sh
+find ~/.cargo/registry/src -maxdepth 3 -path '*aws-lc-sys-*' -name LICENSE
+```
 
 ### MPL-2.0 のライブラリ
 

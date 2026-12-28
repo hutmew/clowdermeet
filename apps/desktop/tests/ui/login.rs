@@ -1,7 +1,8 @@
-//! Logging in and out, also over the page before joining and during a call. The own settings and the administration of the
-//! accounts have files of their own.
+//! Logging in and out, also over the page before joining and during a call. Making an account or a new password, the own
+//! settings and the administration of the accounts have files of their own.
 
 mod accounts;
+mod register;
 mod settings;
 
 use clowdermeet_desktop::api::Failure;
@@ -174,23 +175,6 @@ fn open_as_guest(cx: &mut TestAppContext, server: &Rc<FakeServer>, mac: &Mac) ->
     window
 }
 
-/// Replaces what is in the field.
-fn type_into(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str, text: &str) {
-    click(cx, window, id);
-    press(cx, window, "cmd-a");
-    type_text(cx, window, text);
-}
-
-/// What is in it, as a screen reader hears it.
-fn value(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> String {
-    cx.run_until_parked();
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.find(id).value().unwrap_or_default().to_owned()
-    })
-    .unwrap()
-}
-
 fn problem_of(code: ErrorCode) -> Option<String> {
     Some(Failure::Refused(code).to_string())
 }
@@ -269,10 +253,12 @@ fn the_keyboard_reaches_everything_on_the_page(cx: &mut TestAppContext) {
         "",
         "password-eye",
         "log-in",
+        "forgot",
         "login-browser",
+        "register",
         "source",
     ];
-    assert_eq!(walk(cx, window, &["tab"; 8]), order);
+    assert_eq!(walk(cx, window, &["tab"; 10]), order);
 }
 
 #[gpui_kit::test]

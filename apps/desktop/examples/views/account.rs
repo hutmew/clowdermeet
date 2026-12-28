@@ -1,104 +1,27 @@
-//! Logging in, the own settings, and the administration of the accounts. Whoever is new to the app comes from here to the
-//! page for a link.
+//! The own settings, and the administration of the accounts.
 
 use clowdermeet_desktop::ui::secret::Secrets;
-use clowdermeet_protocol::{LoginEntry, LoginId, LoginKind, ManagedAccount};
+use clowdermeet_protocol::{
+    LoginEntry, LoginId, LoginKind, ManagedAccount, RegistrationLinkEntry, WhoMayRegister,
+};
 use gpui_kit::ScrollDelta;
 
-use super::support::fake::{PASSWORD, SERVER_CLOCK, login_entry, managed, person};
+use super::register::{leave, start, type_in};
+use super::support::fake::{
+    PASSWORD, SERVER_CLOCK, login_entry, managed, person, registering::registration_link_entry,
+};
 use super::*;
 
 pub fn part() -> Part {
-    let views: Vec<(&str, Change)> = vec![
-        ("login", |_| {}),
-        ("login-error", |view| {
-            fill_in(view, "seven grey geese");
-            view.press(&["log-in"]);
-        }),
-        ("login-wait", |view| {
-            let too_many = Failure::Refused(ErrorCode::TooManyAttempts);
-            view.server.fails(Question::LogIn, too_many);
-            fill_in(view, PASSWORD);
-            view.press(&["log-in"]);
-        }),
-        ("login-busy", |view| {
-            view.server.never_answers(Question::LogIn);
-            fill_in(view, PASSWORD);
-            view.press(&["log-in"]);
-        }),
-        ("login-shown", |view| {
-            fill_in(view, PASSWORD);
-            view.press(&["password-eye"]);
-        }),
-        ("login-missing", |view| {
-            view.press(&["log-in"]);
-        }),
-        ("login-typing", |view| {
-            fill_in(view, PASSWORD);
-            view.focus("パスワード");
-        }),
-        ("login-no-field", |view| {
-            view.secrets = Secrets::InTheBrowser
-        }),
-        ("login-browser", |view| view.press(&["login-browser"])),
-        ("login-browser-late", |view| {
-            view.server
-                .fails(Question::StartLogin, Failure::LoginTooLate);
-            view.press(&["login-browser"]);
-        }),
-        // The login ends while they are on a page that needs one.
-        ("login-ended", |view| {
-            view.server.is_logged_in.set(true);
-            let server = view.server.clone();
-            view.happens(move || server.is_logged_in.set(false));
-            view.press(&["new-meeting"]);
-        }),
-        ("login-dialog", |view| {
-            in_call(view);
-            view.press(&["more", "more-login"]);
-        }),
-        ("login-dialog-before", |view| {
-            view.prefill = with_link();
-            view.press(&["login"]);
-        }),
-        ("login-dialog-error", |view| {
-            in_call(view);
-            view.press(&["more", "more-login"]);
-            fill_in(view, "seven grey geese");
-            view.press(&["log-in"]);
-        }),
-        ("login-dialog-no-field", |view| {
-            in_call(view);
-            view.secrets = Secrets::InTheBrowser;
-            view.press(&["more", "more-login"]);
-        }),
-        ("login-dialog-browser", |view| {
-            in_call(view);
-            view.press(&["more", "more-login", "login-browser"]);
-        }),
-        ("login-dialog-checking", |view| {
-            in_call(view);
-            view.server.never_answers(Question::Identify);
-            view.press(&["more", "more-login"]);
-            fill_in(view, PASSWORD);
-            view.press(&["log-in"]);
-        }),
-        ("login-dialog-failed", |view| {
-            in_call(view);
-            view.server.fails(Question::Identify, Failure::Unreachable);
-            view.press(&["more", "more-login"]);
-            fill_in(view, PASSWORD);
-            view.press(&["log-in"]);
-        }),
-        ("login-dialog-stranger", |view| {
-            in_call(view);
-            view.server.set_role(Role::Guest);
-            view.server.is_logged_in.set(true);
-            view.press(&["more", "more-login"]);
-        }),
-        ("link-no-login", |view| {
-            view.server.offers_login.set(false);
-        }),
+    let mut views = own();
+    views.extend(own_email());
+    views.extend(administration());
+    views.extend(who_may_register());
+    Part { start, views }
+}
+
+fn own() -> Vec<(&'static str, Change)> {
+    vec![
         ("settings", settings),
         ("settings-loading", |view| {
             view.server.never_answers(Question::Logins);
@@ -110,6 +33,8 @@ pub fn part() -> Part {
         }),
         ("settings-errors", |view| {
             settings(view);
+            let invalid = Failure::Refused(ErrorCode::InvalidRequest);
+            view.server.fails(Question::Rename, invalid);
             view.focus("own-name");
             view.act(|window, cx| {
                 window.press("cmd-a", cx);
@@ -134,23 +59,66 @@ pub fn part() -> Part {
             ];
             let more = (0..12).map(|at| used(&format!("more-{at}"), labels[at % 4], at * 2 + 4));
             view.server.logins.borrow_mut().extend(more);
-            view.act(|window, cx| to_the_end("settings-page", window, cx));
+            view.act(|window, cx| scroll("settings-page", TO_THE_END, window, cx));
         }),
         ("settings-logins-error", |view| {
             settings(view);
             view.server.fails(Question::EndLogin, Failure::Unreachable);
-            view.act(|window, cx| to_the_end("settings-page", window, cx));
+            view.act(|window, cx| scroll("settings-page", TO_THE_END, window, cx));
             view.press(&["end-browser"]);
         }),
         ("settings-end-others", |view| {
             settings(view);
-            view.act(|window, cx| to_the_end("settings-page", window, cx));
+            view.act(|window, cx| scroll("settings-page", TO_THE_END, window, cx));
             view.press(&["end-others"]);
         }),
         ("settings-no-field", |view| {
             view.secrets = Secrets::InTheBrowser;
             settings(view);
         }),
+    ]
+}
+
+/// The address of the account, and another one in its place.
+fn own_email() -> Vec<(&'static str, Change)> {
+    vec![
+        ("settings-unproven", |view| {
+            view.server.account.borrow_mut().email_proven = false;
+            settings(view);
+        }),
+        ("settings-unproven-refused", |view| {
+            let too_often = Failure::TooOften { wait_seconds: 50 };
+            view.server.fails(Question::StartNewEmail, too_often);
+            view.server.account.borrow_mut().email_proven = false;
+            settings(view);
+            view.press(&["prove-email"]);
+        }),
+        ("settings-email", |view| {
+            settings(view);
+            view.press(&["change-email"]);
+            leave(view);
+        }),
+        ("settings-email-errors", |view| {
+            settings(view);
+            send_new_email(view, "seven grey geese");
+        }),
+        ("settings-email-code", |view| {
+            settings(view);
+            send_new_email(view, PASSWORD);
+        }),
+        ("settings-email-no-mail", |view| {
+            view.server.sends_mail.set(false);
+            view.server.account.borrow_mut().email_proven = false;
+            settings(view);
+            view.press(&["change-email"]);
+            leave(view);
+        }),
+    ]
+}
+
+/// The list of the accounts.
+fn administration() -> Vec<(&'static str, Change)> {
+    vec![
         ("accounts", accounts),
         ("accounts-loading", |view| {
             view.server.never_answers(Question::Accounts);
@@ -168,75 +136,160 @@ pub fn part() -> Part {
         }),
         ("accounts-menu", |view| {
             accounts(view);
+            view.act(|window, cx| scroll("accounts-page", TO_THE_END, window, cx));
             view.press(&["more-account-b"]);
         }),
-        ("accounts-menu-own", |view| {
+        // As it is where no password can be typed.
+        ("accounts-menu-no-field", |view| {
+            view.secrets = Secrets::InTheBrowser;
             accounts(view);
-            view.press(&["more-account-a"]);
+            view.act(|window, cx| scroll("accounts-page", TO_THE_END, window, cx));
+            view.press(&["more-account-b"]);
         }),
-        ("accounts-link", |view| {
+        ("accounts-make-admin", |view| {
             accounts(view);
-            view.press(&["more-account-c", "password-link"]);
+            view.press(&["more-account-b", "make-administrator"]);
+            leave(view);
         }),
-        ("accounts-new-link", |view| {
+        ("accounts-make-admin-wrong", |view| {
             accounts(view);
-            view.press(&["more-account-b", "password-link"]);
+            view.press(&["more-account-b", "make-administrator"]);
+            view.focus("現在のパスワード");
+            type_in(view, "seven grey geese");
+            view.press(&["account-confirm"]);
+            leave(view);
         }),
-        ("accounts-edit", |view| {
-            accounts(view);
-            view.press(&["more-account-b", "edit"]);
+        ("accounts-remove-admin", |view| {
+            many_accounts(view);
+            view.press(&["more-account-b", "take-role-away"]);
         }),
         ("accounts-stop", |view| {
             accounts(view);
             view.press(&["more-account-b", "stop"]);
         }),
-        ("accounts-error", |view| {
-            accounts(view);
-            view.focus("new-email");
-            view.act(|window, cx| window.input("b@example.com", cx));
-            view.focus("new-name");
-            view.act(|window, cx| window.input("参加者F", cx));
-            view.press(&["create-account"]);
+        ("accounts-stop-admin", |view| {
+            many_accounts(view);
+            view.press(&["more-account-b", "stop"]);
         }),
-        ("accounts-list-error", |view| {
+        ("accounts-resumed", |view| {
+            accounts(view);
+            view.press(&["more-account-d", "resume"]);
+        }),
+        ("accounts-error", |view| {
             accounts(view);
             view.server
                 .fails(Question::ChangeAccount, Failure::Unreachable);
+            view.act(|window, cx| scroll("accounts-page", TO_THE_END, window, cx));
             view.press(&["more-account-d", "resume"]);
         }),
         ("accounts-many", |view| {
+            many_accounts(view);
+            view.act(|window, cx| scroll("accounts-page", 600., window, cx));
+        }),
+        // Its last menu has room above it only.
+        ("accounts-hundreds", |view| {
             accounts(view);
             let more = (1..=295).map(|number| managed(person(&format!("f-{number}"))));
             view.server.others.borrow_mut().extend(more);
-            view.act(|window, cx| to_the_end("accounts-page", window, cx));
+            view.act(|window, cx| scroll("accounts-page", TO_THE_END, window, cx));
             view.press(&["more-account-f-295"]);
         }),
-    ];
-    Part { start, views }
+    ]
 }
 
-/// Nobody is logged in.
-fn start() -> View {
-    let view = View::new(Prefill::default());
-    view.server.is_logged_in.set(false);
-    view
+/// The settings for it, and the links.
+fn who_may_register() -> Vec<(&'static str, Change)> {
+    vec![
+        ("accounts-domains", |view| {
+            let domains = ["example.com", "sales.example.com"].map(String::from);
+            view.server.domains.replace(domains.into());
+            view.server.who_may_register.set(WhoMayRegister::Domains);
+            accounts(view);
+        }),
+        ("accounts-domains-empty", |view| {
+            accounts(view);
+            view.press(&["who-domains", "save-domains"]);
+            leave(view);
+        }),
+        ("accounts-nobody", |view| {
+            view.server.who_may_register.set(WhoMayRegister::Nobody);
+            some_links(view);
+            view.server.registration_links.borrow_mut().truncate(1);
+            accounts(view);
+        }),
+        ("accounts-anybody-question", |view| {
+            accounts(view);
+            view.press(&["who-anybody"]);
+        }),
+        ("accounts-no-mail", |view| {
+            accounts(view);
+            without_mail(view);
+        }),
+        // That was chosen while it still sent some.
+        ("accounts-no-mail-domains", |view| {
+            view.server.domains.replace(vec!["example.com".into()]);
+            view.server.who_may_register.set(WhoMayRegister::Domains);
+            accounts(view);
+            without_mail(view);
+        }),
+        ("accounts-links", |view| {
+            some_links(view);
+            accounts(view);
+            view.press(&["uses-10"]);
+            view.act(|window, cx| scroll("accounts-page", 360., window, cx));
+        }),
+        ("accounts-new-link", |view| {
+            some_links(view);
+            accounts(view);
+            view.press(&["uses-10", "make-link"]);
+            view.act(|window, cx| scroll("accounts-page", 360., window, cx));
+        }),
+    ]
 }
 
-/// A guest, who comes in at once.
-fn in_call(view: &mut View) {
-    view.prefill = Prefill {
-        join_when_ready: true,
-        ..with_link()
-    };
-    as_guest(view);
-}
-
-/// On the page or in the dialog.
-fn fill_in(view: &mut View, password: &'static str) {
-    view.focus("email");
-    view.act(|window, cx| window.input("a@example.com", cx));
-    view.focus("パスワード");
+/// Asks for another address with this password.
+fn send_new_email(view: &mut View, password: &'static str) {
+    view.press(&["change-email"]);
+    view.focus("new-email");
+    view.act(|window, cx| {
+        window.input("aa@example.com", cx);
+        // On the page below there is a field for the same password.
+        window.press("tab", cx);
+    });
     type_in(view, password);
+    view.press(&["email-send"]);
+    leave(view);
+}
+
+/// Nobody's address is proven on a server that has never sent a mail.
+fn without_mail(view: &mut View) {
+    view.server.sends_mail.set(false);
+    view.server.account.borrow_mut().email_proven = false;
+    for account in view.server.others.borrow_mut().iter_mut() {
+        account.email_proven = false;
+    }
+}
+
+/// Of two administrators.
+fn some_links(view: &mut View) {
+    let link = |ending: &str, letter, uses, max_uses, days: u64| {
+        let ago = |time: UnixMillis| UnixMillis(time.0 - days * 86_400_000);
+        let new = registration_link_entry(ending);
+        RegistrationLinkEntry {
+            ending: ending.into(),
+            made_by: person(letter),
+            created_at: ago(new.created_at),
+            expires_at: ago(new.expires_at),
+            max_uses,
+            uses,
+            ..new
+        }
+    };
+    view.server.registration_links.replace(vec![
+        link("3f9a", "a", 3, 10, 1),
+        link("08c2", "a", 0, 1, 2),
+        link("b71e", "b", 42, 100, 5),
+    ]);
 }
 
 fn type_passwords(view: &mut View, current: &'static str) {
@@ -244,14 +297,6 @@ fn type_passwords(view: &mut View, current: &'static str) {
     type_in(view, current);
     view.focus("新しいパスワード");
     view.act(|window, cx| window.input("nine quiet otters", cx));
-}
-
-fn type_in(view: &mut View, password: &'static str) {
-    let type_it: fn(&mut Window, &mut App) = match password {
-        PASSWORD => |window, cx| window.input(PASSWORD, cx),
-        _ => |window, cx| window.input("seven grey geese", cx),
-    };
-    view.act(type_it);
 }
 
 /// Of 参加者A, who is logged in at three places.
@@ -301,7 +346,7 @@ fn accounts(view: &mut View) {
             ..one("d")
         },
         ManagedAccount {
-            display_name: "参加者E（プロダクトデザイン部 ホーム画面リニューアル担当）".into(),
+            display_name: "とても長い名前の参加者（東京オフィス）".into(),
             email: "very.long.address.of.somebody@department.example.com".into(),
             ..one("e")
         },
@@ -309,7 +354,26 @@ fn accounts(view: &mut View) {
     view.press(&["account", "accounts"]);
 }
 
-fn to_the_end(page: &'static str, window: &mut Window, cx: &mut App) {
-    let far = ScrollDelta::Pixels(point(px(0.), px(-100_000.)));
-    window.scroll(page, far, cx);
+/// With another administrator, and every mark that there is.
+fn many_accounts(view: &mut View) {
+    accounts(view);
+    let mut others = view.server.others.borrow_mut();
+    others[0].is_admin = true;
+    others[1] = ManagedAccount {
+        email_proven: false,
+        ..managed(person("c"))
+    };
+    others[2].is_admin = true;
+    others[2].email_proven = false;
+    let more = ["f", "g"].into_iter().map(String::from);
+    let more = more.chain((1..=8).map(|number| format!("f-{number}")));
+    others.extend(more.map(|letter| managed(person(&letter))));
 }
+
+/// To what the view is about, if the window is too small for all of the page.
+pub fn scroll(page: &'static str, down: f32, window: &mut Window, cx: &mut App) {
+    let down = ScrollDelta::Pixels(point(px(0.), px(-down)));
+    window.scroll(page, down, cx);
+}
+
+const TO_THE_END: f32 = 100_000.;

@@ -23,7 +23,8 @@ export default defineConfig({
     },
   },
   webServer: realServer ? undefined : {
-    command: `pnpm exec vite --port ${WEB_PORT} --strictPort`,
+    // Not with `pnpm exec`: where something is missing, that would install it before anything else.
+    command: `./node_modules/.bin/vite --port ${WEB_PORT} --strictPort`,
     url: WEB_ORIGIN,
     env: {
       API_PROXY_TARGET: `http://127.0.0.1:${API_PORT}`,

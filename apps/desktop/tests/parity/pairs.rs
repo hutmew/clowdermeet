@@ -9,6 +9,7 @@
 
 use std::sync::LazyLock;
 
+use clowdermeet_desktop::api::Failure;
 use clowdermeet_desktop::ui::words;
 use clowdermeet_protocol::{GuestEntry, RecordingAccess, Role};
 
@@ -19,6 +20,7 @@ pub mod account;
 pub mod call;
 pub mod entry;
 pub mod records;
+pub mod registering;
 
 pub struct Pair {
     pub name: &'static str,
@@ -43,6 +45,7 @@ pub fn pairs() -> &'static [Pair] {
             home(),
             meeting(),
             account::pairs(),
+            registering::pairs(),
             entry::pairs(),
             records::pairs(),
             call::pairs(),
@@ -147,7 +150,6 @@ fn meeting() -> Vec<Line> {
         ("meetingText.createFailed", CREATE_FAILED),
         ("meetingText.created", CREATED),
         ("meetingText.invitedHint", INVITED_HINT),
-        ("meetingText.nobodyToInvite", NOBODY_TO_INVITE),
         ("meetingText.peopleLoading", PEOPLE_LOADING),
         ("meetingText.peopleFailed", PEOPLE_FAILED),
         ("meetingText.sameLink", SAME_LINK),
@@ -155,7 +157,17 @@ fn meeting() -> Vec<Line> {
         ("meetingText.newLink.text", NEW_LINK_TEXT),
         ("meetingText.hostOnly", HOST_ONLY),
         ("meetingText.changeFailed", CHANGE_FAILED),
+        ("invitedText.address", INVITED_EMAIL),
+        ("invitedText.add", ADD),
+        ("invitedText.withMail", NO_ACCOUNT_NEEDED),
+        ("invitedText.noMail", ONLY_ACCOUNTS),
+        ("invitedText.choose", KNOWN_PEOPLE),
+        ("invitedText.moved", HAS_MOVED),
+        ("invitedText.movedAway", MOVED_PERSON),
+        ("invitedText.own", OWN_ADDRESS),
+        ("invitedText.already", INVITED_ALREADY),
     ];
+    let unknown = Failure::AddressUnknown("${email}".to_owned());
     let filled_in = [
         ("meetingText.firstTitle", first_title("${name}")),
         // The app has these numbers from the protocol, and the web client writes them out.
@@ -165,8 +177,14 @@ fn meeting() -> Vec<Line> {
             "meetingText.linkReplaced",
             link_replaced("${when}", "${name}"),
         ),
-        ("${name}さん：共同ホスト", co_host_mark("${name}")),
-        ("${name}さんを外す", take_off_the_list("${name}")),
+        (
+            "invitedText.notYetHere",
+            not_yet_here(NUMBER as usize).replace(&NUMBER.to_string(), "${count}"),
+        ),
+        ("invitedText.unknown", unknown.to_string()),
+        ("${name}さん", called("${name}")),
+        ("${called}：共同ホスト", co_host_mark("${called}")),
+        ("${called}を外す", take_off_the_list("${called}")),
     ];
     whole(all).chain(filled_in).collect()
 }

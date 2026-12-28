@@ -86,7 +86,7 @@ pub struct Prejoin {
 
 struct OpenLogin {
     dialog: Entity<LoginDialog>,
-    _closed: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 enum Invite {
@@ -491,13 +491,17 @@ impl Prejoin {
         };
         let (place, shared) = (Place::BeforeJoining(invite), self.shared.clone());
         let dialog = cx.new(|cx| LoginDialog::new(place, shared, window, cx));
-        let closed = cx.subscribe(&dialog, |this, _, Closed, cx| {
-            this.login = None;
-            cx.notify();
-        });
+        let subscriptions = [
+            cx.subscribe(&dialog, |this, _, Closed, cx| {
+                this.login = None;
+                cx.notify();
+            }),
+            // `AppView` opens a window for it, and this page stays as it is.
+            cx.subscribe(&dialog, |_, _, go: &Go, cx| cx.emit(go.clone())),
+        ];
         self.login = Some(OpenLogin {
             dialog,
-            _closed: closed,
+            _subscriptions: subscriptions,
         });
         cx.notify();
     }
