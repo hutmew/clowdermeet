@@ -742,6 +742,7 @@ async fn the_program_does_not_start_with_a_setting_for_transcripts_that_cannot_w
         ("SPEECH_URL", "http://letmein.example.com"),
         ("SPEECH_HOURS_PER_DAY", "letmein"),
         ("SUMMARY_KEY", "letmein letmein"),
+        ("SUMMARY_SERVICE", "letmein"),
         ("SUMMARY_MODEL", "letmein letmein"),
         ("SUMMARY_URL", "http://letmein.example.com"),
         ("SUMMARY_TOKENS_PER_DAY", "999999"),
@@ -777,6 +778,12 @@ async fn the_program_says_whether_it_makes_transcripts() {
         ("SUMMARY_URL", "http://127.0.0.1:1"),
     ];
     let summary = [&speech[..], &summary].concat();
+    let another = [
+        ("SUMMARY_SERVICE", "openai"),
+        ("SUMMARY_KEY", "letmein"),
+        ("SUMMARY_URL", "http://127.0.0.1:1"),
+    ];
+    let another = [&speech[..], &another].concat();
     tokio::join!(
         starts_and_says(&[], nothing),
         starts_and_says(&left, nothing),
@@ -787,7 +794,12 @@ async fn the_program_says_whether_it_makes_transcripts() {
         ),
         starts_and_says(
             &summary,
-            "transcripts by azure, up to 20 hours of audio a day; summaries by claude-sonnet-5-6, up to 2500000 tokens",
+            "transcripts by azure, up to 20 hours of audio a day; summaries by anthropic with claude-sonnet-5-6, up to \
+             2500000 tokens",
+        ),
+        starts_and_says(
+            &another,
+            "transcripts by azure, up to 20 hours of audio a day; summaries by openai with gpt-6.2-sol, up to 2500000 tokens",
         ),
     );
 }

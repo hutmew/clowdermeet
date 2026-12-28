@@ -12,6 +12,7 @@ import type {
 } from "../../apps/web/src/generated/protocol.ts";
 import { Cable } from "./cable.ts";
 import { desktopHertz, DesktopPerson, newLogin, WebPerson } from "./people.ts";
+import type { SummaryService } from "./services.ts";
 import { Sound } from "./sound.ts";
 import { until, type Stack } from "./stack.ts";
 
@@ -70,8 +71,8 @@ export async function createMeeting({ page }: WebPerson, plan: Plan): Promise<st
  * in, all with cameras. The cable is that of the co-host, who was invited before they had an account. Somebody else is
  * invited too and can come later: `invitation` is the link with which they register.
  */
-export async function gather(stack: Stack) {
-  await stack.start();
+export async function gather(stack: Stack, summary?: SummaryService) {
+  await stack.start("elevenlabs", summary);
   const [host, coHost] = await Promise.all([
     WebPerson.open(stack, "司会", { hertz: tones.司会, colour: "red" }),
     WebPerson.open(stack, "相方", { hertz: tones.相方, colour: "blue" }),

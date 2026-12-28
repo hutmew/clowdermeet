@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use clowdermeet_protocol::UnixMillis;
 use clowdermeet_server::transcripts::TextSettings;
+use clowdermeet_server::transcripts::asking::ServiceFailure;
 use clowdermeet_server::transcripts::speech::azure::Azure;
 use clowdermeet_server::transcripts::speech::elevenlabs::ElevenLabs;
-use clowdermeet_server::transcripts::speech::{ServiceFailure, Sound, Speech, Word, Written};
-use clowdermeet_server::transcripts::summary::claude::{Claude, Tokens};
+use clowdermeet_server::transcripts::speech::{Sound, Speech, Word, Written};
 use clowdermeet_server::transcripts::summary::{
-    Answered, SYSTEM, Summarizer, SummaryFailure, Talk, Units, checked, question,
+    Answered, SYSTEM, Summarizer, SummaryFailure, Talk, Tokens, Units, Writer, checked, question,
 };
 use serde_json::{Value, json};
 
@@ -27,10 +27,11 @@ const SUMMARY_KEY: &str = "letmein-summary";
 const PATIENCE: Duration = Duration::from_secs(20);
 const SHORT: Duration = Duration::from_millis(400);
 
-fn settings(service: &str, url: &str) -> TextSettings {
+fn settings(speech: &str, summary: &str, url: &str) -> TextSettings {
     let settings = TextSettings::read(|name| {
         let value = match name {
-            "SPEECH_SERVICE" => service,
+            "SPEECH_SERVICE" => speech,
+            "SUMMARY_SERVICE" => summary,
             "SPEECH_KEY" => SPEECH_KEY,
             "SUMMARY_KEY" => SUMMARY_KEY,
             "SPEECH_URL" | "SUMMARY_URL" => url,
@@ -42,22 +43,32 @@ fn settings(service: &str, url: &str) -> TextSettings {
 }
 
 fn elevenlabs(url: &str, patience: Duration) -> Box<dyn Speech> {
-    let service = ElevenLabs::new(&settings("elevenlabs", url)).unwrap();
+    let service = ElevenLabs::new(&settings("elevenlabs", "anthropic", url)).unwrap();
     Box::new(service.with_patience(patience))
 }
 
 fn azure(url: &str, patience: Duration) -> Box<dyn Speech> {
-    let service = Azure::new(&settings("azure", url), true).unwrap();
+    let service = Azure::new(&settings("azure", "anthropic", url), true).unwrap();
     Box::new(service.with_patience(patience))
 }
 
-fn claude(url: &str, patience: Duration) -> Claude {
-    let settings = settings("elevenlabs", url).summary.unwrap();
-    Claude::new(&settings).unwrap().with_patience(patience)
+fn writer(service: &str, url: &str, patience: Duration) -> Writer {
+    let settings = settings("elevenlabs", service, url).summary.unwrap();
+    Writer::new(&settings).unwrap().with_patience(patience)
+}
+
+fn claude(url: &str, patience: Duration) -> Writer {
+    writer("anthropic", url, patience)
 }
 
 type MakeSpeech = fn(&str, Duration) -> Box<dyn Speech>;
 const SPEECH: [MakeSpeech; 2] = [elevenlabs, azure];
+/// For each `SUMMARY_SERVICE` its name for people and its usual model.
+const MODELS: [(&str, &str, &str); 3] = [
+    ("anthropic", "Anthropic", "claude-opus-5-6"),
+    ("openai", "OpenAI", "gpt-6.2-sol"),
+    ("google", "Google", "gemini-helium"),
+];
 
 /// What the server sends of somebody who speaks in these stretches.
 fn sound(who: &Voice, seconds: f64, stretches: &[(f64, f64)]) -> Sound {
@@ -98,13 +109,15 @@ fn text(written: &Written) -> String {
 }
 
 /// The kind of a failure, without the words.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
     Refused,
     Limit,
     Busy(Option<u64>),
     Later(Option<u64>),
     TimedOut,
+    /// Whether it has cost nothing for sure.
+    Enough(bool),
     Never,
 }
 
@@ -118,6 +131,7 @@ fn kind(failure: &ServiceFailure) -> Kind {
             timed_out: true, ..
         } => Kind::TimedOut,
         ServiceFailure::Later { after, .. } => Kind::Later(seconds(after)),
+        ServiceFailure::Enough { is_free, .. } => Kind::Enough(*is_free),
         ServiceFailure::Never(_) => Kind::Never,
     }
 }
@@ -128,7 +142,18 @@ fn said(failure: &ServiceFailure) -> &str {
         | ServiceFailure::Limit(said)
         | ServiceFailure::Busy { said, .. }
         | ServiceFailure::Later { said, .. }
+        | ServiceFailure::Enough { said, .. }
         | ServiceFailure::Never(said) => said,
+    }
+}
+
+type Summarized = (Result<Answered, SummaryFailure>, Option<Units>);
+
+/// Of the service itself, and not something about its answer.
+fn failure_of((answer, units): Summarized) -> (ServiceFailure, Option<Units>) {
+    match answer {
+        Err(SummaryFailure::Service(failure)) => (failure, units),
+        answer => panic!("{answer:?}"),
     }
 }
 
@@ -207,7 +232,8 @@ async fn azure_gets_the_request_of_its_page() {
     ] {
         let services = PretendServices::start().await;
         let sound = short_sound();
-        let service = Azure::new(&settings("azure", &services.url), says_language).unwrap();
+        let settings = settings("azure", "anthropic", &services.url);
+        let service = Azure::new(&settings, says_language).unwrap();
         service.write(sound.clone(), &terms).await.unwrap();
         let asked = only_one(&services, "ocp-apim-subscription-key", SPEECH_KEY);
         let address = "/speechtotext/transcriptions:transcribe?api-version=2025-10-15";
@@ -392,27 +418,64 @@ async fn each_status_of_a_speech_service_is_one_failure_after_one_request() {
 }
 
 #[tokio::test]
-async fn each_status_of_claude_is_one_failure_after_one_request() {
-    for (number, after, expected) in STATUSES {
-        let what = format!("{number} {after:?}");
-        let services = PretendServices::start().await;
-        let claude = claude(&services.url, PATIENCE);
-        services.misbehave(status(number, after));
-        let failure = claude.count(&talk()).await.unwrap_err();
-        assert_eq!(kind(&failure), expected, "{what}, counting");
-        assert_eq!(services.asked().len(), 1, "{what}, counting");
-        services.misbehave(status(number, after));
-        let (answer, units) = claude.summarize(&talk(), 32_000).await;
-        let Err(SummaryFailure::Service(failure)) = answer else {
-            panic!("{what}: {answer:?}");
-        };
-        assert_eq!(kind(&failure), expected, "{what}");
-        assert_eq!(units, None, "{what}");
-        assert!(
-            number < 400 || said(&failure).contains("本を読みました"),
-            "{what}: {failure:?}"
-        );
-        assert_eq!(services.asked().len(), 2, "{what}");
+async fn each_status_of_whoever_has_a_model_is_one_failure_after_one_request() {
+    for (service, ..) in MODELS {
+        for (number, after, expected) in STATUSES {
+            let what = format!("{service} {number} {after:?}");
+            let services = PretendServices::start().await;
+            let writer = writer(service, &services.url, PATIENCE);
+            services.misbehave(status(number, after));
+            let failure = writer.count(&talk()).await.unwrap_err();
+            assert_eq!(kind(&failure), expected, "{what}, counting");
+            assert_eq!(services.asked().len(), 1, "{what}, counting");
+            services.misbehave(status(number, after));
+            let (failure, units) = failure_of(writer.summarize(&talk(), 32_000).await);
+            assert_eq!(kind(&failure), expected, "{what}");
+            // One of them says on its pages that this costs nothing. After a 5xx it may have worked all the same.
+            let is_free = service == "google" && (400..500).contains(&number);
+            assert_eq!(units, is_free.then_some(Units(0)), "{what}");
+            assert!(
+                number < 400 || said(&failure).contains("本を読みました"),
+                "{what}: {failure:?}"
+            );
+            assert_eq!(services.asked().len(), 2, "{what}");
+        }
+    }
+}
+
+/// It says so in headers of its own, and then nobody asks again, whatever time to wait stands beside it.
+#[tokio::test]
+async fn openai_can_want_no_other_try() {
+    let services = PretendServices::start().await;
+    let openai = writer("openai", &services.url, PATIENCE);
+    for (status, headers, expected) in [
+        (
+            429,
+            vec![("retry-after", "9"), ("retry-after-ms", "7500")],
+            Kind::Busy(Some(7)),
+        ),
+        (429, vec![("x-should-retry", "true")], Kind::Busy(None)),
+        (
+            429,
+            vec![("x-should-retry", "false"), ("retry-after", "7")],
+            Kind::Enough(true),
+        ),
+        (503, vec![("x-should-retry", "false")], Kind::Enough(false)),
+        // It can say when, and not how long.
+        (
+            503,
+            vec![
+                ("date", "Tue, 29 Dec 2026 09:00:00 GMT"),
+                ("retry-after", "Tue, 29 Dec 2026 09:00:56 GMT"),
+            ],
+            Kind::Later(Some(56)),
+        ),
+        // There nobody would have tried it again.
+        (401, vec![("x-should-retry", "false")], Kind::Refused),
+    ] {
+        services.misbehave([Misbehaviour::With { status, headers }]);
+        let (failure, units) = failure_of(openai.summarize(&talk(), 32_000).await);
+        assert_eq!((kind(&failure), units), (expected, None), "{status}");
     }
 }
 
@@ -432,9 +495,12 @@ async fn a_status_counts_whatever_stands_in_the_answer() {
             let failure = service.write(short_sound(), &[]).await.unwrap_err();
             assert_eq!(kind(&failure), expected, "{} {status}", service.name());
         }
-        services.misbehave(says(status, body));
-        let failure = claude(&services.url, PATIENCE).count(&talk()).await;
-        assert_eq!(kind(&failure.unwrap_err()), expected, "{status}");
+        for (service, ..) in MODELS {
+            services.misbehave(says(status, body));
+            let writer = writer(service, &services.url, PATIENCE);
+            let failure = writer.count(&talk()).await.unwrap_err();
+            assert_eq!(kind(&failure), expected, "{service} {status}");
+        }
     }
 }
 
@@ -512,12 +578,73 @@ async fn other_statuses_can_say_that_the_money_is_used_up() {
         let failure = claude.count(&talk()).await.unwrap_err();
         assert_eq!(kind(&failure), expected, "{how:?}");
         services.misbehave(how.clone());
-        let (answer, _) = claude.summarize(&talk(), 32_000).await;
-        let Err(SummaryFailure::Service(failure)) = answer else {
-            panic!("{how:?}: {answer:?}");
-        };
+        let (failure, _) = failure_of(claude.summarize(&talk(), 32_000).await);
         assert_eq!(kind(&failure), expected, "{how:?}");
         assert_eq!(services.asked().len(), before + 2, "{how:?}");
+    }
+
+    let of_openai = include_str!("answers/openai-error.json");
+    let openai = |status, code: &str| {
+        let error = of_openai.replace("credit_balance_exhausted", code);
+        ("openai", says(status, &error))
+    };
+    let of_kind = |status, kind: &str, code: &str| {
+        let error = of_openai.replace("insufficient_quota", kind);
+        let error = error.replace("credit_balance_exhausted", code);
+        ("openai", says(status, &error))
+    };
+    let of_google = include_str!("answers/google-error.json");
+    let google = |status, code: &str| {
+        let error = of_google.replace("quota_exceeded", code);
+        ("google", says(status, &error))
+    };
+    for ((service, how), expected) in [
+        (("openai", [Misbehaviour::OutOfMoney]), Kind::Limit),
+        (openai(429, "credit_balance_exhausted"), Kind::Limit),
+        (openai(429, "something_new"), Kind::Limit),
+        (
+            of_kind(429, "new_error", "project_spend_limit_exceeded"),
+            Kind::Limit,
+        ),
+        (
+            of_kind(429, "rate_limit_error", "slow_down"),
+            Kind::Busy(None),
+        ),
+        (
+            of_kind(403, "invalid_request_error", "data_residency_mismatch"),
+            Kind::Refused,
+        ),
+        (
+            of_kind(400, "invalid_request_error", "data_residency_mismatch"),
+            Kind::Refused,
+        ),
+        (
+            of_kind(400, "invalid_request_error", "context_length_exceeded"),
+            Kind::Never,
+        ),
+        (("google", [Misbehaviour::OutOfMoney]), Kind::Limit),
+        (google(429, "quota_exceeded"), Kind::Limit),
+        (google(402, "payment_required"), Kind::Limit),
+        (google(429, "too_many_requests"), Kind::Busy(None)),
+        // An account where no payment is set up.
+        (google(400, "failed_precondition"), Kind::Refused),
+        (google(400, "parameter_unknown"), Kind::Never),
+        // The older part of its interface has no status for a key that is none.
+        (
+            (
+                "google",
+                says(400, include_str!("answers/google-wrong-key.json")),
+            ),
+            Kind::Refused,
+        ),
+    ] {
+        let writer = writer(service, &services.url, PATIENCE);
+        services.misbehave(how.clone());
+        let failure = writer.count(&talk()).await.unwrap_err();
+        assert_eq!(kind(&failure), expected, "{how:?}");
+        services.misbehave(how.clone());
+        let (failure, _) = failure_of(writer.summarize(&talk(), 32_000).await);
+        assert_eq!(kind(&failure), expected, "{how:?}");
     }
 }
 
@@ -558,18 +685,20 @@ async fn an_answer_that_is_none_comes_later() {
             assert_eq!(kind(&failure.unwrap_err()), expected, "{how:?}");
             assert_eq!(services.asked().len(), number + 1, "{how:?}");
         }
-        let claude = claude(&services.url, patience);
-        services.misbehave(one());
-        let failure = soon(claude.count(&talk())).await.unwrap_err();
-        assert_eq!(kind(&failure), expected, "{how:?}, counting");
-        assert_eq!(services.asked().len(), 3, "{how:?}, counting");
-        services.misbehave(one());
-        let (answer, units) = soon(claude.summarize(&talk(), 32_000)).await;
-        let Err(SummaryFailure::Service(failure)) = answer else {
-            panic!("{how:?}: {answer:?}");
-        };
-        assert_eq!((kind(&failure), units), (expected, None), "{how:?}");
-        assert_eq!(services.asked().len(), 4, "{how:?}");
+        for (service, ..) in MODELS {
+            let before = services.asked().len();
+            let what = format!("{service} {how:?}");
+            let writer = writer(service, &services.url, patience);
+            services.misbehave(one());
+            let failure = soon(writer.count(&talk())).await.unwrap_err();
+            assert_eq!(kind(&failure), expected, "{what}, counting");
+            assert_eq!(services.asked().len(), before + 1, "{what}, counting");
+            services.misbehave(one());
+            let answer = soon(writer.summarize(&talk(), 32_000)).await;
+            let (failure, units) = failure_of(answer);
+            assert_eq!((kind(&failure), units), (expected.clone(), None), "{what}");
+            assert_eq!(services.asked().len(), before + 2, "{what}");
+        }
     }
 }
 
@@ -597,11 +726,23 @@ async fn an_answer_of_many_megabytes_is_none() {
     let signature = format!("\"signature\":\"{}", "A".repeat(9 << 20));
     let answer = answer.replace("\"signature\":\"E", &signature);
     services.misbehave(says(200, &answer));
-    let (answer, _) = claude.summarize(&talk(), 32_000).await;
-    let Err(SummaryFailure::Service(failure)) = answer else {
-        panic!("{answer:?}");
-    };
+    let (failure, _) = failure_of(claude.summarize(&talk(), 32_000).await);
     assert_eq!(kind(&failure), Kind::Later(None));
+
+    for (service, counted, answer) in [
+        ("openai", "{\"input_tokens\": 7}", OF_OPENAI),
+        ("google", "{\"totalTokens\": 7}", OF_GOOGLE),
+    ] {
+        let writer = writer(service, &services.url, PATIENCE);
+        services.misbehave(says(200, &long(counted)));
+        let failure = writer.count(&talk()).await.unwrap_err();
+        assert_eq!(kind(&failure), Kind::Later(None), "{service}");
+        for (status, expected) in [(200, Kind::Later(None)), (429, Kind::Busy(None))] {
+            services.misbehave(says(status, &long(answer)));
+            let (failure, _) = failure_of(writer.summarize(&talk(), 32_000).await);
+            assert_eq!(kind(&failure), expected, "{service} {status}");
+        }
+    }
 }
 
 /// It is not the time that makes an answer bad.
@@ -616,11 +757,12 @@ async fn an_answer_that_takes_long_is_one() {
             .await;
         assert_eq!(text(&written.unwrap()), "いち。");
     }
-    services.misbehave(late());
-    let (answer, _) = claude(&services.url, PATIENCE)
-        .summarize(&talk(), 32_000)
-        .await;
-    assert!(answer.is_ok(), "{answer:?}");
+    for (service, ..) in MODELS {
+        services.misbehave(late());
+        let writer = writer(service, &services.url, PATIENCE);
+        let (answer, _) = writer.summarize(&talk(), 32_000).await;
+        assert!(answer.is_ok(), "{service}: {answer:?}");
+    }
 }
 
 /// Only then is it sure that nobody has worked on it.
@@ -636,14 +778,13 @@ async fn whoever_cannot_be_reached_is_busy() {
     }
     let failure = elevenlabs(&url, PATIENCE).forget("abc").await.unwrap_err();
     assert_eq!(kind(&failure), Kind::Busy(None));
-    let claude = claude(&url, PATIENCE);
-    let failure = claude.count(&talk()).await.unwrap_err();
-    assert_eq!(kind(&failure), Kind::Busy(None), "{failure:?}");
-    let (answer, units) = claude.summarize(&talk(), 32_000).await;
-    let Err(SummaryFailure::Service(failure)) = answer else {
-        panic!("{answer:?}");
-    };
-    assert_eq!((kind(&failure), units), (Kind::Busy(None), None));
+    for (service, ..) in MODELS {
+        let writer = writer(service, &url, PATIENCE);
+        let failure = writer.count(&talk()).await.unwrap_err();
+        assert_eq!(kind(&failure), Kind::Busy(None), "{service}: {failure:?}");
+        let (failure, units) = failure_of(writer.summarize(&talk(), 32_000).await);
+        assert_eq!((kind(&failure), units), (Kind::Busy(None), None));
+    }
 }
 
 #[tokio::test]
@@ -686,7 +827,7 @@ async fn what_elevenlabs_keeps_is_deleted_there() {
     assert_eq!(services.asked().len(), before);
 }
 
-/// Written out once more, because the provider keeps it for a day and every change makes a new one.
+/// Written out once more, because Anthropic keeps it for a day and every change makes a new one.
 fn expected_schema() -> Value {
     let (text, line) = (json!({"type": "string"}), json!({"type": "integer"}));
     let list = |required: Value, properties: Value| {
@@ -810,34 +951,235 @@ async fn claude_gets_the_same_request_to_count_and_to_answer() {
     assert_eq!(own, [&json!(32_000), &json!("default"), &json!(true)]);
 }
 
+/// Without a crate that adds something, every header can be named.
+fn has_only(asked: &Asked, expected: [&str; 5]) {
+    let names = asked.headers.keys().map(|name| name.as_str());
+    // It is there or not, depending on what other programs of the workspace want of the same crate.
+    let mut names: Vec<&str> = names.filter(|name| *name != "accept-encoding").collect();
+    names.sort_unstable();
+    assert_eq!(names, expected);
+}
+
+/// All that we send of a talk, as each of them counts it in the tests.
+fn tokens_of(talk: &Talk) -> u64 {
+    (SYSTEM.chars().count() + question(talk).chars().count()) as u64
+}
+
+#[tokio::test]
+async fn openai_gets_the_requests_of_its_pages() {
+    let services = PretendServices::start().await;
+    let openai = writer("openai", &services.url, PATIENCE);
+    // This number is exact there, so nothing is added.
+    assert_eq!(openai.count(&talk()).await, Ok(tokens_of(&talk())));
+    let asked = only_one(&services, "authorization", SUMMARY_KEY);
+    assert_eq!(
+        (asked.method.as_str(), &*asked.uri.to_string()),
+        ("POST", "/v1/responses/input_tokens")
+    );
+    let headers = [
+        "accept",
+        "authorization",
+        "content-length",
+        "content-type",
+        "host",
+    ];
+    has_only(&asked, headers);
+    let format = json!({
+        "type": "json_schema", "name": "summary", "strict": true, "schema": expected_schema()
+    });
+    let mut expected = json!({
+        "model": "gpt-6.2-sol", "instructions": SYSTEM, "input": question(&talk()),
+        "reasoning": {"effort": "medium"}, "text": {"format": format}
+    });
+    assert_eq!(asked.json(), expected);
+
+    let services = PretendServices::start().await;
+    let openai = writer("openai", &services.url, PATIENCE);
+    let (answer, _) = openai.summarize(&talk(), 32_000).await;
+    assert!(answer.is_ok(), "{answer:?}");
+    let asked = only_one(&services, "authorization", SUMMARY_KEY);
+    assert_eq!(
+        (asked.method.as_str(), &*asked.uri.to_string()),
+        ("POST", "/v1/responses")
+    );
+    has_only(&asked, headers);
+    let key = format!("Bearer {SUMMARY_KEY}");
+    assert_eq!(asked.headers["authorization"], &*key);
+    expected["max_output_tokens"] = json!(32_000);
+    // It keeps no answer, and nothing that we have sent is written into a cache.
+    expected["store"] = json!(false);
+    expected["prompt_cache_options"] = json!({"mode": "explicit"});
+    assert_eq!(asked.json(), expected);
+}
+
+#[tokio::test]
+async fn google_gets_the_requests_of_its_pages() {
+    let services = PretendServices::start().await;
+    let google = writer("google", &services.url, PATIENCE);
+    let counted = google.count(&talk()).await.unwrap();
+    let asked = only_one(&services, "x-goog-api-key", SUMMARY_KEY);
+    assert_eq!(
+        (asked.method.as_str(), &*asked.uri.to_string()),
+        ("POST", "/v1/models/gemini-helium:countTokens")
+    );
+    let headers = [
+        "accept",
+        "content-length",
+        "content-type",
+        "host",
+        "x-goog-api-key",
+    ];
+    has_only(&asked, headers);
+    let request = asked.json();
+    let schema = request["contents"][0]["parts"][1]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(schema).unwrap(),
+        expected_schema()
+    );
+    let parts = json!([{"text": SYSTEM}, {"text": schema}, {"text": question(&talk())}]);
+    let expected = json!({"contents": [{"role": "user", "parts": parts}]});
+    assert_eq!(request, expected);
+    // It counts texts, and no interaction, so there is some room for what it adds.
+    let texts = tokens_of(&talk()) + schema.chars().count() as u64;
+    assert_eq!(counted, texts + texts / 20 + 1_000);
+
+    let services = PretendServices::start().await;
+    let google = writer("google", &services.url, PATIENCE);
+    let (answer, _) = google.summarize(&talk(), 32_000).await;
+    assert!(answer.is_ok(), "{answer:?}");
+    let asked = only_one(&services, "x-goog-api-key", SUMMARY_KEY);
+    assert_eq!(
+        (asked.method.as_str(), &*asked.uri.to_string()),
+        ("POST", "/v1/interactions")
+    );
+    has_only(&asked, headers);
+    // It keeps no interaction, and nothing that we have sent is written into a cache.
+    let expected = json!({
+        "model": "gemini-helium", "system_instruction": SYSTEM, "input": question(&talk()),
+        "generation_config": {"max_output_tokens": 32_000, "thinking_level": "medium"},
+        "response_format": {
+            "type": "text", "mime_type": "application/json", "schema": expected_schema()
+        },
+        "store": false, "cache_control": {"mode": "off"}
+    });
+    assert_eq!(asked.json(), expected);
+}
+
+/// And not the usual one, neither to count nor to answer.
+#[tokio::test]
+async fn the_model_of_the_settings_is_asked() {
+    for (service, model) in [
+        ("anthropic", "claude-sonnet-5-6"),
+        ("openai", "gpt-6.3-astra"),
+        ("google", "gemini-4-neon"),
+    ] {
+        let services = PretendServices::start().await;
+        let settings = settings("elevenlabs", service, &services.url).summary;
+        let mut settings = settings.unwrap();
+        settings.model = model.into();
+        let writer = Writer::new(&settings).unwrap().with_patience(PATIENCE);
+        writer.count(&talk()).await.unwrap();
+        let (answer, _) = writer.summarize(&talk(), 32_000).await;
+        assert_eq!(answer.unwrap().model, model);
+        let asked = services.asked();
+        let [counting, summary] = &asked[..] else {
+            panic!("{asked:?}");
+        };
+        match service {
+            // There it stands in the address.
+            "google" => {
+                let address = format!("/v1/models/{model}:countTokens");
+                assert_eq!(counting.uri.path(), address);
+            }
+            _ => assert_eq!(counting.json()["model"], model),
+        }
+        assert_eq!(summary.json()["model"], model);
+    }
+}
+
 #[tokio::test]
 async fn a_summary_is_worked_out_from_the_lines() {
     let services = PretendServices::start().await;
-    let claude = claude(&services.url, PATIENCE);
-    let tokens = claude.count(&talk()).await.unwrap();
-    let (answer, units) = claude.summarize(&talk(), 64_000).await;
-    let Answered { draft, model } = answer.unwrap();
-    assert_eq!(model, "claude-opus-5-6");
-    assert_eq!(units, Some(Units(tokens + 5 * WRITTEN_TOKENS)));
-    assert_eq!(services.asked().pop().unwrap().json()["max_tokens"], 64_000);
-    let summary = checked(draft, &talk(), UnixMillis(7));
-    assert_eq!(summary.overview, "2人が3行を話しました。");
-    let topics: Vec<_> = (summary.topics.iter())
-        .map(|topic| (&*topic.title, &*topic.text, topic.start_ms))
-        .collect();
-    let expected = [
-        ("参加者Aの話", "こんばんは。", Some(3_000)),
-        ("参加者Bの話", "本を読みました。", Some(5_000)),
-        ("どこにもない話", "その行はありません。", None),
-    ];
-    assert_eq!(topics, expected);
-    let actions: Vec<_> = (summary.actions.iter())
-        .map(|action| (action.who.as_deref(), action.start_ms))
-        .collect();
-    assert_eq!(
-        actions,
-        [(Some("参加者A"), Some(9_000)), (None, Some(9_000))]
-    );
+    for (service, name, usual_model) in MODELS {
+        let writer = writer(service, &services.url, PATIENCE);
+        assert_eq!((writer.id(), writer.name()), (service, name));
+        let (answer, units) = writer.summarize(&talk(), 64_000).await;
+        let Answered { draft, model } = answer.unwrap();
+        assert_eq!(model, usual_model);
+        // What the model has thought is in it, wherever the provider says it.
+        let expected = Units(tokens_of(&talk()) + 5 * WRITTEN_TOKENS);
+        assert_eq!(units, Some(expected), "{service}");
+        let request = services.asked().pop().unwrap().json();
+        let max_tokens = match service {
+            "anthropic" => &request["max_tokens"],
+            "openai" => &request["max_output_tokens"],
+            _ => &request["generation_config"]["max_output_tokens"],
+        };
+        assert_eq!(max_tokens, 64_000);
+        let summary = checked(draft, &talk(), UnixMillis(7));
+        assert_eq!(summary.overview, "2人が3行を話しました。");
+        let topics: Vec<_> = (summary.topics.iter())
+            .map(|topic| (&*topic.title, &*topic.text, topic.start_ms))
+            .collect();
+        let expected = [
+            ("参加者Aの話", "こんばんは。", Some(3_000)),
+            ("参加者Bの話", "本を読みました。", Some(5_000)),
+            ("どこにもない話", "その行はありません。", None),
+        ];
+        assert_eq!(topics, expected);
+        let actions: Vec<_> = (summary.actions.iter())
+            .map(|action| (action.who.as_deref(), action.start_ms))
+            .collect();
+        assert_eq!(
+            actions,
+            [(Some("参加者A"), Some(9_000)), (None, Some(9_000))]
+        );
+    }
+}
+
+const OF_OPENAI: &str = include_str!("answers/openai-summary.json");
+const OF_GOOGLE: &str = include_str!("answers/google-summary.json");
+
+/// What a model has thought and what it says on the way are no part of it.
+#[tokio::test]
+async fn the_answers_of_openai_and_google_are_read() {
+    let services = PretendServices::start().await;
+    for (service, answer, model, expected) in [
+        (
+            "openai",
+            OF_OPENAI,
+            "gpt-6.2-sol",
+            Tokens {
+                read: 535,
+                written: 264,
+            },
+        ),
+        // Here the thinking and what tools have read are numbers of their own.
+        (
+            "google",
+            OF_GOOGLE,
+            "gemini-helium",
+            Tokens {
+                read: 530 + 5,
+                written: 84 + 180,
+            },
+        ),
+    ] {
+        let writer = writer(service, &services.url, PATIENCE);
+        services.misbehave(says(200, &answer.replace(model, "one-that-has-answered")));
+        let (answered, tokens) = writer.ask(&talk(), 32_000).await;
+        let answered = answered.unwrap();
+        assert_eq!(answered.model, "one-that-has-answered");
+        assert_eq!(answered.draft.overview, "本の話をしました。");
+        assert_eq!(answered.draft.topics[0].title, "田んぼの本");
+        assert_eq!(tokens, Some(expected), "{service}");
+        assert_eq!(expected.units(), Units(535 + 5 * 264));
+
+        // Nobody knows then what is billed, so what was reserved goes on to count.
+        services.misbehave(says(200, &answer.replace("\"usage\"", "\"other\"")));
+        let (answered, tokens) = writer.ask(&talk(), 32_000).await;
+        assert_eq!((answered.is_ok(), tokens), (true, None), "{service}");
+    }
 }
 
 /// Each of them has the whole text of a summary, and it counts for nothing.
@@ -889,6 +1231,174 @@ async fn only_an_answer_that_the_model_has_ended_counts() {
     assert_eq!(units, Some(Units(535 + 5 * 264)));
 }
 
+/// The same for the other two. What has completed is an answer, and everything else has a reason of its own.
+#[tokio::test]
+async fn only_what_openai_and_google_have_completed_counts() {
+    use SummaryFailure::{Declined, TooShort, Unusable};
+    let services = PretendServices::start().await;
+    for service in ["openai", "google"] {
+        let writer = writer(service, &services.url, PATIENCE);
+        let billed = Some(Units(tokens_of(&talk()) + 5 * WRITTEN_TOKENS));
+        for (how, expected) in [
+            (Misbehaviour::Refusal, Declined),
+            (Misbehaviour::MaxTokens, TooShort),
+        ] {
+            let before = services.asked().len();
+            services.misbehave([how]);
+            let answer = writer.summarize(&talk(), 32_000).await;
+            assert_eq!(answer, (Err(expected), billed), "{service}");
+            assert_eq!(services.asked().len(), before + 1);
+        }
+    }
+
+    let other_status = || Err(Unusable("another status"));
+    let not_the_form = || Err(Unusable("not in the form of the schema"));
+    let billed = Some(Units(535 + 5 * 264));
+    let openai = writer("openai", &services.url, PATIENCE);
+    let with = |status: &str, reason: &str| {
+        // The first one is that of the whole answer.
+        let answer = OF_OPENAI.replacen("completed\",", &format!("{status}\","), 1);
+        let reason = format!("\"incomplete_details\": {reason}");
+        answer.replace("\"incomplete_details\": null", &reason)
+    };
+    for (answer, expected) in [
+        (
+            with("incomplete", "{\"reason\": \"max_output_tokens\"}"),
+            Err(TooShort),
+        ),
+        (
+            with("incomplete", "{\"reason\": \"content_filter\"}"),
+            Err(Declined),
+        ),
+        (
+            with("incomplete", "{\"reason\": \"something_new\"}"),
+            other_status(),
+        ),
+        (with("incomplete", "null"), other_status()),
+        (with("in_progress", "null"), other_status()),
+        (with("cancelled", "null"), other_status()),
+        (with("something_new", "null"), other_status()),
+        // Its page does not promise that there is one.
+        (
+            OF_OPENAI.replacen("\"status\"", "\"other\"", 1),
+            other_status(),
+        ),
+        (OF_OPENAI.replace("overview", "summary"), not_the_form()),
+        (OF_OPENAI.replace("output_text", "new_text"), not_the_form()),
+        (
+            OF_OPENAI.replace("final_answer", "commentary"),
+            not_the_form(),
+        ),
+    ] {
+        services.misbehave(says(200, &answer));
+        let answered = openai.summarize(&talk(), 32_000).await;
+        assert_eq!(answered, (expected, billed), "{answer}");
+    }
+
+    let google = writer("google", &services.url, PATIENCE);
+    let with = |status: &str| OF_GOOGLE.replace("completed", status);
+    for (answer, expected) in [
+        (with("incomplete"), Err(TooShort)),
+        // It has written as much as fits into one answer of this model.
+        (with("requires_continuation"), Err(TooShort)),
+        (with("requires_action"), other_status()),
+        (with("in_progress"), other_status()),
+        (with("cancelled"), other_status()),
+        (with("something_new"), other_status()),
+        (OF_GOOGLE.replace("overview", "summary"), not_the_form()),
+        (
+            OF_GOOGLE.replace("model_output", "new_output"),
+            not_the_form(),
+        ),
+    ] {
+        services.misbehave(says(200, &answer));
+        let answered = google.summarize(&talk(), 32_000).await;
+        assert_eq!(answered, (expected, billed), "{answer}");
+    }
+}
+
+/// Then it is the talk, and to try it again would change nothing. Or it is something else, and has the end that it has with
+/// a status of its own.
+#[tokio::test]
+async fn openai_and_google_say_in_an_answer_why_they_have_failed() {
+    let services = PretendServices::start().await;
+    let of_openai = |code: &str| {
+        let error = format!("\"error\": {{\"code\": \"{code}\", \"message\": \"秘密\"}}");
+        let answer = OF_OPENAI.replacen("completed\",", "failed\",", 1);
+        answer.replace("\"error\": null", &error)
+    };
+    let of_google = |status: &str, code: &str| {
+        let errors =
+            format!("\"errors\": [{{\"code\": \"{code}\", \"message\": \"秘密\"}}], \"steps\"");
+        let answer = OF_GOOGLE.replace("completed", status);
+        answer.replace("\"steps\"", &errors)
+    };
+    let billed = Some(Units(535 + 5 * 264));
+    for (service, answer, expected) in [
+        ("openai", of_openai("server_error"), Kind::Later(None)),
+        (
+            "openai",
+            of_openai("rate_limit_exceeded"),
+            Kind::Later(None),
+        ),
+        ("openai", of_openai("something_new"), Kind::Later(None)),
+        ("openai", of_openai("insufficient_quota"), Kind::Limit),
+        (
+            "openai",
+            of_openai("data_residency_mismatch"),
+            Kind::Refused,
+        ),
+        (
+            "google",
+            of_google("failed", "api_error"),
+            Kind::Later(None),
+        ),
+        ("google", of_google("failed", ""), Kind::Later(None)),
+        ("google", of_google("failed", "quota_exceeded"), Kind::Limit),
+    ] {
+        services.misbehave(says(200, &answer));
+        let writer = writer(service, &services.url, PATIENCE);
+        let (failure, units) = failure_of(writer.summarize(&talk(), 32_000).await);
+        assert_eq!((kind(&failure), units), (expected, billed), "{answer}");
+        assert!(said(&failure).contains("秘密"), "{}", said(&failure));
+    }
+
+    let error = |code: &str| {
+        let code = code.to_owned();
+        [Misbehaviour::Says {
+            status: 400,
+            body: json!({"error": {"code": code, "message": "a"}}).to_string(),
+        }]
+    };
+    for (service, how, units) in [
+        ("openai", says(200, &of_openai("invalid_prompt")), billed),
+        ("openai", says(200, &of_openai("bio_policy")), billed),
+        ("openai", error("invalid_prompt"), None),
+        ("openai", error("misalignment_policy_violation"), None),
+        (
+            "google",
+            says(200, &of_google("failed", "prohibited_content")),
+            billed,
+        ),
+        // One page has an address there, and none says which status stands beside it.
+        (
+            "google",
+            says(
+                200,
+                &of_google("incomplete", "https://example.com/errors/safety"),
+            ),
+            billed,
+        ),
+        ("google", error("content_blocked"), Some(Units(0))),
+        ("google", error("jailbreak"), Some(Units(0))),
+    ] {
+        services.misbehave(how.clone());
+        let writer = writer(service, &services.url, PATIENCE);
+        let answer = writer.summarize(&talk(), 32_000).await;
+        assert_eq!(answer, (Err(SummaryFailure::Declined), units), "{how:?}");
+    }
+}
+
 #[tokio::test]
 async fn whoever_answers_for_another_one_is_named_and_both_are_paid() {
     let services = PretendServices::start().await;
@@ -934,10 +1444,7 @@ async fn an_error_in_the_middle_of_an_answer_is_none_of_the_beginning() {
     ] {
         let before = services.asked().len();
         services.misbehave(says(200, &overloaded.replace("overloaded_error", error)));
-        let (answer, units) = claude.summarize(&talk(), 32_000).await;
-        let Err(SummaryFailure::Service(failure)) = answer else {
-            panic!("{error}: {answer:?}");
-        };
+        let (failure, units) = failure_of(claude.summarize(&talk(), 32_000).await);
         assert_eq!((kind(&failure), units), (expected, None), "{error}");
         assert_eq!(services.asked().len(), before + 1, "{error}");
     }
@@ -978,6 +1485,110 @@ async fn the_pretend_services_are_strict() {
         let asked = services.asked().pop().unwrap();
         assert_eq!(asked.complaint.as_deref(), Some(expected));
     }
+
+    // One thing is wrong in each of these, and everything else as we send it.
+    let openai = json!({
+        "model": "gpt-6.2-sol", "instructions": "a", "input": question(&talk()),
+        "reasoning": {"effort": "medium"},
+        "text": {"format": {
+            "type": "json_schema", "name": "summary", "strict": true, "schema": expected_schema()
+        }},
+        "max_output_tokens": 32_000, "store": false, "prompt_cache_options": {"mode": "explicit"}
+    });
+    let google = json!({
+        "model": "gemini-helium", "system_instruction": "a", "input": question(&talk()),
+        "generation_config": {"max_output_tokens": 32_000, "thinking_level": "medium"},
+        "response_format": {
+            "type": "text", "mime_type": "application/json", "schema": expected_schema()
+        },
+        "store": false, "cache_control": {"mode": "off"}
+    });
+    let bearer = ("authorization", "Bearer key");
+    let goog = ("x-goog-api-key", "key");
+    let responses = ("/v1/responses", bearer, &openai);
+    let interactions = ("/v1/interactions", goog, &google);
+    let with = |request: &Value, name: &str, value: Value| {
+        let mut request = request.clone();
+        request[name] = value;
+        request
+    };
+    for ((path, (header, key), request), name, value, expected) in [
+        (responses, "", Value::Null, None),
+        (
+            ("/v1/responses", goog, &openai),
+            "",
+            Value::Null,
+            Some("no key in authorization"),
+        ),
+        (
+            ("/v1/responses", ("authorization", "key"), &openai),
+            "",
+            Value::Null,
+            Some("a key without Bearer"),
+        ),
+        (responses, "store", json!(true), Some("store is not false")),
+        (
+            responses,
+            "temperature",
+            json!(1),
+            Some("an unknown field: [\"temperature\"]"),
+        ),
+        // To count it is another request.
+        (
+            ("/v1/responses/input_tokens", bearer, &openai),
+            "",
+            Value::Null,
+            Some("an unknown field: [\"max_output_tokens\", \"prompt_cache_options\", \"store\"]"),
+        ),
+        (interactions, "", Value::Null, None),
+        (
+            ("/v1/interactions", bearer, &google),
+            "",
+            Value::Null,
+            Some("no key in x-goog-api-key"),
+        ),
+        (
+            ("/v1/interactions?key=key", goog, &google),
+            "",
+            Value::Null,
+            Some("something behind the address"),
+        ),
+        (
+            interactions,
+            "store",
+            json!(true),
+            Some("store is not false"),
+        ),
+        (
+            interactions,
+            "stream",
+            json!(true),
+            Some("an unknown field: [\"stream\"]"),
+        ),
+        (
+            ("/v1beta/interactions", goog, &google),
+            "",
+            Value::Null,
+            Some("no such address"),
+        ),
+        (
+            ("/v1/models/gemini-helium:countTokens", goog, &google),
+            "",
+            Value::Null,
+            Some("no contents"),
+        ),
+    ] {
+        let request = match name {
+            "" => request.clone(),
+            name => with(request, name, value),
+        };
+        let asked = client.post(format!("{}{path}", services.url));
+        let asked = asked.header(header, key).json(&request);
+        let is_ok = asked.send().await.unwrap().status().is_success();
+        let complaint = services.asked().pop().unwrap().complaint;
+        assert_eq!(complaint.as_deref(), expected, "{path} {name}");
+        assert_eq!(is_ok, expected.is_none(), "{path} {name}");
+    }
 }
 
 /// A recording of the first person: three seconds, a pause, and two more.
@@ -1003,6 +1614,14 @@ fn variables(service: &str, services: &PretendServices) -> [(&'static str, Strin
         ("SUMMARY_KEY", SUMMARY_KEY.to_owned()),
         ("SUMMARY_URL", services.url.clone()),
     ]
+}
+
+/// With a summary by this one. Without the setting, as before there was one, it is Anthropic.
+fn with_summary_by(
+    service: &str,
+    variables: &[(&'static str, String)],
+) -> Vec<(&'static str, String)> {
+    [variables, &[("SUMMARY_SERVICE", service.to_owned())]].concat()
 }
 
 /// In this folder, with nothing in the environment but these variables. It has no database.
@@ -1234,6 +1853,25 @@ async fn summary_test_prints_a_summary_with_its_tokens() {
         out.contains(&format!(" tokens in, {} tokens out\n", 2 * WRITTEN_TOKENS)),
         "{out}"
     );
+
+    // Whoever else makes it, it looks the same.
+    for (service, name, model) in MODELS {
+        let services = PretendServices::start().await;
+        let variables = with_summary_by(service, &self::variables("azure", &services));
+        let (went_well, out, error) =
+            told(&run(folder.path(), &["summary-test"], &variables).await);
+        assert!(went_well, "{service}: {out}{error}");
+        for expected in [
+            "\n要約\n2人が12行を話しました。\n",
+            &format!("\n{model} has answered in "),
+            &format!("\n{tokens} tokens in, {WRITTEN_TOKENS} tokens out\n"),
+        ] {
+            assert!(out.contains(expected), "{expected}: {out}");
+        }
+        let end = format!("look into the account at {name} for what this has cost\n");
+        assert!(out.ends_with(&end), "{out}");
+        assert_eq!(services.asked().len(), 2);
+    }
 }
 
 #[tokio::test]
@@ -1274,6 +1912,43 @@ async fn summary_test_says_what_went_wrong() {
             "{out}"
         );
         assert_eq!(services.asked().len(), before + 2);
+    }
+
+    for (service, how, expected) in [
+        (
+            "openai",
+            Misbehaviour::Refusal,
+            "OpenAI: the model has declined",
+        ),
+        (
+            "google",
+            Misbehaviour::MaxTokens,
+            "Google: the answer was cut off at 32000 tokens",
+        ),
+        (
+            "openai",
+            Misbehaviour::OutOfMoney,
+            "OpenAI: no money or no quota is left there. 429",
+        ),
+        (
+            "google",
+            Misbehaviour::OutOfMoney,
+            "Google: no money or no quota is left there. 429",
+        ),
+        // Such as a model that it does not have.
+        (
+            "openai",
+            Misbehaviour::Status {
+                status: 404,
+                retry_after: None,
+            },
+            "OpenAI: it does not take the key, the address or the model. 404",
+        ),
+    ] {
+        services.misbehave_at(Wanted::Summary, [how]);
+        let variables = with_summary_by(service, &variables);
+        let (went_well, _, error) = told(&run(folder.path(), &["summary-test"], &variables).await);
+        assert!(!went_well && error.contains(expected), "{error}");
     }
 
     // It would cost more than any order of a server can.
@@ -1327,8 +2002,11 @@ async fn a_file_of_settings_takes_the_place_of_everything_else() {
         lines.collect()
     };
     let of_first = variables("elevenlabs", &first);
-    let of_second =
-        variables("azure", &second).map(|(name, value)| (name, value.replace("letmein", "other")));
+    // The first one has a summary by Anthropic, and that is nothing for this one.
+    let of_second = with_summary_by("openai", &variables("azure", &second));
+    let of_second: Vec<(&str, String)> = (of_second.into_iter())
+        .map(|(name, value)| (name, value.replace("letmein", "other")))
+        .collect();
     let path = folder.path().join(".env.azure");
     std::fs::write(&path, as_file(&of_second)).unwrap();
     for from_env_file in [true, false] {
@@ -1355,6 +2033,8 @@ async fn a_file_of_settings_takes_the_place_of_everything_else() {
     assert_eq!(first.asked().len(), 0);
     let asked = second.asked();
     assert_eq!(asked.len(), 6);
+    let providers: Vec<Provider> = asked.iter().filter_map(|asked| asked.provider).collect();
+    assert_eq!(providers, [Provider::OpenAi; 4]);
     for asked in &asked {
         let key = asked
             .headers
@@ -1405,9 +2085,14 @@ async fn no_proxy_gets_what_is_for_a_service_on_this_computer() {
     let proxy = PretendServices::start().await;
     let proxies = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
     let proxies = proxies.map(|name| (name, proxy.url.clone()));
-    for (service, count) in [("elevenlabs", 2), ("azure", 1)] {
+    for (service, summary, count) in [
+        ("elevenlabs", "anthropic", 2),
+        ("azure", "openai", 1),
+        ("azure", "google", 1),
+    ] {
         let services = PretendServices::start().await;
-        let variables = [&variables(service, &services)[..], &proxies].concat();
+        let variables = with_summary_by(summary, &variables(service, &services));
+        let variables = [&variables[..], &proxies].concat();
         for (arguments, count) in [
             (&["speech-test", "participant-1.wav"][..], count),
             (&["summary-test"], count + 2),

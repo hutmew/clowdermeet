@@ -1,4 +1,4 @@
-// The speech services and the one for summaries as a small HTTP server of our own on 127.0.0.1, which passes nothing on.
+// The speech services and those for summaries as a small HTTP server of our own on 127.0.0.1, which passes nothing on.
 // So no test ever asks a real one, or needs a key. The tests in Rust have one like it in
 // crates/server/tests/support/services.rs, which knows more ways to misbehave.
 //
@@ -17,17 +17,22 @@ export const voices: Record<number, string[]> = {
   440: ["un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix"],
 };
 
-/** Which speech service it is. Both are here at the same time, at addresses of their own. */
+/** Which speech service it is. All of them are here at the same time, at addresses of their own. */
 export type SpeechService = "elevenlabs" | "azure";
-export type Service = SpeechService | "anthropic";
+/** Whose model writes the summaries. */
+export type SummaryService = "anthropic" | "openai" | "google";
+export type Service = SpeechService | SummaryService;
 /** Each takes its own and no other one, so a key that goes to the wrong service is noticed. */
 export const keys: Record<Service, string> = {
   elevenlabs: "elevenlabs-of-the-tests",
   azure: "azure-of-the-tests",
   anthropic: "anthropic-of-the-tests",
+  openai: "openai-of-the-tests",
+  google: "google-of-the-tests",
 };
 /** The models that our server asks for. */
 const [scribe, maiTranscribe] = ["scribe_v3", "MAI-Transcribe-2.5"];
+const [opus, sol, helium] = ["claude-opus-5-6", "gpt-6.2-sol", "gemini-helium"];
 
 export type Wanted = "transcript" | "deleting" | "counting" | "summary";
 /** What it does with one request in place of its answer. Null: nothing but answering. */
@@ -155,10 +160,10 @@ export class PretendServices {
           return JSON.stringify(write(hear(samples), samples.length / 16, id));
         };
       } else {
-        const { model, tokens, question } = forClaude(headers, body, wanted === "counting");
+        const counts = wanted === "counting";
+        const { question, count, write } = models[service as SummaryService](headers, body, counts);
         asked.lines = question.lines;
-        answer = () =>
-          wanted === "counting" ? JSON.stringify({ input_tokens: tokens }) : summary(question, model, tokens);
+        answer = () => (counts ? JSON.stringify(count) : write(draftOf(question)));
       }
     } catch (error) {
       asked.complaint = error instanceof Error ? error.message : String(error);
@@ -168,7 +173,7 @@ export class PretendServices {
     if (how === "silence") return;
     if (how && typeof how === "object") return say(how.status, JSON.stringify({ error: { message: "not now" } }));
     const text = answer();
-    const type = wanted === "summary" ? "text/event-stream" : "application/json";
+    const type = service === "anthropic" && wanted === "summary" ? "text/event-stream" : "application/json";
     if (how !== "half an answer") return say(200, text, type);
     // The first half has to be on its way before the connection ends.
     response.writeHead(200, { "content-type": type });
@@ -181,6 +186,10 @@ const addresses: Record<string, [Service, Wanted]> = {
   "POST /speechtotext/transcriptions:transcribe?api-version=2025-10-15": ["azure", "transcript"],
   "POST /v1/messages/count_tokens": ["anthropic", "counting"],
   "POST /v1/messages": ["anthropic", "summary"],
+  "POST /v1/responses/input_tokens": ["openai", "counting"],
+  "POST /v1/responses": ["openai", "summary"],
+  [`POST /v1/models/${helium}:countTokens`]: ["google", "counting"],
+  "POST /v1/interactions": ["google", "summary"],
 };
 
 /** The key of this service stands in the header where the service looks for it, and in no other one. */
@@ -189,6 +198,8 @@ function hasKey(headers: IncomingMessage["headers"], service: Service) {
     elevenlabs: ["xi-api-key", keys.elevenlabs],
     azure: ["ocp-apim-subscription-key", keys.azure],
     anthropic: ["authorization", `Bearer ${keys.anthropic}`],
+    openai: ["authorization", `Bearer ${keys.openai}`],
+    google: ["x-goog-api-key", keys.google],
   } as const;
   const [name, expected] = places[service];
   const all = [...Object.values(places).map(([name]) => name), "x-api-key"];
@@ -381,11 +392,26 @@ function sentences({ hertz, fromMs, toMs }: Stretch): { words: Word[]; hasSpaces
 
 type Question = { terms: string[]; lines: Said[] };
 
+type ForSummary = {
+  question: Question;
+  /** The answer to whoever only wants to have the tokens counted. Here each letter is one. */
+  count: unknown;
+  /** The answer with this summary, in the form of the service. */
+  write: (draft: string) => string;
+};
+
+/** How each of them reads a request. */
+const models: Record<SummaryService, (headers: IncomingMessage["headers"], body: Buffer, counts: boolean) => ForSummary> = {
+  anthropic: forClaude,
+  openai: forOpenAi,
+  google: forGoogle,
+};
+
 /** As its pages have it, with what we want of it: https://platform.claude.com/docs/en/api/messages */
-function forClaude(headers: IncomingMessage["headers"], body: Buffer, counts: boolean) {
+function forClaude(headers: IncomingMessage["headers"], body: Buffer, counts: boolean): ForSummary {
   must("anthropic-version" in headers, "no anthropic-version");
   const { model, system, output_config, messages, ...more } = JSON.parse(body.toString());
-  must(/^claude-/.test(model), "no such model");
+  must(model === opus, "no such model");
   must(typeof system === "string", "no system prompt");
   must(output_config?.effort === "medium" && output_config.format?.type === "json_schema", "another effort, or no schema");
   must(messages?.length === 1 && messages[0].role === "user", "not one message");
@@ -399,8 +425,75 @@ function forClaude(headers: IncomingMessage["headers"], body: Buffer, counts: bo
   } else {
     must(isDeepStrictEqual(more, {}), `an unknown field: ${Object.keys(more).join()}`);
   }
-  // Here each letter is a token.
-  return { model: model as string, tokens: [...system, ...text].length, question: read(text) };
+  const tokens = [...system, ...text].length;
+  return { question: read(text), count: { input_tokens: tokens }, write: (draft) => ofClaude(draft, tokens) };
+}
+
+/** A schema that says of everything in it that it has to be there, and that nothing else may be. */
+function isSchema(schema: any): boolean {
+  if (schema?.type === "array") return isSchema(schema.items);
+  if (schema?.type !== "object") return [schema?.type].flat().every((type) => ["string", "integer", "null"].includes(type));
+  const { properties = {}, required, additionalProperties } = schema;
+  const isWhole = isDeepStrictEqual(Object.keys(properties).toSorted(), required?.toSorted()) && additionalProperties === false;
+  return isWhole && Object.values(properties).every(isSchema);
+}
+
+/** As its pages have it, with what we want of it: https://developers.openai.com/api/reference/resources/responses/methods/create */
+function forOpenAi(headers: IncomingMessage["headers"], body: Buffer, counts: boolean): ForSummary {
+  must(headers["content-type"] === "application/json", "no JSON");
+  const { model, instructions, input, reasoning, text, ...more } = JSON.parse(body.toString());
+  must(model === sol, "no such model");
+  must(typeof instructions === "string" && typeof input === "string", "no instructions, or no input");
+  must(isDeepStrictEqual(reasoning, { effort: "medium" }), "another effort");
+  const { schema, ...format } = text?.format ?? {};
+  const expected = { type: "json_schema", name: "summary", strict: true };
+  must(isDeepStrictEqual(format, expected) && Object.keys(text).length === 1 && isSchema(schema), "another format, or no schema");
+  if (!counts) {
+    const { max_output_tokens, store, prompt_cache_options, ...unknown } = more;
+    must(max_output_tokens >= 16 && max_output_tokens <= 128_000, "no max_output_tokens");
+    must(store === false, "it would keep the answer");
+    must(isDeepStrictEqual(prompt_cache_options, { mode: "explicit" }), "it would write the question into a cache");
+    must(isDeepStrictEqual(unknown, {}), `an unknown field: ${Object.keys(unknown).join()}`);
+  } else {
+    must(isDeepStrictEqual(more, {}), `an unknown field: ${Object.keys(more).join()}`);
+  }
+  const tokens = [...instructions, ...input].length;
+  return {
+    question: read(input),
+    count: { object: "response.input_tokens", input_tokens: tokens },
+    write: (draft) => ofOpenAi(draft, tokens),
+  };
+}
+
+/** As its pages have it, with what we want of it: https://aistudio.google.com/api-reference/interactions-api/create-interaction?api-version=v1 */
+function forGoogle(headers: IncomingMessage["headers"], body: Buffer, counts: boolean): ForSummary {
+  must(headers["content-type"] === "application/json", "no JSON");
+  const request = JSON.parse(body.toString());
+  if (counts) {
+    // Of an older part of its interface, which knows texts and no interactions. The model stands in the address.
+    const texts: unknown[] = request.contents?.[0]?.parts?.map(({ text }: { text: unknown }) => text) ?? [];
+    const expected = { contents: [{ role: "user", parts: texts.map((text) => ({ text })) }] };
+    must(isDeepStrictEqual(request, expected), "something else than one content of texts");
+    must(texts.length === 3 && texts.every((text) => typeof text === "string"), "not three texts");
+    const [system, schema, input] = texts as string[];
+    must(isSchema(JSON.parse(schema!)), "no schema");
+    const tokens = [...system!, ...schema!, ...input!].length;
+    return { question: read(input!), count: { totalTokens: tokens }, write: () => "" };
+  }
+  const { model, system_instruction, input, generation_config, response_format, store, cache_control, ...unknown } = request;
+  must(model === helium, "no such model");
+  must(typeof system_instruction === "string" && typeof input === "string", "no system_instruction, or no input");
+  const { max_output_tokens, ...generation } = generation_config ?? {};
+  must(max_output_tokens >= 1 && max_output_tokens <= 65_536, "no max_output_tokens");
+  must(isDeepStrictEqual(generation, { thinking_level: "medium" }), "another thinking_level");
+  const { schema, ...format } = response_format ?? {};
+  const expected = { type: "text", mime_type: "application/json" };
+  must(isDeepStrictEqual(format, expected) && isSchema(schema), "another format, or no schema");
+  must(store === false, "it would keep the interaction");
+  must(isDeepStrictEqual(cache_control, { mode: "off" }), "it would write the question into a cache");
+  must(isDeepStrictEqual(unknown, {}), `an unknown field: ${Object.keys(unknown).join()}`);
+  const tokens = [...system_instruction, ...input].length;
+  return { question: read(input), count: null, write: (draft) => ofGoogle(draft, tokens) };
 }
 
 function read(text: string): Question {
@@ -419,20 +512,59 @@ function read(text: string): Question {
   };
 }
 
-/** The first line of each speaker is a topic. An answer as a stream: https://platform.claude.com/docs/en/build-with-claude/streaming */
-function summary({ terms, lines }: Question, model: string, tokens: number): string {
+/** The first line of each speaker is a topic. */
+function draftOf({ terms, lines }: Question): string {
   const speakers = [...new Set(lines.map(({ name }) => name))];
   const topics = speakers.map((speaker) => {
     const at = lines.findIndex(({ name }) => name === speaker);
     return { title: `${speaker}の話`, text: lines[at]!.text, line: at + 1 };
   });
-  const draft = JSON.stringify({
+  return JSON.stringify({
     overview: `${speakers.length}人が${lines.length}行を話しました。`,
     topics,
     mentions: terms.slice(0, 1).map((name) => ({ name, note: "はじめの用語。", line: 1 })),
     decisions: [],
     actions: [{ text: "また話す。", who: speakers[0] ?? null, line: lines.length }],
   });
+}
+
+/** What the model has thought comes first, and then a message. */
+function ofOpenAi(draft: string, tokens: number): string {
+  const content = [{ type: "output_text", text: draft, annotations: [], logprobs: [] }];
+  return JSON.stringify({
+    id: "resp_1",
+    object: "response",
+    status: "completed",
+    error: null,
+    incomplete_details: null,
+    model: sol,
+    output: [
+      { type: "reasoning", id: "rs_1", summary: [], content: null },
+      { type: "message", id: "msg_1", status: "completed", role: "assistant", phase: "final_answer", content },
+    ],
+    store: false,
+    usage: { input_tokens: tokens, output_tokens: 500, output_tokens_details: { reasoning_tokens: 300 }, total_tokens: tokens + 500 },
+  });
+}
+
+/** What the model has thought is a step of its own, and its tokens are not among those of the output. */
+function ofGoogle(draft: string, tokens: number): string {
+  return JSON.stringify({
+    id: "v1_1",
+    object: "interaction",
+    status: "completed",
+    model: helium,
+    steps: [
+      { type: "thought", signature: "c2lnbmVk" },
+      { type: "model_output", content: [{ type: "text", text: draft }] },
+    ],
+    usage: { total_input_tokens: tokens, total_output_tokens: 200, total_thought_tokens: 300, total_tokens: tokens + 500 },
+  });
+}
+
+/** An answer as a stream: https://platform.claude.com/docs/en/build-with-claude/streaming */
+function ofClaude(draft: string, tokens: number): string {
+  const model = opus;
   const usage = { input_tokens: tokens, output_tokens: 500 };
   const iterations = [
     { type: "message", model, ...usage, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },

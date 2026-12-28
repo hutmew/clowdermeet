@@ -11,7 +11,8 @@ use anthropic::types::messages::{MessageCreateParams, MessageParam, Model};
 use clowdermeet_protocol::*;
 use clowdermeet_server::logging::subscriber;
 use clowdermeet_server::mail::SendFailure;
-use clowdermeet_server::transcripts::speech::{ServiceFailure, Word, Written};
+use clowdermeet_server::transcripts::asking::ServiceFailure;
+use clowdermeet_server::transcripts::speech::{Word, Written};
 use clowdermeet_server::transcripts::summary::{SummaryFailure, Units};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
@@ -787,15 +788,26 @@ impl Show {
 #[tokio::test]
 async fn nothing_that_was_said_is_in_the_log_of_the_program() {
     let _alone = ALONE.lock().await;
-    use Misbehaviour::{HalfAnAnswer, OutOfMoney, Refusal, SchemaEnforcementFailed, Status};
+    use Misbehaviour::{
+        Failed, HalfAnAnswer, MaxTokens, OutOfMoney, Refusal, SchemaEnforcementFailed, Status,
+    };
     let status = |status| Status {
         status,
         retry_after: None,
     };
-    for wanted in ["trace", "anthropic=debug"] {
+    for (wanted, provider) in [
+        ("trace", "anthropic"),
+        ("anthropic=debug", "anthropic"),
+        ("trace", "openai"),
+        ("trace", "google"),
+    ] {
         let services = PretendServices::start().await;
         let mut show = Show::begin().await;
-        let variables = [("RUST_LOG", wanted), ("NO_COLOR", "1")];
+        let variables = [
+            ("RUST_LOG", wanted),
+            ("NO_COLOR", "1"),
+            ("SUMMARY_SERVICE", provider),
+        ];
         let running = InItsPlace::of(&mut show.server, &services, &variables).await;
         for (rest, wanted, how, expected) in [
             // It has a hole then, and no summary.
@@ -837,11 +849,16 @@ async fn nothing_that_was_said_is_in_the_log_of_the_program() {
                 [None, Some("internal")],
             ),
             ("summary", Wanted::Summary, vec![status(529)], [None, None]),
+            ("summary", Wanted::Summary, vec![Failed], [None, None]),
         ] {
             services.misbehave_at(wanted, how);
             if rest == "transcript" {
                 services.misbehave_at(Wanted::Deleting, [status(500)]);
-                services.misbehave_at(Wanted::Summary, [SchemaEnforcementFailed, Refusal]);
+                let first = match provider {
+                    "anthropic" => SchemaEnforcementFailed,
+                    _ => MaxTokens,
+                };
+                services.misbehave_at(Wanted::Summary, [first, Refusal]);
             }
             let [transcript, summary] = show.order(rest).await;
             assert_eq!(transcript.as_deref(), expected[0], "{rest}");
@@ -926,6 +943,14 @@ async fn neither_a_crash_nor_the_database_says_in_the_log_what_was_said() {
                     said: said(),
                     after,
                     timed_out,
+                },
+                "service_unavailable",
+                "service_unavailable",
+            ),
+            (
+                ServiceFailure::Enough {
+                    said: said(),
+                    is_free: false,
                 },
                 "service_unavailable",
                 "service_unavailable",

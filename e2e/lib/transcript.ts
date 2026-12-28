@@ -10,9 +10,12 @@ import { voices } from "./services.ts";
 import { until } from "./stack.ts";
 
 /** What everybody is told who is recorded, or is about to be. */
-export const toldOf = (speech: string) =>
+export const toldOf = (speech: string, summary = "Anthropic") =>
   "録画した音声、発言の文章、参加者の名前、ミーティングの名前は、発言録と要約を作るために、" +
-  `外部のサービス（${speech}、Anthropic）へ送られることがあります。`;
+  `外部のサービス（${speech}、${summary}）へ送られることがあります。`;
+
+/** The names of both services, as people read them. */
+type Names = [speech: string, summary: string];
 
 /** What stands below the names of a recording in the list, about its transcript. */
 export const stateOf = (row: Playwright.Locator): Promise<string> => row.locator("li .state").innerText();
@@ -21,23 +24,23 @@ export const stateOf = (row: Playwright.Locator): Promise<string> => row.locator
 export const isWritten = /^要約と\d+件の発言$/;
 
 /** From the list, with a summary. */
-export async function makeTranscript(row: Playwright.Locator, speech: string, terms = "") {
+export async function makeTranscript(row: Playwright.Locator, services: Names, terms = "") {
   await row.getByRole("button", { name: "発言録を作る", exact: true }).click();
-  await answer(row.page(), "発言録を作る", speech, terms);
+  await answer(row.page(), "発言録を作る", services, terms);
 }
 
 /** The same once more, from the page of the one that is there. */
-export async function makeTranscriptAgain(page: Playwright.Page, speech: string, terms = "") {
+export async function makeTranscriptAgain(page: Playwright.Page, services: Names, terms = "") {
   await page.locator(".transcript").getByRole("button", { name: "その他の操作" }).click();
   await page.getByRole("menuitem", { name: "発言録を作り直す" }).click();
-  await answer(page, "発言録を作り直す", speech, terms);
+  await answer(page, "発言録を作り直す", services, terms);
 }
 
 /** In the dialog, which has to name both services first. Whoever was recorded has been told of them. */
-async function answer(page: Playwright.Page, title: string, speech: string, terms: string) {
+async function answer(page: Playwright.Page, title: string, services: Names, terms: string) {
   const dialog = page.getByRole("dialog", { name: title });
   const text = await dialog.innerText();
-  for (const service of [speech, "Anthropic"]) assert.ok(text.includes(`、${service}へ送ります。`), text);
+  for (const service of services) assert.ok(text.includes(`、${service}へ送ります。`), text);
   assert.doesNotMatch(text, /先に本人たちに確認してください/);
   await dialog.getByRole("textbox").fill(terms);
   await dialog.getByRole("button", { name: title.replace("発言録を", ""), exact: true }).click();

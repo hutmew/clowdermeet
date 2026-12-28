@@ -613,7 +613,7 @@ describe("what was said in a recording, after the call", () => {
 
   it("nothing has gone to a service so far, and the host has a transcript and a summary made", async () => {
     assert.deepEqual(services.asked, []);
-    await makeTranscript(rowOf(host), "ElevenLabs", "通し稽古");
+    await makeTranscript(rowOf(host), ["ElevenLabs", "Anthropic"], "通し稽古");
     await isMade(rowOf(host));
     assert.deepEqual(services.complaints, []);
     await until("the speech service to have nothing left", () => services.kept.size === 0);

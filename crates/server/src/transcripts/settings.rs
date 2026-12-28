@@ -26,8 +26,17 @@ pub enum SpeechService {
     Azure,
 }
 
+/// Whose model writes the summaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryService {
+    Anthropic,
+    OpenAi,
+    Google,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SummarySettings {
+    pub service: SummaryService,
     pub key: Key,
     pub model: String,
     /// Without a slash at the end.
@@ -55,26 +64,29 @@ impl fmt::Debug for Key {
 }
 
 const ELEVENLABS_URL: &str = "https://api.elevenlabs.io";
-const CLAUDE_URL: &str = "https://api.anthropic.com";
-const CLAUDE_MODEL: &str = "claude-opus-5-6";
 const HOURS_PER_DAY: u32 = 20;
 const TOKENS_PER_DAY: u64 = 2_500_000;
 /// So that one order always fits.
 const MIN_TOKENS_PER_DAY: u64 = 1_000_000;
 
 /// What says nothing without `SPEECH_SERVICE`.
-const BESIDE_THE_SERVICE: [&str; 7] = [
+const BESIDE_THE_SERVICE: [&str; 8] = [
     "SPEECH_KEY",
     "SPEECH_URL",
     "SPEECH_HOURS_PER_DAY",
+    "SUMMARY_SERVICE",
     "SUMMARY_KEY",
     "SUMMARY_MODEL",
     "SUMMARY_URL",
     "SUMMARY_TOKENS_PER_DAY",
 ];
 /// What says nothing without `SUMMARY_KEY`.
-const BESIDE_THE_SUMMARY_KEY: [&str; 3] =
-    ["SUMMARY_MODEL", "SUMMARY_URL", "SUMMARY_TOKENS_PER_DAY"];
+const BESIDE_THE_SUMMARY_KEY: [&str; 4] = [
+    "SUMMARY_SERVICE",
+    "SUMMARY_MODEL",
+    "SUMMARY_URL",
+    "SUMMARY_TOKENS_PER_DAY",
+];
 
 /// Whether this is the name of one of these variables.
 pub(super) fn is_known(name: &str) -> bool {
@@ -136,20 +148,61 @@ impl TextSettings {
     }
 }
 
+impl SummaryService {
+    const ALL: [Self; 3] = [Self::Anthropic, Self::OpenAi, Self::Google];
+
+    /// Its name in this setting, which is `Provider::id` too.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Google => "google",
+        }
+    }
+
+    /// Where it is, and the model that is asked there, unless another one is set.
+    fn usual(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Anthropic => ("https://api.anthropic.com", "claude-opus-5-6"),
+            Self::OpenAi => ("https://api.openai.com", "gpt-6.2-sol"),
+            Self::Google => ("https://generativelanguage.googleapis.com", "gemini-helium"),
+        }
+    }
+
+    /// How its keys begin, and the names of its models. OpenAI has older keys too, with nothing in them that tells them
+    /// from those of others.
+    fn signs(self) -> (&'static [&'static str], &'static str) {
+        match self {
+            Self::Anthropic => (&["sk-ant-"], "claude-"),
+            Self::OpenAi => (&["sk-proj-", "sk-svcacct-"], "gpt-"),
+            Self::Google => (&["AIza", "AQ."], "gemini-"),
+        }
+    }
+}
+
 impl SummarySettings {
     fn read(key: &str, var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let service = match var("SUMMARY_SERVICE").as_deref().map(str::trim) {
+            // Settings from before there was a second one do not say it.
+            None | Some("anthropic") => SummaryService::Anthropic,
+            Some("openai") => SummaryService::OpenAi,
+            Some("google") => SummaryService::Google,
+            Some(_) => bail!("SUMMARY_SERVICE has to be anthropic, openai or google"),
+        };
+        let (usual_url, usual_model) = service.usual();
         let model = var("SUMMARY_MODEL").map(|model| model.trim().to_owned());
-        let model = model.unwrap_or_else(|| CLAUDE_MODEL.to_owned());
+        let model = model.unwrap_or_else(|| usual_model.to_owned());
         ensure!(
             model.chars().all(|letter| letter.is_ascii_graphic()),
-            "SUMMARY_MODEL has to be the name of a model, such as {CLAUDE_MODEL}"
+            "SUMMARY_MODEL has to be the name of a model, such as {usual_model}"
         );
-        Ok(Self {
+        let settings = Self {
+            service,
             key: key_of("SUMMARY_KEY", key)?,
             model,
             url: match var("SUMMARY_URL") {
                 Some(url) => url_of("SUMMARY_URL", &url)?,
-                None => CLAUDE_URL.to_owned(),
+                None => usual_url.to_owned(),
             },
             tokens_per_day: match var("SUMMARY_TOKENS_PER_DAY") {
                 Some(tokens) => number(&tokens)
@@ -158,7 +211,47 @@ impl SummarySettings {
                     .context("SUMMARY_TOKENS_PER_DAY has to be a number from 1000000")?,
                 None => TOKENS_PER_DAY,
             },
-        })
+        };
+        for (name, other) in settings.left_over() {
+            let (service, other) = (service.id(), other.id());
+            let said = format!(
+                "{name} looks like one for {other}, but the summaries are made by {service}. SUMMARY_SERVICE says by whom"
+            );
+            // The first summary would give the key for one service to another. With its address, what people have said
+            // would go there too, and they are told the name of the service that is set.
+            ensure!(name == "SUMMARY_MODEL", said);
+            warn!("{said}");
+        }
+        Ok(settings)
+    }
+
+    /// The variables that look as if they were for another service, and for which. Whoever changes the service has to
+    /// change each of them.
+    fn left_over(&self) -> Vec<(&'static str, SummaryService)> {
+        let others = SummaryService::ALL.into_iter();
+        let others: Vec<_> = others.filter(|other| *other != self.service).collect();
+        let host = |url: &str| Url::parse(url).ok()?.host_str().map(str::to_owned);
+        let host_of = |service: SummaryService| host(service.usual().0);
+        let its_host = host(&self.url);
+        let find = |is_for: &dyn Fn(SummaryService) -> bool| {
+            others.iter().copied().find(|other| is_for(*other))
+        };
+        let has_key = |other: SummaryService| {
+            let begins = |begin: &&str| self.key.expose().starts_with(begin);
+            other.signs().0.iter().any(begins)
+        };
+        let has_model = |other: SummaryService| self.model.starts_with(other.signs().1);
+        // With an address of their own, operators can have something there that takes any key and any model.
+        let is_usual = its_host == host_of(self.service);
+        let found = [
+            ("SUMMARY_KEY", find(&has_key).filter(|_| is_usual)),
+            ("SUMMARY_MODEL", find(&has_model).filter(|_| is_usual)),
+            ("SUMMARY_URL", find(&|other| its_host == host_of(other))),
+        ];
+        let found = found.into_iter();
+        found
+            .filter_map(|(name, other)| Some((name, other?)))
+            .collect()
     }
 }
 
@@ -176,12 +269,14 @@ impl fmt::Display for TextSettings {
         )?;
         match &self.summary {
             Some(SummarySettings {
+                service,
                 model,
                 tokens_per_day,
                 ..
             }) => write!(
                 f,
-                "summaries by {model}, up to {tokens_per_day} tokens a day"
+                "summaries by {} with {model}, up to {tokens_per_day} tokens a day",
+                service.id()
             ),
             None => f.write_str("no summaries, because SUMMARY_KEY is not set"),
         }
@@ -257,6 +352,7 @@ mod tests {
         assert_eq!(settings.hours_per_day, 20);
         assert_eq!(settings.summary, None);
         let summary = read(&with_summary()).unwrap().unwrap().summary.unwrap();
+        assert_eq!(summary.service, SummaryService::Anthropic);
         assert_eq!(summary.key.expose(), "two");
         assert_eq!(summary.model, "claude-opus-5-6");
         assert_eq!(summary.url, "https://api.anthropic.com");
@@ -282,6 +378,127 @@ mod tests {
         assert_eq!(summary.tokens_per_day, 1_000_000);
     }
 
+    /// What is set for one of them besides its key is no matter of the others.
+    #[test]
+    fn each_summary_service_has_its_own_address_and_model() {
+        let summary = |more: &[(&'static str, &'static str)]| {
+            let settings = [with_summary(), more.to_vec()].concat();
+            read(&settings).unwrap().unwrap().summary.unwrap()
+        };
+        for (name, service, url, model) in [
+            (
+                " anthropic ",
+                SummaryService::Anthropic,
+                "https://api.anthropic.com",
+                "claude-opus-5-6",
+            ),
+            (
+                "openai",
+                SummaryService::OpenAi,
+                "https://api.openai.com",
+                "gpt-6.2-sol",
+            ),
+            (
+                "google",
+                SummaryService::Google,
+                "https://generativelanguage.googleapis.com",
+                "gemini-helium",
+            ),
+        ] {
+            let usual = summary(&[("SUMMARY_SERVICE", name)]);
+            assert_eq!((usual.service, &*usual.url), (service, url));
+            assert_eq!((&*usual.model, usual.key.expose()), (model, "two"));
+            assert_eq!(usual.tokens_per_day, 2_500_000);
+            let other = summary(&[
+                ("SUMMARY_SERVICE", name),
+                ("SUMMARY_MODEL", "another-one"),
+                ("SUMMARY_URL", "https://example.com/below/"),
+            ]);
+            assert_eq!(other.service, service);
+            assert_eq!(
+                (&*other.url, &*other.model),
+                ("https://example.com/below", "another-one")
+            );
+            let settings = [with_summary(), vec![("SUMMARY_SERVICE", name)]].concat();
+            let line = read(&settings).unwrap().unwrap().to_string();
+            let expected = format!("summaries by {} with {model}, up to", name.trim());
+            assert!(line.contains(&expected), "{line}");
+        }
+        assert_eq!(summary(&[]), summary(&[("SUMMARY_SERVICE", "anthropic")]));
+    }
+
+    /// Whoever changes the service can forget a part of it.
+    #[test]
+    fn what_is_left_from_another_service_is_noticed() {
+        use SummaryService::{Anthropic, Google, OpenAi};
+        let left_over = |service, [key, model, url]: [&str; 3]| {
+            let settings = SummarySettings {
+                service,
+                key: Key(key.to_owned()),
+                model: model.to_owned(),
+                url: url.to_owned(),
+                tokens_per_day: TOKENS_PER_DAY,
+            };
+            settings.left_over()
+        };
+        let (key, model, url) = ("SUMMARY_KEY", "SUMMARY_MODEL", "SUMMARY_URL");
+        let all = [
+            (Anthropic, "sk-ant-one", "claude-sonnet-5-6"),
+            (OpenAi, "sk-proj-one", "gpt-6.3-astra"),
+            (Google, "AQ.one", "gemini-4-neon"),
+        ];
+        for (service, its_key, its_model) in all {
+            let its_url = service.usual().0;
+            let own = [its_key, its_model, its_url];
+            assert_eq!(left_over(service, own), []);
+            // Nobody can tell whose these are.
+            assert_eq!(left_over(service, ["sk-one", "o9", its_url]), []);
+            for (other, other_key, other_model) in all.iter().filter(|(of, ..)| *of != service) {
+                let found = left_over(service, [other_key, its_model, its_url]);
+                assert_eq!(found, [(key, *other)]);
+                let found = left_over(service, [its_key, other_model, its_url]);
+                assert_eq!(found, [(model, *other)]);
+                let below = format!("{}/below", other.usual().0);
+                let found = left_over(service, [other_key, other_model, &below]);
+                assert_eq!(found, [(url, *other)]);
+                // Something of the operator that knows more than one of them.
+                let between = [*other_key, *other_model, "https://models.example.com"];
+                assert_eq!(left_over(service, between), []);
+            }
+        }
+        for (service, value) in [("openai", "sk-ant-letmein"), ("google", "sk-ant-letmein")] {
+            let left = [("SUMMARY_SERVICE", service), (key, value)];
+            let error = read(&[elevenlabs(), left.to_vec()].concat()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "SUMMARY_KEY looks like one for anthropic, but the summaries are made by {service}. SUMMARY_SERVICE \
+                     says by whom"
+                )
+            );
+        }
+        for (service, other) in [
+            ("openai", Anthropic),
+            ("anthropic", Google),
+            ("google", OpenAi),
+        ] {
+            let left = [("SUMMARY_SERVICE", service), (url, other.usual().0)];
+            let error = read(&[with_summary(), left.to_vec()].concat()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "SUMMARY_URL looks like one for {}, but the summaries are made by {service}. SUMMARY_SERVICE says by \
+                     whom",
+                    other.id()
+                )
+            );
+        }
+        // What only cannot work is said, and keeps nothing from starting.
+        let left = [("SUMMARY_SERVICE", "openai"), (model, "claude-sonnet-5-6")];
+        let settings = read(&[with_summary(), left.to_vec()].concat()).unwrap();
+        assert_eq!(settings.unwrap().summary.unwrap().service, OpenAi);
+    }
+
     /// To take the first variable of a part away turns it off, whatever stands in the others.
     #[test]
     fn what_is_left_over_keeps_nothing_from_starting() {
@@ -296,10 +513,14 @@ mod tests {
 
     #[test]
     fn a_setting_that_cannot_work_is_named_without_its_value() {
-        const WRONG: [(&str, &[&str]); 8] = [
+        const WRONG: [(&str, &[&str]); 9] = [
             (
                 "SPEECH_SERVICE",
                 &["letmein", "ElevenLabs", "azure,elevenlabs"],
+            ),
+            (
+                "SUMMARY_SERVICE",
+                &["letmein", "OpenAI", "claude", "openai,google"],
             ),
             (
                 "SPEECH_KEY",
@@ -307,7 +528,15 @@ mod tests {
             ),
             (
                 "SUMMARY_KEY",
-                &["letmein letmein", "letmein\n2", "letmeinキー"],
+                &[
+                    "letmein letmein",
+                    "letmein\n2",
+                    "letmeinキー",
+                    "sk-proj-letmein",
+                    "sk-svcacct-letmein",
+                    "AIza-letmein",
+                    "AQ.letmein",
+                ],
             ),
             (
                 "SPEECH_URL",
@@ -327,6 +556,8 @@ mod tests {
                     "letmein",
                     "http://letmein.example.com",
                     "https://a:b@example.com",
+                    "https://api.openai.com",
+                    "https://generativelanguage.googleapis.com/letmein",
                 ],
             ),
             (
@@ -366,8 +597,8 @@ mod tests {
         assert!(!debug.contains("letmein"), "{debug}");
         assert_eq!(
             settings.to_string(),
-            "transcripts by elevenlabs, up to 20 hours of audio a day; summaries by claude-opus-5-6, up to 2500000 \
-             tokens a day"
+            "transcripts by elevenlabs, up to 20 hours of audio a day; summaries by anthropic with claude-opus-5-6, up to \
+             2500000 tokens a day"
         );
         let settings = read(&elevenlabs()).unwrap().unwrap().to_string();
         assert!(settings.ends_with("no summaries, because SUMMARY_KEY is not set"));

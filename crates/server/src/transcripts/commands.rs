@@ -11,16 +11,16 @@ use anyhow::{Context, anyhow, bail, ensure};
 use clowdermeet_protocol::{Summary, UnixMillis, clean_terms};
 use clowdermeet_recorder::AudioFile;
 
+use super::asking::ServiceFailure;
 use super::cutting::{self, Parcel};
 use super::file::talk_in;
 use super::lines::lines;
 use super::settings::{SpeechService, TextSettings, is_known};
+use super::speech::Speech;
 use super::speech::azure::Azure;
 use super::speech::elevenlabs::ElevenLabs;
-use super::speech::{ServiceFailure, Speech};
-use super::summary::claude::Claude;
 use super::summary::{
-    MAX_INPUT_TOKENS, MAX_TOKENS, Summarizer, SummaryFailure, Talk, checked, clock,
+    MAX_INPUT_TOKENS, MAX_TOKENS, Summarizer, SummaryFailure, Talk, Writer, checked, clock,
 };
 
 /// How much speech is sent at most.
@@ -126,17 +126,20 @@ impl SummaryTest {
         };
         ensure!(!talk.lines.is_empty(), "nobody says anything in this text");
 
-        let claude = Claude::new(&settings)?;
-        let service = claude.name();
-        let failed = |failure: &ServiceFailure| anyhow!("{service}: {}", in_words(failure));
-        let tokens = claude.count(&talk).await;
+        let writer = Writer::new(&settings)?;
+        let service = writer.name();
+        let failed = |failure: &ServiceFailure| {
+            let why = in_words(failure, "the key, the address or the model");
+            anyhow!("{service}: {why}")
+        };
+        let tokens = writer.count(&talk).await;
         let tokens = tokens.map_err(|failure| failed(&failure))?;
         ensure!(
             tokens <= MAX_INPUT_TOKENS,
             "the text has {tokens} tokens, and no more than {MAX_INPUT_TOKENS} are sent"
         );
         let begin = Instant::now();
-        let (answer, used) = claude.ask(&talk, MAX_TOKENS[0]).await;
+        let (answer, used) = writer.ask(&talk, MAX_TOKENS[0]).await;
         let seconds = begin.elapsed().as_secs_f64();
         let went_well = match answer {
             Ok(answered) => {
@@ -229,7 +232,7 @@ impl Done {
             self.sent_ms += u64::from(length_ms);
             let written = speech.write(sound, terms).await;
             let written =
-                written.map_err(|failure| anyhow!("{}: {}", speech.name(), in_words(&failure)))?;
+                written.map_err(|failure| anyhow!("{}: {}", speech.name(), of_speech(&failure)))?;
             self.kept.extend(written.kept);
             for line in lines(&cutting::place(written.words, &pieces)) {
                 let (start, end) = (clock(line.start_ms), clock(line.end_ms));
@@ -244,7 +247,7 @@ impl Done {
         for id in &self.kept {
             let forgotten = speech.forget(id).await;
             forgotten.map_err(|failure| {
-                let why = in_words(&failure);
+                let why = of_speech(&failure);
                 anyhow!("{service} still has the text of this test, delete it in the account there: {why}")
             })?;
         }
@@ -314,11 +317,16 @@ fn terms_in(file: &Path) -> anyhow::Result<Vec<String>> {
     Ok(terms)
 }
 
-fn in_words(failure: &ServiceFailure) -> String {
+fn of_speech(failure: &ServiceFailure) -> String {
+    in_words(failure, "the key or the address")
+}
+
+/// `set` is what the operator has set for this service, and what can be wrong when it refuses.
+fn in_words(failure: &ServiceFailure, set: &str) -> String {
     match failure {
-        ServiceFailure::Refused(said) => format!("it does not take the key or the address. {said}"),
+        ServiceFailure::Refused(said) => format!("it does not take {set}. {said}"),
         ServiceFailure::Limit(said) => format!("no money or no quota is left there. {said}"),
-        ServiceFailure::Busy { said, .. } => {
+        ServiceFailure::Busy { said, .. } | ServiceFailure::Enough { said, .. } => {
             format!("it cannot be reached or takes nothing at the moment. {said}")
         }
         ServiceFailure::Later {

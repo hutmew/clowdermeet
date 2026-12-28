@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use clowdermeet_server::transcripts::TextSettings;
-use clowdermeet_server::transcripts::settings::SpeechService;
-use clowdermeet_server::transcripts::speech::{ServiceFailure, Sound, Speech, Word, Written};
+use clowdermeet_server::transcripts::asking::ServiceFailure;
+use clowdermeet_server::transcripts::settings::{SpeechService, SummaryService};
+use clowdermeet_server::transcripts::speech::{Sound, Speech, Word, Written};
 use clowdermeet_server::transcripts::summary::{
     Answered, Draft, DraftTopic, Summarizer, SummaryFailure, Talk, Units,
 };
@@ -18,13 +19,19 @@ use tokio::sync::watch;
 
 /// For `Config::texts`, never from the environment. `service` is "elevenlabs" or "azure". Nothing is ever sent there.
 pub fn text_settings(service: &str, with_summary: bool) -> TextSettings {
+    settings_of(service, with_summary.then_some("anthropic"))
+}
+
+/// The same, with a summary by "anthropic", "openai" or "google".
+pub fn settings_of(speech: &str, summary: Option<&str>) -> TextSettings {
     let settings = TextSettings::read(|name| {
         let value = match name {
-            "SPEECH_SERVICE" => service,
+            "SPEECH_SERVICE" => speech,
             "SPEECH_KEY" => "speech key of the tests",
             "SPEECH_URL" => "http://127.0.0.1:1",
-            "SUMMARY_KEY" if with_summary => "summary key of the tests",
-            "SUMMARY_URL" if with_summary => "http://127.0.0.1:1",
+            "SUMMARY_SERVICE" => summary?,
+            "SUMMARY_KEY" if summary.is_some() => "summary key of the tests",
+            "SUMMARY_URL" if summary.is_some() => "http://127.0.0.1:1",
             _ => return None,
         };
         Some(value.replace(' ', "-"))
@@ -203,8 +210,9 @@ impl Speech for FakeSpeech {
 type SummaryAnswer =
     dyn Fn(usize, &Talk) -> (Result<Answered, SummaryFailure>, Option<Units>) + Send + Sync;
 
-/// Its summary has one topic, at the first line, unless a test says something else.
+/// The service that the settings name. Its summary has one topic, at the first line, unless a test says something else.
 pub struct FakeSummarizer {
+    service: SummaryService,
     pub gate: Gate,
     /// How many tokens it counts for every talk.
     pub tokens: AtomicU64,
@@ -213,9 +221,11 @@ pub struct FakeSummarizer {
     answer: Mutex<Box<SummaryAnswer>>,
 }
 
-impl Default for FakeSummarizer {
-    fn default() -> Self {
+impl FakeSummarizer {
+    pub fn instead_of(settings: Option<&TextSettings>) -> Self {
+        let settings = settings.and_then(|settings| settings.summary.as_ref());
         Self {
+            service: settings.map_or(SummaryService::Anthropic, |settings| settings.service),
             gate: Gate::default(),
             tokens: AtomicU64::new(1_000),
             sent: Mutex::default(),
@@ -235,9 +245,7 @@ impl Default for FakeSummarizer {
             })),
         }
     }
-}
 
-impl FakeSummarizer {
     pub fn answers(
         &self,
         answer: impl Fn(usize, &Talk) -> (Result<Answered, SummaryFailure>, Option<Units>)
@@ -254,11 +262,19 @@ impl FakeSummarizer {
 
 impl Summarizer for FakeSummarizer {
     fn id(&self) -> &'static str {
-        "anthropic"
+        match self.service {
+            SummaryService::Anthropic => "anthropic",
+            SummaryService::OpenAi => "openai",
+            SummaryService::Google => "google",
+        }
     }
 
     fn name(&self) -> &'static str {
-        "Anthropic"
+        match self.service {
+            SummaryService::Anthropic => "Anthropic",
+            SummaryService::OpenAi => "OpenAI",
+            SummaryService::Google => "Google",
+        }
     }
 
     fn outside(&self) -> bool {

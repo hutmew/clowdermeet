@@ -1,0 +1,57 @@
+{
+  "id": "resp_01",
+  "object": "response",
+  "created_at": 1798534800,
+  "completed_at": 1798534821,
+  "status": "completed",
+  "error": null,
+  "incomplete_details": null,
+  "instructions": null,
+  "max_output_tokens": 32000,
+  "model": "gpt-6.2-sol",
+  "output": [
+    {
+      "id": "rs_01",
+      "type": "reasoning",
+      "summary": [],
+      "content": null,
+      "encrypted_content": null
+    },
+    {
+      "id": "msg_01",
+      "type": "message",
+      "status": "completed",
+      "role": "assistant",
+      "phase": "commentary",
+      "content": [
+        { "type": "output_text", "text": "I will sum it up.", "annotations": [], "logprobs": [] }
+      ]
+    },
+    {
+      "id": "msg_02",
+      "type": "message",
+      "status": "completed",
+      "role": "assistant",
+      "phase": "final_answer",
+      "content": [
+        { "type": "output_text", "text": "{\"overview\":\"本の話を", "annotations": [], "logprobs": [] },
+        { "type": "output_text", "text": "しました。\",\"topics\":[{\"title\":\"田んぼの本\",\"text\":\"図鑑を読んだ話。\",\"line\":1}],\"mentions\":[],\"decisions\":[],\"actions\":[]}", "annotations": [], "logprobs": [] }
+      ]
+    }
+  ],
+  "parallel_tool_calls": true,
+  "previous_response_id": null,
+  "reasoning": { "effort": "medium", "summary": null },
+  "store": false,
+  "tool_choice": "auto",
+  "tools": [],
+  "truncation": "disabled",
+  "usage": {
+    "input_tokens": 535,
+    "input_tokens_details": { "cached_tokens": 12, "cache_write_tokens": 0 },
+    "output_tokens": 264,
+    "output_tokens_details": { "reasoning_tokens": 180 },
+    "total_tokens": 799
+  },
+  "metadata": {}
+}

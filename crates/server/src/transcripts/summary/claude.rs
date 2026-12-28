@@ -1,7 +1,5 @@
 //! Claude by Anthropic, through the crate of the provider.
 
-use std::time::Duration;
-
 use anthropic::error::{ApiErrorKind, ErrorCode};
 use anthropic::types::beta::AnthropicBeta;
 use anthropic::types::beta::messages::{
@@ -11,16 +9,16 @@ use anthropic::types::beta::messages::{
 use anthropic::{Client, Error};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use tracing::info;
+use serde_json::Value;
 
 use super::{
-    Answered, MAX_TOKENS, SYSTEM, Summarizer, SummaryFailure, Talk, Units, question, schema,
+    MAX_TOKENS, NOT_THE_FORM, PATIENCE, Provider, Question, Said, SummaryFailure, Tokens,
+    note_answer,
 };
+use crate::transcripts::asking::{MAX_ANSWER, ServiceFailure, note};
 use crate::transcripts::settings::{SummarySettings, is_here};
-use crate::transcripts::speech::{MAX_ANSWER, ServiceFailure, is_a_name, note};
 
 const SERVICE: &str = "anthropic";
-const PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// Somebody can set a limit of spending for an account. The API has no code for it when it is reached. It is a 400 like
 /// every mistake of ours, and its page names these words, with which the message begins.
 const OWN_LIMIT: &str = "You have reached your specified";
@@ -35,41 +33,27 @@ const OF_THIS_MACHINE: [&str; 4] = [
 pub struct Claude {
     client: Client,
     model: String,
-    patience: Duration,
 }
 
-/// What was used, by all attempts of one request.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tokens {
-    pub read: u64,
-    pub written: u64,
-}
-
-impl Tokens {
-    pub fn units(self) -> Units {
-        Units(self.read + 5 * self.written)
-    }
-
-    fn of(usage: &BetaUsage) -> Self {
-        let number = |tokens: Option<i64>| tokens.and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
-        let attempts = usage.iterations.iter().flatten().map(|attempt| Self {
-            read: number(attempt.input_tokens())
-                + number(attempt.cache_creation_input_tokens())
-                + number(attempt.cache_read_input_tokens()),
-            written: number(attempt.output_tokens()),
-        });
-        let sum = |a: Self, b: Self| Self {
-            read: a.read + b.read,
-            written: a.written + b.written,
-        };
-        // The numbers beside them are those of the last attempt alone.
-        attempts.reduce(sum).unwrap_or_else(|| Self {
-            read: number(Some(usage.input_tokens))
-                + number(usage.cache_creation_input_tokens)
-                + number(usage.cache_read_input_tokens),
-            written: number(Some(usage.output_tokens)),
-        })
-    }
+fn tokens_of(usage: &BetaUsage) -> Tokens {
+    let number = |tokens: Option<i64>| tokens.and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+    let attempts = usage.iterations.iter().flatten().map(|attempt| Tokens {
+        read: number(attempt.input_tokens())
+            + number(attempt.cache_creation_input_tokens())
+            + number(attempt.cache_read_input_tokens()),
+        written: number(attempt.output_tokens()),
+    });
+    let sum = |a: Tokens, b: Tokens| Tokens {
+        read: a.read + b.read,
+        written: a.written + b.written,
+    };
+    // The numbers beside them are those of the last attempt alone.
+    attempts.reduce(sum).unwrap_or_else(|| Tokens {
+        read: number(Some(usage.input_tokens))
+            + number(usage.cache_creation_input_tokens)
+            + number(usage.cache_read_input_tokens),
+        written: number(Some(usage.output_tokens)),
+    })
 }
 
 impl Claude {
@@ -83,6 +67,7 @@ impl Claude {
             .max_redirects(0)
             .max_response_bytes(MAX_ANSWER)
             .max_event_bytes(MAX_ANSWER)
+            // This begins anew with everything that comes. `Writer` looks at the whole.
             .timeout(PATIENCE);
         let client = OF_THIS_MACHINE
             .into_iter()
@@ -94,60 +79,39 @@ impl Claude {
         Ok(Self {
             client: client.build()?,
             model: settings.model.clone(),
-            patience: PATIENCE,
         })
     }
 
-    /// For the tests, which cannot wait that long.
-    pub fn with_patience(self, patience: Duration) -> Self {
-        Self { patience, ..self }
-    }
-
     /// The part that is counted.
-    fn request(&self, talk: &Talk, max_tokens: u32) -> MessageCreateParams {
-        let question = BetaMessageParam::user(question(talk));
+    fn request(&self, question: &Question, max_tokens: u32) -> MessageCreateParams {
+        let text = BetaMessageParam::user(&*question.text);
         let output = BetaOutputConfig::new()
             .effort(BetaEffortLevel::Medium)
-            .format(BetaJsonOutputFormat::new(schema()));
-        MessageCreateParams::new(&*self.model, [question], i64::from(max_tokens))
-            .system(SYSTEM)
+            .format(BetaJsonOutputFormat::new(question.schema.clone()));
+        MessageCreateParams::new(&*self.model, [text], i64::from(max_tokens))
+            .system(question.system)
             .output_config(output)
     }
 
-    /// All in one answer, or nothing: the time that the crate waits begins anew with everything that comes.
-    async fn in_time<T, E: Into<Error>>(
-        &self,
-        answer: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, ServiceFailure> {
-        match tokio::time::timeout(self.patience, answer).await {
-            Ok(answer) => answer.map_err(|error| failure(&error.into())),
-            Err(_) => {
-                let said = format!("no whole answer in {} seconds", self.patience.as_secs());
-                Err(ServiceFailure::unanswered(SERVICE, said, false, true))
-            }
-        }
-    }
-
-    async fn counted(&self, talk: &Talk) -> Result<u64, ServiceFailure> {
-        let request = self.request(talk, MAX_TOKENS[0]);
+    async fn counted(&self, question: &Question) -> Result<u64, ServiceFailure> {
+        let request = self.request(question, MAX_TOKENS[0]);
         let request = MessageCountTokensParams::from(&request);
-        let answer = self.client.beta().messages().count_tokens(request);
-        let tokens = self.in_time(answer.into_future()).await?.input_tokens;
+        let answer = self.client.beta().messages().count_tokens(request).await;
+        let tokens = answer.map_err(|error| failure(&error.into()))?.input_tokens;
         tokens.try_into().map_err(|_| {
             let said = format!("the service has counted {tokens} tokens");
             ServiceFailure::unanswered(SERVICE, said, false, false)
         })
     }
 
-    /// Like `summarize`, for whoever wants to know both numbers.
-    pub async fn ask(
+    async fn answer(
         &self,
-        talk: &Talk,
+        question: &Question,
         max_tokens: u32,
-    ) -> (Result<Answered, SummaryFailure>, Option<Tokens>) {
+    ) -> (Result<Said, SummaryFailure>, Option<Tokens>) {
         // If the model declines, another one answers in the same call. The provider decides which one.
         let request = self
-            .request(talk, max_tokens)
+            .request(question, max_tokens)
             .add_beta(AnthropicBeta::ServerSideFallback2026_07_01)
             .fallbacks(BetaFallbacksParam::Default);
         let messages = self.client.beta().messages();
@@ -155,35 +119,29 @@ impl Claude {
             let stream = messages.create_stream(request).accumulate().await?;
             Ok::<_, Error>(stream.final_message().await?)
         };
-        match self.in_time(answer).await {
+        match answer.await {
             Ok(message) => {
-                let tokens = Tokens::of(&message.usage);
+                let tokens = Some(tokens_of(&message.usage));
                 let stop_reason = message.stop_reason.as_ref().map(BetaStopReason::as_str);
-                info!(
-                    service = SERVICE,
-                    stop_reason = stop_reason.filter(is_a_name),
-                    read = tokens.read,
-                    written = tokens.written,
-                    "a model has answered"
-                );
-                (answered(&message), Some(tokens))
+                note_answer(SERVICE, stop_reason, tokens);
+                (said(&message), tokens)
             }
             // What had come until then says less than what is billed.
-            Err(failure) => (Err(SummaryFailure::Service(failure)), None),
+            Err(error) => (Err(failure(&error).into()), None),
         }
     }
 }
 
 /// Only what the model has ended by itself counts, whatever the rest looks like.
-fn answered(message: &BetaMessage) -> Result<Answered, SummaryFailure> {
+fn said(message: &BetaMessage) -> Result<Said, SummaryFailure> {
     match &message.stop_reason {
-        Some(BetaStopReason::EndTurn) => match message.parse_output() {
-            Ok(draft) => Ok(Answered {
-                draft,
+        Some(BetaStopReason::EndTurn) => match message.parse_output::<Value>() {
+            Ok(json) => Ok(Said {
+                json,
                 model: message.model.as_str().to_owned(),
             }),
             // The error would show what the model has written.
-            Err(_) => Err(SummaryFailure::Unusable("not in the form of the schema")),
+            Err(_) => Err(NOT_THE_FORM),
         },
         Some(BetaStopReason::MaxTokens) => Err(SummaryFailure::TooShort),
         Some(BetaStopReason::Refusal) => Err(SummaryFailure::Declined),
@@ -261,7 +219,7 @@ fn status_of(kind: ApiErrorKind) -> u16 {
     }
 }
 
-impl Summarizer for Claude {
+impl Provider for Claude {
     fn id(&self) -> &'static str {
         SERVICE
     }
@@ -270,27 +228,15 @@ impl Summarizer for Claude {
         "Anthropic"
     }
 
-    fn outside(&self) -> bool {
-        true
+    fn count<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Result<u64, ServiceFailure>> {
+        self.counted(question).boxed()
     }
 
-    fn patience(&self) -> Duration {
-        self.patience
-    }
-
-    fn count<'a>(&'a self, talk: &'a Talk) -> BoxFuture<'a, Result<u64, ServiceFailure>> {
-        self.counted(talk).boxed()
-    }
-
-    fn summarize<'a>(
+    fn ask<'a>(
         &'a self,
-        talk: &'a Talk,
+        question: &'a Question,
         max_tokens: u32,
-    ) -> BoxFuture<'a, (Result<Answered, SummaryFailure>, Option<Units>)> {
-        async move {
-            let (answer, tokens) = self.ask(talk, max_tokens).await;
-            (answer, tokens.map(Tokens::units))
-        }
-        .boxed()
+    ) -> BoxFuture<'a, (Result<Said, SummaryFailure>, Option<Tokens>)> {
+        self.answer(question, max_tokens).boxed()
     }
 }

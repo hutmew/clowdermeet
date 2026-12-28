@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MailServer } from "./mail.ts";
-import { keys, PretendServices, type SpeechService } from "./services.ts";
+import { keys, PretendServices, type SpeechService, type SummaryService } from "./services.ts";
 
 export const root = fileURLToPath(new URL("../..", import.meta.url));
 export const run = promisify(execFile);
@@ -106,6 +106,7 @@ export class Stack {
   /** The same for these, or if it was started after `useServices`. */
   readonly services = new PretendServices();
   private speech: SpeechService | null = null;
+  private summary: SummaryService = "anthropic";
   private port: number;
   private claim: Server | null = null;
   private readonly project: string;
@@ -182,7 +183,8 @@ export class Stack {
       SPEECH_KEY: this.speech ? keys[this.speech] : "",
       SPEECH_URL: url,
       SPEECH_HOURS_PER_DAY: "",
-      SUMMARY_KEY: this.speech ? keys.anthropic : "",
+      SUMMARY_SERVICE: this.speech ? this.summary : "",
+      SUMMARY_KEY: this.speech ? keys[this.summary] : "",
       SUMMARY_MODEL: "",
       SUMMARY_URL: url,
       SUMMARY_TOKENS_PER_DAY: "",
@@ -208,16 +210,16 @@ export class Stack {
   }
 
   /** With a server that sends mail to `mail`, and has transcripts and summaries made by `services`. */
-  async start(speech?: SpeechService) {
-    await Promise.all([this.startMedia(), this.mail.start(), this.useServices(speech)]);
+  async start(speech?: SpeechService, summary?: SummaryService) {
+    await Promise.all([this.startMedia(), this.mail.start(), this.useServices(speech, summary)]);
     this.sendsMail = true;
     await this.startServer();
   }
 
   /** Our server knows them from its next start on. */
-  async useServices(speech: SpeechService = "elevenlabs") {
+  async useServices(speech: SpeechService = "elevenlabs", summary: SummaryService = "anthropic") {
     await this.services.start();
-    this.speech = speech;
+    [this.speech, this.summary] = [speech, summary];
   }
 
   /** Everything but the server. */

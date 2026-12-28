@@ -1,0 +1,6 @@
+{
+  "error": {
+    "message": "You have used up your quota.",
+    "code": "quota_exceeded"
+  }
+}

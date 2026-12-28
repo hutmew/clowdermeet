@@ -134,6 +134,39 @@ describe("the pretend services", () => {
   };
   const whole = { stream: true, max_tokens: 32_000, fallbacks: "default" };
 
+  const schema = { type: "object", properties: { overview: { type: "string" } }, required: ["overview"], additionalProperties: false };
+  const post = (path: string, headers: Record<string, string>, body: unknown) =>
+    fetch(services.url + path, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+  const openai = (path: string, change: Record<string, unknown> = {}, key = `Bearer ${keys.openai}`) =>
+    post(`/v1/responses${path}`, { authorization: key }, {
+      model: "gpt-6.2-sol",
+      instructions: "要約",
+      input: question,
+      reasoning: { effort: "medium" },
+      text: { format: { type: "json_schema", name: "summary", strict: true, schema } },
+      ...change,
+    });
+  const wholeOfOpenAi = { max_output_tokens: 32_000, store: false, prompt_cache_options: { mode: "explicit" } };
+  const google = (change: Record<string, unknown> = {}, headers: Record<string, string> = { "x-goog-api-key": keys.google }) =>
+    post("/v1/interactions", headers, {
+      model: "gemini-helium",
+      system_instruction: "要約",
+      input: question,
+      generation_config: { max_output_tokens: 32_000, thinking_level: "medium" },
+      response_format: { type: "text", mime_type: "application/json", schema },
+      store: false,
+      cache_control: { mode: "off" },
+      ...change,
+    });
+  const countsForGoogle = (texts: string[]) =>
+    post("/v1/models/gemini-helium:countTokens", { "x-goog-api-key": keys.google }, {
+      contents: [{ role: "user", parts: texts.map((text) => ({ text })) }],
+    });
+
   /** What was wrong with the request that this makes. */
   const complaintAbout = async (answer: Promise<Response>) => {
     const { status } = await answer;
@@ -175,6 +208,19 @@ describe("the pretend services", () => {
     assert.deepEqual([overview, mentions[0].name], ["2人が2行を話しました。", "A&B"]);
     assert.deepEqual(topics[1], { title: "参加者Bの話", text: "1 < 2", line: 2 });
     assert.deepEqual(services.of("summary")[0]!.lines![1], { name: "参加者B", text: "1 < 2" });
+
+    // The other ones write the same one, each in its own form.
+    const tokens = [...`要約${question}`].length;
+    const { input_tokens } = (await (await openai("/input_tokens")).json()) as { input_tokens: number };
+    assert.equal(input_tokens, tokens);
+    const { output } = (await (await openai("", wholeOfOpenAi)).json()) as { output: { type: string; content: { text: string }[] }[] };
+    assert.deepEqual(output.map(({ type }) => type), ["reasoning", "message"]);
+    assert.equal(output[1]!.content[0]!.text, text);
+    const counted = (await (await countsForGoogle(["要約", JSON.stringify(schema), question])).json()) as { totalTokens: number };
+    assert.equal(counted.totalTokens, tokens + JSON.stringify(schema).length);
+    const { steps } = (await (await google()).json()) as { steps: { type: string; content: { text: string }[] }[] };
+    assert.deepEqual(steps.map(({ type }) => type), ["thought", "model_output"]);
+    assert.equal(steps[1]!.content[0]!.text, text);
   });
 
   it("complain about whatever is missing, unknown or wrong", async () => {
@@ -205,6 +251,22 @@ describe("the pretend services", () => {
     await wrong(claude("", { ...whole, temperature: 1 }), /^an unknown field: temperature/);
     await wrong(claude("/count_tokens", whole), /^an unknown field: stream/);
     await wrong(claude("", { ...whole, messages: [{ role: "user", content: question.replace("[2]", "[3]") }] }), /^a line/);
+    await wrong(openai("", wholeOfOpenAi, keys.openai), /^another key than the one of openai/);
+    await wrong(openai("", wholeOfOpenAi, `Bearer ${keys.anthropic}`), /^another key than the one of openai/);
+    await wrong(openai("", { ...wholeOfOpenAi, store: undefined }), /^it would keep/);
+    await wrong(openai("", { ...wholeOfOpenAi, prompt_cache_options: undefined }), /^it would write/);
+    await wrong(openai("", { ...wholeOfOpenAi, temperature: 1 }), /^an unknown field: temperature/);
+    await wrong(openai("/input_tokens", { store: false }), /^an unknown field: store/);
+    await wrong(openai("", { ...wholeOfOpenAi, model: "claude-opus-5-6" }), /^no such model/);
+    const loose = { type: "json_schema", name: "summary", strict: true, schema: { ...schema, required: [] } };
+    await wrong(openai("", { ...wholeOfOpenAi, text: { format: loose } }), /^another format, or no schema/);
+    await wrong(google({}, { "x-goog-api-key": keys.openai }), /^another key than the one of google/);
+    await wrong(google({}, { "x-goog-api-key": keys.google, authorization: "key" }), /^a key beside/);
+    await wrong(google({ store: undefined }), /^it would keep/);
+    await wrong(google({ cache_control: undefined }), /^it would write/);
+    await wrong(google({ stream: true }), /^an unknown field: stream/);
+    await wrong(google({ generation_config: { max_output_tokens: 100_000, thinking_level: "medium" } }), /^no max_output_tokens/);
+    await wrong(countsForGoogle(["要約", question]), /^not three texts/);
     await wrong(fetch(`${services.url}/v1/models`), /^no such address/);
     assert.equal(services.complaints.length, before + count);
   });
@@ -216,6 +278,8 @@ describe("the pretend services", () => {
     assert.equal((await azure(samples)).status, 200);
     assert.equal((await claude("/count_tokens")).status, 200);
     assert.equal((await claude("", whole)).status, 200);
+    assert.equal((await openai("", wholeOfOpenAi)).status, 200);
+    assert.equal((await google()).status, 200);
     assert.equal((await fetch(`${services.url}/v1/models`)).status, 400);
     const asked = services.asked.slice(before).map(({ service, wanted }) => [service, wanted]);
     assert.deepEqual(asked, [
@@ -223,6 +287,8 @@ describe("the pretend services", () => {
       ["azure", "transcript"],
       ["anthropic", "counting"],
       ["anthropic", "summary"],
+      ["openai", "summary"],
+      ["google", "summary"],
       [null, null],
     ]);
   });

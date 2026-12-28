@@ -28,11 +28,12 @@ pub fn program_in(folder: &Path) -> Command {
 }
 
 /// The settings of transcripts and summaries.
-const OF_TEXTS: [&str; 8] = [
+const OF_TEXTS: [&str; 9] = [
     "SPEECH_SERVICE",
     "SPEECH_KEY",
     "SPEECH_URL",
     "SPEECH_HOURS_PER_DAY",
+    "SUMMARY_SERVICE",
     "SUMMARY_KEY",
     "SUMMARY_MODEL",
     "SUMMARY_URL",

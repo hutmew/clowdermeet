@@ -2,7 +2,8 @@
 //! somebody speaks, sends that to a speech service, and has a model write the summary.
 //!
 //! - `settings` reads which services the operator has chosen.
-//! - `speech` and `summary` are the seams to the services. A file for each service is below them.
+//! - `speech` and `summary` are the seams to the services. A file for each service is below them, and `asking` is what
+//!   those files have in common.
 //! - `cutting` finds where somebody speaks and packs it into parcels, `lines` makes lines out of the words that come
 //!   back, `file` writes the text file.
 //! - `worker` does the work, one recording at a time. It owns all waiting and trying again.
@@ -14,6 +15,7 @@
 //! - No word that was said gets into the log: no line, name, title or term, and nothing that a service says in free text.
 //! - Letters are counted and cut as characters and never as bytes.
 
+pub mod asking;
 pub mod commands;
 pub mod cutting;
 pub mod file;
@@ -37,8 +39,7 @@ use settings::SpeechService;
 use speech::Speech;
 use speech::azure::Azure;
 use speech::elevenlabs::ElevenLabs;
-use summary::Summarizer;
-use summary::claude::Claude;
+use summary::{Summarizer, Writer};
 
 /// What `Config::texts` describes. Empty on a server without a setting.
 #[derive(Clone, Default)]
@@ -53,10 +54,10 @@ impl Services {
             SpeechService::ElevenLabs => Arc::new(ElevenLabs::new(settings)?),
             SpeechService::Azure => Arc::new(Azure::new(settings, true)?),
         };
-        let summarizer = settings.summary.as_ref().map(Claude::new).transpose()?;
+        let writer = settings.summary.as_ref().map(Writer::new).transpose()?;
         Ok(Self {
             speech: Some(speech),
-            summarizer: summarizer.map(|claude| Arc::new(claude) as Arc<dyn Summarizer>),
+            summarizer: writer.map(|writer| Arc::new(writer) as Arc<dyn Summarizer>),
         })
     }
 
@@ -189,6 +190,13 @@ mod tests {
             (id(today.speech), id(today.summary)),
             ("azure", "anthropic")
         );
+        // Whoever else makes the summaries.
+        for (service, name) in [("openai", "OpenAI"), ("google", "Google")] {
+            let both = [&both[..], &[("SUMMARY_SERVICE", service)]].concat();
+            let told = services(&both).offered().unwrap();
+            assert_eq!(told.summary, Some(outside(name)));
+            assert_eq!(id(services(&both).today().summary), service);
+        }
         // Of what stays on this server nobody is told.
         let inside = Service {
             id: "own",
@@ -212,6 +220,12 @@ mod tests {
             // The service for summaries counts only for whoever wants one.
             assert_eq!(both.are_shown(&shown(&today), with_summary), !with_summary);
             assert_eq!(today.are_shown(&shown(&both), with_summary), !with_summary);
+            let another = [&ELEVENLABS[..], &[CLAUDE, ("SUMMARY_SERVICE", "openai")]].concat();
+            let another = services(&another);
+            assert_eq!(
+                both.are_shown(&shown(&another), with_summary),
+                !with_summary
+            );
         }
         // Whether something leaves the server is part of what they have seen.
         let mut inside = shown(&today);

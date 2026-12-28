@@ -635,7 +635,7 @@ async fn start_with(
     let mail = Arc::new(FakeMail::default());
     let has_mail = config.mail.is_some();
     let speech = Arc::new(FakeSpeech::instead_of(config.texts.as_ref()));
-    let summarizer = Arc::new(FakeSummarizer::default());
+    let summarizer = Arc::new(FakeSummarizer::instead_of(config.texts.as_ref()));
     let services = Services {
         speech: (config.texts.as_ref()).map(|_| speech.clone() as _),
         summarizer: (config.texts.as_ref())

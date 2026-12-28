@@ -11,7 +11,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use super::{Errors, ServiceFailure, Sound, Speech, Word, Written};
+use super::{Sound, Speech, Word, Written};
+use crate::transcripts::asking::{Errors, ServiceFailure, client};
 use crate::transcripts::settings::{Key, TextSettings};
 
 const PATIENCE: Duration = Duration::from_secs(3 * 60);
@@ -20,6 +21,7 @@ const ERRORS: Errors = Errors {
     service: "elevenlabs",
     codes,
     used_up: &["payment_required", "insufficient_credits", "quota_exceeded"],
+    refused: &[],
 };
 
 pub struct ElevenLabs {
@@ -32,7 +34,7 @@ pub struct ElevenLabs {
 impl ElevenLabs {
     pub fn new(settings: &TextSettings) -> anyhow::Result<Self> {
         Ok(Self {
-            client: super::client(&settings.url)?,
+            client: client(&settings.url)?,
             url: Url::parse(&settings.url).context("SPEECH_URL is no address")?,
             key: settings.key.clone(),
             patience: PATIENCE,

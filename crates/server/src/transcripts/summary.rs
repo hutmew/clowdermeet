@@ -1,17 +1,28 @@
 //! The seam to the model that writes summaries: what it gets, and what becomes of its answer.
+//!
+//! `Writer` makes a summary with the model of any `Provider`. The question, the form of the answer and all limits are here
+//! and are the same for each of them. A provider only knows how to ask its model, and how to read what comes back.
 
 pub mod claude;
+pub mod google;
+pub mod openai;
 
 use std::fmt;
 use std::time::Duration;
 
 use clowdermeet_protocol::unseen::{breaks_a_line, is_unseen, on_one_line};
 use clowdermeet_protocol::{Decision, Mention, NextAction, Summary, Topic, UnixMillis};
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::info;
 
-use super::speech::ServiceFailure;
+use super::asking::{ServiceFailure, is_a_name};
+use super::settings::{SummaryService, SummarySettings};
+use claude::Claude;
+use google::Google;
+use openai::OpenAi;
 
 /// What the model is told before everything else. Nothing of a talk stands in it.
 pub const SYSTEM: &str = "\
@@ -33,6 +44,11 @@ pub const SYSTEM: &str = "\
 pub const MAX_TOKENS: [u32; 2] = [32_000, 64_000];
 /// What is longer is not sent. It holds what one order can cost.
 pub const MAX_INPUT_TOKENS: u64 = 400_000;
+/// A token that the model writes costs as much as so many that it reads, thinking included. It is so for the usual model
+/// of each provider.
+pub const TOKEN_OUT: u64 = 5;
+/// For one whole answer. A model thinks before it writes.
+const PATIENCE: Duration = Duration::from_secs(10 * 60);
 
 const MAX_TOPICS: usize = 30;
 const MAX_MENTIONS: usize = 50;
@@ -109,7 +125,8 @@ pub(super) fn clock(ms: u64) -> String {
     format!("{hours}:{minutes:02}:{:02}", seconds % 60)
 }
 
-/// The form of a `Draft`. The provider keeps it for a day, so it is the same for every talk and has no word of one.
+/// The form of a `Draft`. A provider can keep it, Anthropic for a day. So it is the same for every talk and has no word of
+/// one.
 pub fn schema() -> Value {
     let object = |properties: Value| {
         let names: Vec<&String> = properties
@@ -179,6 +196,20 @@ pub struct DraftAction {
     pub line: i64,
 }
 
+/// What was used, by all attempts of one request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tokens {
+    pub read: u64,
+    /// Thinking counts too.
+    pub written: u64,
+}
+
+impl Tokens {
+    pub fn units(self) -> Units {
+        Units(self.read + TOKEN_OUT * self.written)
+    }
+}
+
 /// What was billed: tokens in, and five times the tokens out, of all attempts of one request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Units(pub u64);
@@ -197,6 +228,170 @@ pub enum SummaryFailure {
     /// It was cut off at `max_tokens`.
     TooShort,
     Unusable(&'static str),
+}
+
+impl From<ServiceFailure> for SummaryFailure {
+    fn from(failure: ServiceFailure) -> Self {
+        Self::Service(failure)
+    }
+}
+
+/// The model has ended by itself, and this is all that can be said about what it has written.
+const NOT_THE_FORM: SummaryFailure = SummaryFailure::Unusable("not in the form of the schema");
+
+/// What a model is asked, whoever provides it.
+pub struct Question {
+    /// What it is told before everything else.
+    pub system: &'static str,
+    /// Everything of the talk.
+    pub text: String,
+    /// The JSON Schema that its answer has to have.
+    pub schema: Value,
+}
+
+/// What a model has ended by itself.
+pub struct Said {
+    /// Not yet looked at.
+    pub json: Value,
+    /// The one that has answered.
+    pub model: String,
+}
+
+/// The seam to whoever has a model. It sends each question once, and `Writer` does everything that has to do with time.
+pub trait Provider: Send + Sync {
+    /// In the database: "anthropic".
+    fn id(&self) -> &'static str;
+
+    /// For people: "Anthropic".
+    fn name(&self) -> &'static str;
+
+    /// How many tokens the question has. Where that can only be estimated, rather more than too few.
+    fn count<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Result<u64, ServiceFailure>>;
+
+    /// The tokens are there if the provider has said them, also for a failure.
+    fn ask<'a>(
+        &'a self,
+        question: &'a Question,
+        max_tokens: u32,
+    ) -> BoxFuture<'a, (Result<Said, SummaryFailure>, Option<Tokens>)>;
+}
+
+/// Has the model of one provider write summaries.
+pub struct Writer {
+    provider: Box<dyn Provider>,
+    patience: Duration,
+}
+
+impl Writer {
+    pub fn new(settings: &SummarySettings) -> anyhow::Result<Self> {
+        let provider: Box<dyn Provider> = match settings.service {
+            SummaryService::Anthropic => Box::new(Claude::new(settings)?),
+            SummaryService::OpenAi => Box::new(OpenAi::new(settings)?),
+            SummaryService::Google => Box::new(Google::new(settings)?),
+        };
+        Ok(Self {
+            provider,
+            patience: PATIENCE,
+        })
+    }
+
+    /// For the tests, which cannot wait that long.
+    pub fn with_patience(self, patience: Duration) -> Self {
+        Self { patience, ..self }
+    }
+
+    /// All in one answer, or nothing: something can come all the time, and never the end.
+    async fn in_time<T>(&self, answer: impl Future<Output = T>) -> Result<T, ServiceFailure> {
+        let answer = tokio::time::timeout(self.patience, answer).await;
+        answer.map_err(|_| {
+            let said = format!("no whole answer in {} seconds", self.patience.as_secs());
+            ServiceFailure::unanswered(self.provider.id(), said, false, true)
+        })
+    }
+
+    async fn counted(&self, talk: &Talk) -> Result<u64, ServiceFailure> {
+        let question = about(talk);
+        self.in_time(self.provider.count(&question)).await?
+    }
+
+    /// Like `summarize`, for whoever wants to know both numbers.
+    pub async fn ask(
+        &self,
+        talk: &Talk,
+        max_tokens: u32,
+    ) -> (Result<Answered, SummaryFailure>, Option<Tokens>) {
+        let question = about(talk);
+        let (said, tokens) = match self.in_time(self.provider.ask(&question, max_tokens)).await {
+            Ok(answer) => answer,
+            // What had come until then says less than what is billed.
+            Err(failure) => return (Err(failure.into()), None),
+        };
+        let answered = said.and_then(|Said { json, model }| {
+            // The error would show what the model has written.
+            let draft = serde_json::from_value(json).map_err(|_| NOT_THE_FORM)?;
+            Ok(Answered { draft, model })
+        });
+        (answered, tokens)
+    }
+}
+
+impl Summarizer for Writer {
+    fn id(&self) -> &'static str {
+        self.provider.id()
+    }
+
+    fn name(&self) -> &'static str {
+        self.provider.name()
+    }
+
+    fn outside(&self) -> bool {
+        true
+    }
+
+    fn patience(&self) -> Duration {
+        self.patience
+    }
+
+    fn count<'a>(&'a self, talk: &'a Talk) -> BoxFuture<'a, Result<u64, ServiceFailure>> {
+        self.counted(talk).boxed()
+    }
+
+    fn summarize<'a>(
+        &'a self,
+        talk: &'a Talk,
+        max_tokens: u32,
+    ) -> BoxFuture<'a, (Result<Answered, SummaryFailure>, Option<Units>)> {
+        async move {
+            let (answer, tokens) = self.ask(talk, max_tokens).await;
+            (answer, tokens.map(Tokens::units))
+        }
+        .boxed()
+    }
+}
+
+fn about(talk: &Talk) -> Question {
+    Question {
+        system: SYSTEM,
+        text: question(talk),
+        schema: schema(),
+    }
+}
+
+/// All that the log gets to know of an answer. `ended` is what the provider calls its end.
+fn note_answer(service: &str, ended: Option<&str>, tokens: Option<Tokens>) {
+    info!(
+        service,
+        ended = ended.filter(is_a_name),
+        read = tokens.map(|tokens| tokens.read),
+        written = tokens.map(|tokens| tokens.written),
+        "a model has answered"
+    );
+}
+
+/// For a provider that gives the answer as a text.
+fn json_in(text: &str) -> Result<Value, SummaryFailure> {
+    // The error would show what the model has written.
+    serde_json::from_str(text).map_err(|_| NOT_THE_FORM)
 }
 
 pub trait Summarizer: Send + Sync {

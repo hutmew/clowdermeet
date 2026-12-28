@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use clowdermeet_protocol::*;
 use clowdermeet_server::Config;
-use clowdermeet_server::transcripts::speech::{ServiceFailure, Sound, Word, Written};
+use clowdermeet_server::transcripts::asking::ServiceFailure;
+use clowdermeet_server::transcripts::speech::{Sound, Word, Written};
 use clowdermeet_server::transcripts::summary::{Answered, Draft, SummaryFailure, Talk, Units};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
@@ -153,8 +154,14 @@ async fn everybody_was_told_about_the_services_that_stood_there_during_the_recor
     // Nobody was told about another one, whatever it is.
     let server = server.restart_with(with("azure", true)).await;
     assert_eq!(told(&texts(&server, &room.host).await), (false, true));
-    let server = server.restart_with(|config| config.texts = None).await;
+    let mut server = server.restart_with(|config| config.texts = None).await;
     assert_eq!(told(&texts(&server, &room.host).await), (false, false));
+    for another in ["openai", "google"] {
+        let another = settings_of("elevenlabs", Some(another));
+        let change = |config: &mut Config| config.texts = Some(another);
+        server = server.restart_with(change).await;
+        assert_eq!(told(&texts(&server, &room.host).await), (true, false));
+    }
     let server = server.restart_with(with("elevenlabs", false)).await;
     assert_eq!(told(&texts(&server, &room.host).await), (true, false));
 
@@ -814,6 +821,11 @@ fn later() -> ServiceFailure {
     }
 }
 
+fn enough(is_free: bool) -> ServiceFailure {
+    let said = if is_free { "429" } else { "503" }.into();
+    ServiceFailure::Enough { said, is_free }
+}
+
 fn never() -> ServiceFailure {
     ServiceFailure::Never("422".into())
 }
@@ -1373,6 +1385,9 @@ async fn each_way_in_which_a_service_fails_has_its_own_end() {
         // It may be well again soon. After a silence nobody knows whether it has to be paid.
         (busy(), ServiceUnavailable, 5, 0),
         (later(), ServiceUnavailable, 5, 5),
+        // Somebody may try it again, but no program by itself.
+        (enough(true), ServiceUnavailable, 1, 0),
+        (enough(false), ServiceUnavailable, 1, 1),
         (never(), ServiceRefused, 1, 1),
     ] {
         let answer = failure.clone();
@@ -1844,10 +1859,10 @@ async fn the_same_holds_for_a_summary() {
     show.has_made(true).await;
     show.asked_for_a_summary(1).await;
     // The one that was asked for is another one than the one of today.
-    show.server
-        .sql("update summaries set service = 'another'")
+    let openai = settings_of("elevenlabs", Some("openai"));
+    let show = show
+        .restart_with(|config| config.texts = Some(openai))
         .await;
-    let show = show.restart_with(|_| {}).await;
     let texts = show.settled().await;
     let because = |reason| SummaryState::Failed {
         reason,
@@ -1859,6 +1874,8 @@ async fn the_same_holds_for_a_summary() {
     let (status, value) = show.make_summary().await;
     assert_eq!(status, StatusCode::ACCEPTED, "{value}");
     assert_eq!(show.settled().await.summary, SummaryState::Complete);
+    let of_today = "select count(*) from summaries where service = 'openai'";
+    assert_eq!(show.server.count(of_today).await, 1);
 }
 
 #[tokio::test]
@@ -2476,6 +2493,20 @@ async fn each_way_in_which_a_summary_fails_has_its_own_end() {
             ServiceUnavailable,
             vec![32_000; 5],
             5 * (tokens + first),
+        ),
+        (
+            service(enough(true)),
+            None,
+            ServiceUnavailable,
+            vec![32_000],
+            0,
+        ),
+        (
+            service(enough(false)),
+            None,
+            ServiceUnavailable,
+            vec![32_000],
+            tokens + first,
         ),
         (
             service(never()),

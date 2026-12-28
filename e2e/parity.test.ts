@@ -195,8 +195,8 @@ async function saves(name: string) {
 
 describe("logging in", () => {
   before(async () => {
-    // The other tests have the other speech service.
-    await stack.start("azure");
+    // The other tests have the other speech service, and the other providers of models.
+    await stack.start("azure", "google");
     own = await WebPerson.open(stack, "参加者A", { hertz: 600, colour: "red" });
     await own.setPassword(await stack.command("admin-link", login.email), login);
     await own.nameAccount();
@@ -857,7 +857,7 @@ describe("recording", () => {
 
   it("everybody is told where sound and words may go, until they close it", async () => {
     for (const person of [app, coHost, guest, guestApp]) {
-      await until(`${person.name} to be told`, async () => (await person.noticeOfTexts()) === toldOf("Microsoft Azure"));
+      await until(`${person.name} to be told`, async () => (await person.noticeOfTexts()) === toldOf("Microsoft Azure", "Google"));
     }
     await app.press("close-told");
     await app.waitUntilGone("told-notice");
@@ -1227,7 +1227,7 @@ describe("what was said in a recording", () => {
   async function makeTranscript() {
     await app.press(`make-texts-${recording.id}`);
     await app.waitFor("ask-dialog");
-    for (const [id, service] of [["ask-about", "Microsoft Azure"], ["ask-lines", "Anthropic"]] as const) {
+    for (const [id, service] of [["ask-about", "Microsoft Azure"], ["ask-lines", "Google"]] as const) {
       assert.ok((await app.label(id))!.endsWith(`、${service}へ送ります。`), id);
     }
     await app.fill("terms", "通し稽古");
@@ -1344,8 +1344,8 @@ describe("what was said in a recording", () => {
     await app.press("again-confirm");
     await until("another one", async () => ((await texts()).summary?.made_at ?? 0) > before);
     await until("the co-host to see it", async () => /4人が\d+行を話しました。/.test(await coHost.page.locator(".summary").innerText()));
-    // Of the two speech services only the one that is set up has got anything.
-    assert.deepEqual(new Set(services.sent), new Set(["azure: transcript", "anthropic: counting", "anthropic: summary"]));
+    // Of all the services only those that are set up have got anything.
+    assert.deepEqual(new Set(services.sent), new Set(["azure: transcript", "google: counting", "google: summary"]));
     allSent = services.sent;
   });
 

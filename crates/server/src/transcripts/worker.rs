@@ -27,11 +27,12 @@ use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{error, info, warn};
 
+use super::asking::ServiceFailure;
 use super::cutting::{Piece, place, plan, sound_of};
 use super::lines::lines;
-use super::speech::{ServiceFailure, Speech};
+use super::speech::Speech;
 use super::summary::{
-    Answered, MAX_INPUT_TOKENS, MAX_TOKENS, Summarizer, SummaryFailure, Talk, checked,
+    Answered, MAX_INPUT_TOKENS, MAX_TOKENS, Summarizer, SummaryFailure, TOKEN_OUT, Talk, checked,
 };
 use super::{Services, TextSettings, TextTiming, Today};
 use crate::Config;
@@ -49,9 +50,6 @@ const REFUSED: usize = 3;
 const FORGETTING: Duration = Duration::from_secs(30);
 /// So many texts in a row that it has not deleted: then it is not the texts, and the rest waits for the next time.
 const NOT_FORGOTTEN: usize = 3;
-
-/// A token that the model writes costs as much as so many that it reads.
-const TOKEN_OUT: u64 = 5;
 
 pub struct Worker {
     store: Store,
@@ -189,6 +187,7 @@ fn next_wait(timing: &TextTiming, before: usize, after: Option<Duration>) -> Opt
 fn was_free(failure: &ServiceFailure) -> bool {
     match failure {
         ServiceFailure::Refused(_) | ServiceFailure::Limit(_) | ServiceFailure::Busy { .. } => true,
+        ServiceFailure::Enough { is_free, .. } => *is_free,
         ServiceFailure::Later { .. } | ServiceFailure::Never(_) => false,
     }
 }
@@ -487,6 +486,7 @@ impl Worker {
         match failure {
             ServiceFailure::Refused(_) => Err(End::Failed(TextFailure::ServiceRefused)),
             ServiceFailure::Limit(_) => Err(End::Failed(TextFailure::ServiceLimit)),
+            ServiceFailure::Enough { .. } => Err(End::Failed(TextFailure::ServiceUnavailable)),
             ServiceFailure::Never(_) => lose(Lost::Refused).await,
             ServiceFailure::Busy { after, .. } | ServiceFailure::Later { after, .. } => {
                 let wait = next_wait(&self.timing, this.before, after);
@@ -614,6 +614,7 @@ impl Worker {
             let after = match failure {
                 ServiceFailure::Refused(_) => return Err(End::Failed(ServiceRefused)),
                 ServiceFailure::Limit(_) => return Err(End::Failed(ServiceLimit)),
+                ServiceFailure::Enough { .. } => return Err(End::Failed(ServiceUnavailable)),
                 ServiceFailure::Never(_) => return Err(End::Failed(Internal)),
                 // Each of them may be billed in full.
                 ServiceFailure::Later {

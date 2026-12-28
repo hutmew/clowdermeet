@@ -4,7 +4,8 @@
 //! - It is strict: what the page of a service asks for and is not there, or is there and wrong, is 400 with a complaint for
 //!   the test.
 //! - It hears: everybody in the tests is a tone with pauses, and `VOICES` says who has which. It answers with a word for each
-//!   second in which it finds one. A summary is worked out from the lines that it gets.
+//!   second in which it finds one. A summary is worked out from the lines that it gets, and it is the same one from each of
+//!   the providers of models.
 //! - It can misbehave. Its messages repeat what it was sent then, as those of a real service can.
 
 use std::collections::{BTreeSet, VecDeque};
@@ -113,16 +114,27 @@ pub enum Wanted {
     Deleting,
     /// Of Azure.
     AzureTranscript,
+    /// Of whoever has a model, and so is the next one.
     CountingTokens,
     Summary,
     /// An address that none of them has.
     Nothing,
 }
 
+/// Whose model is asked. Each has addresses of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Anthropic,
+    OpenAi,
+    Google,
+}
+
 /// A request as it came.
 #[derive(Clone, Debug)]
 pub struct Asked {
     pub wanted: Wanted,
+    /// Of `CountingTokens` and `Summary`.
+    pub provider: Option<Provider>,
     pub method: Method,
     pub uri: Uri,
     pub headers: HeaderMap,
@@ -150,6 +162,11 @@ pub enum Misbehaviour {
         status: u16,
         retry_after: Option<Duration>,
     },
+    /// A status with headers of its own.
+    With {
+        status: u16,
+        headers: Vec<(&'static str, &'static str)>,
+    },
     /// 429 because a limit of spending is reached, in the words of the service.
     OutOfMoney,
     /// Exactly this. If it begins like a stream it is one.
@@ -166,18 +183,22 @@ pub enum Misbehaviour {
     /// Breaks off in the middle.
     HalfAnAnswer,
     NoJson,
-    /// These four are ends of a summary.
+    /// These five are ends of a summary. The last two are there for Claude alone. This one began well, and says further
+    /// down that it has failed.
+    Failed,
     Refusal,
-    SchemaEnforcementFailed,
     MaxTokens,
+    SchemaEnforcementFailed,
     /// Another model answers after the first one has declined, and both are billed.
     AnotherModel,
 }
 
 /// The one that answers then.
 pub const ANOTHER_MODEL: &str = "claude-opus-4-8";
-/// What the summaries here say that they have written, for each attempt.
+/// What the summaries here say that they have written, for each attempt, with what the model has thought.
 pub const WRITTEN_TOKENS: u64 = 500;
+/// So many of them it has thought.
+const THOUGHT_TOKENS: u64 = 300;
 
 #[derive(Default)]
 struct Notes {
@@ -264,14 +285,7 @@ impl Order {
         match self {
             Self::Speech { terms, .. } => terms.join(" "),
             Self::Deleting(id) => id.clone(),
-            Self::Model { question, .. } => {
-                let lines = question
-                    .lines
-                    .iter()
-                    .map(|(name, text)| format!("{name} {text}"));
-                let words = question.terms.iter().cloned().chain(lines);
-                words.collect::<Vec<_>>().join(" ")
-            }
+            Self::Model { question, .. } => question.words(),
         }
     }
 }
@@ -284,17 +298,23 @@ async fn answer(
     body: Bytes,
 ) -> Response {
     const TRANSCRIPTS: &str = "/v1/speech-to-text/transcripts/";
+    use Provider::{Anthropic, Google, OpenAi};
     let path = uri.path();
-    let wanted = match (method.as_str(), path) {
-        ("POST", "/v1/speech-to-text") => Wanted::Transcript,
-        ("DELETE", _) if path.starts_with(TRANSCRIPTS) => Wanted::Deleting,
-        ("POST", "/speechtotext/transcriptions:transcribe") => Wanted::AzureTranscript,
-        ("POST", "/v1/messages/count_tokens") => Wanted::CountingTokens,
-        ("POST", "/v1/messages") => Wanted::Summary,
-        _ => Wanted::Nothing,
+    let (wanted, provider) = match (method.as_str(), path) {
+        ("POST", "/v1/speech-to-text") => (Wanted::Transcript, None),
+        ("DELETE", _) if path.starts_with(TRANSCRIPTS) => (Wanted::Deleting, None),
+        ("POST", "/speechtotext/transcriptions:transcribe") => (Wanted::AzureTranscript, None),
+        ("POST", "/v1/messages/count_tokens") => (Wanted::CountingTokens, Some(Anthropic)),
+        ("POST", "/v1/messages") => (Wanted::Summary, Some(Anthropic)),
+        ("POST", "/v1/responses/input_tokens") => (Wanted::CountingTokens, Some(OpenAi)),
+        ("POST", "/v1/responses") => (Wanted::Summary, Some(OpenAi)),
+        ("POST", "/v1/interactions") => (Wanted::Summary, Some(Google)),
+        ("POST", _) if model_to_count(path).is_some() => (Wanted::CountingTokens, Some(Google)),
+        _ => (Wanted::Nothing, None),
     };
     let asked = Asked {
         wanted,
+        provider,
         method,
         uri: uri.clone(),
         headers: headers.clone(),
@@ -314,14 +334,21 @@ async fn answer(
             has_key(&headers, "xi-api-key").map(|()| Order::Deleting(id.to_owned()))
         }
         Wanted::AzureTranscript => for_azure(&uri, &headers, &body),
-        Wanted::CountingTokens => for_claude(&headers, &body, true),
-        Wanted::Summary => for_claude(&headers, &body, false),
+        Wanted::CountingTokens | Wanted::Summary => {
+            let counts = wanted == Wanted::CountingTokens;
+            match provider.unwrap() {
+                Anthropic => for_claude(&headers, &body, counts),
+                OpenAi => for_openai(&headers, &body, counts),
+                Google if counts => counts_for_google(&uri, &headers, &body),
+                Google => for_google(&uri, &headers, &body),
+            }
+        }
         Wanted::Nothing => Err("no such address".to_owned()),
     });
     let order = match order.await.unwrap() {
         Ok(order) => order,
         Err(complaint) => {
-            let answer = refusal(wanted, 400, None, &complaint);
+            let answer = refusal(wanted, provider, 400, None, &complaint);
             notes.asked.lock().unwrap()[number].complaint = Some(complaint);
             return answer;
         }
@@ -341,7 +368,7 @@ async fn answer(
             retry_after,
         }) => {
             let said = format!("{status} for {echo}");
-            let mut answer = refusal(wanted, status, None, &said);
+            let mut answer = refusal(wanted, provider, status, None, &said);
             if let Some(after) = retry_after {
                 let seconds = after.as_secs().into();
                 answer.headers_mut().insert(header::RETRY_AFTER, seconds);
@@ -352,13 +379,24 @@ async fn answer(
             }
             return answer;
         }
+        Some(Misbehaviour::With { status, headers }) => {
+            let said = format!("{status} for {echo}");
+            let mut answer = refusal(wanted, provider, status, None, &said);
+            for (name, value) in headers {
+                answer.headers_mut().insert(name, value.parse().unwrap());
+            }
+            return answer;
+        }
         Some(Misbehaviour::OutOfMoney) => {
-            let code = match wanted {
-                Wanted::Transcript | Wanted::Deleting => "insufficient_credits",
-                Wanted::AzureTranscript => "QuotaViolation",
+            let code = match (wanted, provider) {
+                (Wanted::Transcript | Wanted::Deleting, _) => "insufficient_credits",
+                (Wanted::AzureTranscript, _) => "QuotaViolation",
+                (_, Some(OpenAi)) => "credit_balance_exhausted",
+                (_, Some(Google)) => "quota_exceeded",
                 _ => "enforced_spend_limit_reached",
             };
-            return refusal(wanted, 429, Some(code), &format!("no money for {echo}"));
+            let said = format!("no money for {echo}");
+            return refusal(wanted, provider, 429, Some(code), &said);
         }
         Some(Misbehaviour::Says { status, body }) => {
             let kind = match body.starts_with("event:") {
@@ -388,20 +426,36 @@ async fn answer(
         } => of_azure(heard, *length_ms).to_string(),
         Order::Deleting(id) => match notes.kept.lock().unwrap().remove(id) {
             true => json!({"message": "Delete completed successfully."}).to_string(),
-            false => return refusal(wanted, 404, Some("transcript_not_found"), &echo),
+            false => {
+                let code = Some("transcript_not_found");
+                return refusal(wanted, provider, 404, code, &echo);
+            }
         },
         Order::Model { tokens, .. } if wanted == Wanted::CountingTokens => {
-            json!({ "input_tokens": tokens }).to_string()
+            let counted = match provider.unwrap() {
+                Anthropic => json!({ "input_tokens": tokens }),
+                OpenAi => json!({"object": "response.input_tokens", "input_tokens": tokens}),
+                Google => {
+                    let details = json!([{"modality": "TEXT", "tokenCount": tokens}]);
+                    json!({"totalTokens": tokens, "promptTokensDetails": details})
+                }
+            };
+            counted.to_string()
         }
         Order::Model {
             model,
             tokens,
             question,
-        } => summary(question, model, *tokens, how.as_ref()),
+        } => match provider.unwrap() {
+            Anthropic => summary(question, model, *tokens, how.as_ref()),
+            OpenAi => of_openai(question, model, *tokens, how.as_ref()).to_string(),
+            Google => of_google(question, model, *tokens, how.as_ref()).to_string(),
+        },
     };
-    let kind = match wanted {
-        Wanted::Summary => "text/event-stream",
-        _ => "application/json",
+    let is_stream = wanted == Wanted::Summary && provider == Some(Anthropic);
+    let kind = match is_stream {
+        true => "text/event-stream",
+        false => "application/json",
     };
     let begin = |text: &str| {
         let half = text.floor_char_boundary(text.len() / 2);
@@ -422,13 +476,13 @@ async fn answer(
         }
         Some(Misbehaviour::Endless) => {
             // White space may stand anywhere between two values of JSON. A stream has its own sign of life.
-            let (first, sign) = match wanted {
-                Wanted::Summary => {
+            let (first, sign) = match is_stream {
+                true => {
                     let start = text.find("\n\n").unwrap() + 2;
                     let first = Bytes::copy_from_slice(&text.as_bytes()[..start]);
                     (first, "event: ping\ndata: {\"type\": \"ping\"}\n\n")
                 }
-                _ => (Bytes::from_static(b" "), " "),
+                false => (Bytes::from_static(b" "), " "),
             };
             let more = stream::unfold((), move |()| async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -442,8 +496,53 @@ async fn answer(
 }
 
 /// An error in the form of the service that was asked.
-fn refusal(wanted: Wanted, status: u16, code: Option<&str>, message: &str) -> Response {
+fn refusal(
+    wanted: Wanted,
+    provider: Option<Provider>,
+    status: u16,
+    code: Option<&str>,
+    message: &str,
+) -> Response {
     let body = match wanted {
+        _ if provider == Some(Provider::OpenAi) => {
+            let (kind, of_kind) = match status {
+                401 => ("invalid_request_error", Some("invalid_api_key")),
+                404 => ("invalid_request_error", Some("model_not_found")),
+                429 if code.is_some() => ("insufficient_quota", code),
+                429 => ("rate_limit_error", Some("rate_limit_exceeded")),
+                503 => ("service_unavailable_error", Some("server_is_overloaded")),
+                500.. => ("server_error", None),
+                _ => ("invalid_request_error", None),
+            };
+            json!({"error": {"message": message, "type": kind, "param": null, "code": of_kind}})
+        }
+        // The counting is older, and has the errors of its time.
+        Wanted::CountingTokens if provider == Some(Provider::Google) && code.is_none() => {
+            let of_status = match status {
+                401 => "UNAUTHENTICATED",
+                403 => "PERMISSION_DENIED",
+                404 => "NOT_FOUND",
+                429 => "RESOURCE_EXHAUSTED",
+                503 => "UNAVAILABLE",
+                500.. => "INTERNAL",
+                _ => "INVALID_ARGUMENT",
+            };
+            json!({"error": {"code": status, "message": message, "status": of_status}})
+        }
+        _ if provider == Some(Provider::Google) => {
+            let of_status = match status {
+                401 => "authentication",
+                402 => "payment_required",
+                403 => "permission_denied",
+                404 => "model_not_found",
+                429 => "rate_limit_exceeded",
+                503 => "service_unavailable",
+                504 => "deadline_exceeded",
+                500.. => "api_error",
+                _ => "invalid_request",
+            };
+            json!({"error": {"code": code.unwrap_or(of_status), "message": message}})
+        }
         Wanted::Transcript | Wanted::Deleting if status == 422 => {
             json!({"detail": [{"loc": ["body", "file"], "msg": message, "type": "value_error"}]})
         }
@@ -509,11 +608,12 @@ fn is(right: bool, complaint: impl Into<String>) -> Result<(), String> {
 
 /// The key stands in this header and in no other one.
 fn has_key(headers: &HeaderMap, name: &str) -> Result<(), String> {
-    const KEYS: [&str; 4] = [
+    const KEYS: [&str; 5] = [
         "xi-api-key",
         "ocp-apim-subscription-key",
         "authorization",
         "x-api-key",
+        "x-goog-api-key",
     ];
     let key = headers.get(name).and_then(|key| key.to_str().ok());
     is(
@@ -869,6 +969,15 @@ struct Question {
     lines: Vec<(String, String)>,
 }
 
+impl Question {
+    /// All that was said, and by whom.
+    fn words(&self) -> String {
+        let lines = (self.lines.iter()).map(|(name, text)| format!("{name} {text}"));
+        let words = self.terms.iter().cloned().chain(lines);
+        words.collect::<Vec<_>>().join(" ")
+    }
+}
+
 /// As their pages have it, with what we want of it: https://platform.claude.com/docs/en/api/messages
 fn for_claude(headers: &HeaderMap, body: &Bytes, counts: bool) -> Result<Order, String> {
     let key = match headers
@@ -943,7 +1052,157 @@ fn for_claude(headers: &HeaderMap, body: &Bytes, counts: bool) -> Result<Order, 
     })
 }
 
-/// The rules for a schema: https://platform.claude.com/docs/en/build-with-claude/structured-outputs
+/// The fields of a request, of which each is taken out once. What is left then is unknown.
+struct Fields(serde_json::Map<String, Value>);
+
+impl Fields {
+    fn of(headers: &HeaderMap, body: &Bytes) -> Result<Self, String> {
+        let kind = headers.get(header::CONTENT_TYPE);
+        is(
+            kind.is_some_and(|kind| kind == "application/json"),
+            "no JSON",
+        )?;
+        let fields = serde_json::from_slice(body).map_err(|error| error.to_string())?;
+        Ok(Self(fields))
+    }
+
+    fn take(&mut self, name: &str) -> Result<Value, String> {
+        self.0.remove(name).ok_or(format!("no {name}"))
+    }
+
+    fn text(&mut self, name: &str) -> Result<String, String> {
+        let text = self.take(name)?;
+        let text = text.as_str().filter(|text| !text.is_empty());
+        text.map(str::to_owned).ok_or(format!("no text in {name}"))
+    }
+
+    fn is(&mut self, name: &str, expected: Value) -> Result<(), String> {
+        let value = self.take(name)?;
+        is(value == expected, format!("{name} is not {expected}"))
+    }
+
+    fn end(self) -> Result<(), String> {
+        let mut names: Vec<&String> = self.0.keys().collect();
+        names.sort();
+        is(names.is_empty(), format!("an unknown field: {names:?}"))
+    }
+}
+
+/// As its pages have it, with what we want of it:
+/// https://developers.openai.com/api/reference/resources/responses/methods/create and
+/// https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count
+fn for_openai(headers: &HeaderMap, body: &Bytes, counts: bool) -> Result<Order, String> {
+    has_key(headers, "authorization")?;
+    let key = headers[header::AUTHORIZATION].to_str().unwrap_or_default();
+    is(
+        key.len() > 7 && key.starts_with("Bearer "),
+        "a key without Bearer",
+    )?;
+    let mut fields = Fields::of(headers, body)?;
+    let model = fields.text("model")?;
+    is(model.starts_with("gpt-"), "no such model")?;
+    let system = fields.text("instructions")?;
+    let input = fields.text("input")?;
+    is(input.chars().count() <= 10_485_760, "too long an input")?;
+    fields.is("reasoning", json!({"effort": "medium"}))?;
+    let mut text = fields.take("text")?;
+    let schema = text["format"]["schema"].take();
+    let format = json!({"type": "json_schema", "name": "summary", "strict": true, "schema": null});
+    is(text == json!({ "format": format }), "another format")?;
+    fits(&schema)?;
+    // The counting does not know these.
+    if !counts {
+        let max_tokens = fields.take("max_output_tokens")?.as_u64();
+        is(
+            max_tokens.is_some_and(|tokens| (16..=128_000).contains(&tokens)),
+            "no max_output_tokens",
+        )?;
+        fields.is("store", json!(false))?;
+        fields.is("prompt_cache_options", json!({"mode": "explicit"}))?;
+    }
+    fields.end()?;
+    let tokens = system.chars().count() + input.chars().count();
+    Ok(Order::Model {
+        model,
+        tokens: tokens as u64,
+        question: question(&input)?,
+    })
+}
+
+/// As its page has it, with what we want of it:
+/// https://aistudio.google.com/api-reference/interactions-api/create-interaction?api-version=v1
+fn for_google(uri: &Uri, headers: &HeaderMap, body: &Bytes) -> Result<Order, String> {
+    has_key(headers, "x-goog-api-key")?;
+    is(uri.query().is_none(), "something behind the address")?;
+    let mut fields = Fields::of(headers, body)?;
+    let model = fields.text("model")?;
+    is(model.starts_with("gemini-"), "no such model")?;
+    let system = fields.text("system_instruction")?;
+    let input = fields.text("input")?;
+    let mut generation = fields.take("generation_config")?;
+    let max_tokens = generation["max_output_tokens"].take().as_u64();
+    is(
+        max_tokens.is_some_and(|tokens| (1..=65_536).contains(&tokens)),
+        "no max_output_tokens, or more than fit into one answer",
+    )?;
+    is(
+        generation == json!({"max_output_tokens": null, "thinking_level": "medium"}),
+        "something else in generation_config",
+    )?;
+    let mut format = fields.take("response_format")?;
+    let schema = format["schema"].take();
+    let expected = json!({"type": "text", "mime_type": "application/json", "schema": null});
+    is(format == expected, "another format")?;
+    fits(&schema)?;
+    fields.is("store", json!(false))?;
+    fields.is("cache_control", json!({"mode": "off"}))?;
+    fields.end()?;
+    let tokens = system.chars().count() + input.chars().count();
+    Ok(Order::Model {
+        model,
+        tokens: tokens as u64,
+        question: question(&input)?,
+    })
+}
+
+/// The model whose tokens this address counts.
+fn model_to_count(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1/models/")?
+        .strip_suffix(":countTokens")
+}
+
+/// As its page has it, with what we want of it:
+/// https://aistudio.google.com/api-reference/tokens/count-tokens?api-version=v1
+fn counts_for_google(uri: &Uri, headers: &HeaderMap, body: &Bytes) -> Result<Order, String> {
+    has_key(headers, "x-goog-api-key")?;
+    is(uri.query().is_none(), "something behind the address")?;
+    let model = model_to_count(uri.path()).unwrap_or_default().to_owned();
+    is(model.starts_with("gemini-"), "no such model")?;
+    let mut fields = Fields::of(headers, body)?;
+    let contents = fields.take("contents")?;
+    fields.end()?;
+    let texts = contents[0]["parts"].as_array().ok_or("no parts")?;
+    let texts: Option<Vec<&str>> = texts.iter().map(|part| part["text"].as_str()).collect();
+    let texts = texts.ok_or("a part that is no text")?;
+    let parts: Vec<Value> = texts.iter().map(|text| json!({ "text": text })).collect();
+    let expected = json!([{"role": "user", "parts": parts}]);
+    is(contents == expected, "not one content of texts")?;
+    let [_system, schema, input] = texts[..] else {
+        return Err("not three texts".to_owned());
+    };
+    fits(&serde_json::from_str(schema).map_err(|error| error.to_string())?)?;
+    let tokens: usize = texts.iter().map(|text| text.chars().count()).sum();
+    Ok(Order::Model {
+        model,
+        tokens: tokens as u64,
+        question: question(input)?,
+    })
+}
+
+/// The rules for a schema, which are the same for all of them as far as we use it:
+/// https://platform.claude.com/docs/en/build-with-claude/structured-outputs
+/// https://developers.openai.com/api/docs/guides/structured-outputs
+/// https://aistudio.google.com/docs/structured-output
 fn fits(schema: &Value) -> Result<(), String> {
     match schema["type"].as_str() {
         Some("object") => {
@@ -1037,6 +1296,83 @@ fn draft(question: &Question) -> Value {
     })
 }
 
+/// What the model has thought comes first, and then a message.
+fn of_openai(question: &Question, model: &str, tokens: u64, how: Option<&Misbehaviour>) -> Value {
+    let draft = draft(question).to_string();
+    let text = |text: &str| json!({"type": "output_text", "text": text, "annotations": [], "logprobs": []});
+    let (status, reason, content) = match how {
+        // As its page has it: it has completed what it says about that.
+        Some(Misbehaviour::Refusal) => {
+            let refusal =
+                json!({"type": "refusal", "refusal": "I'm sorry, I cannot assist with that."});
+            ("completed", Value::Null, refusal)
+        }
+        Some(Misbehaviour::MaxTokens) => {
+            let reason = json!({"reason": "max_output_tokens"});
+            ("incomplete", reason, text(&draft))
+        }
+        Some(Misbehaviour::Failed) => ("failed", Value::Null, text(&draft)),
+        _ => ("completed", Value::Null, text(&draft)),
+    };
+    let (of_message, error) = match status {
+        "failed" => {
+            let error = json!({"code": "server_error", "message": question.words()});
+            ("incomplete", error)
+        }
+        status => (status, Value::Null),
+    };
+    let message = json!({
+        "type": "message", "id": "msg_1", "status": of_message, "role": "assistant", "phase": "final_answer",
+        "content": [content]
+    });
+    json!({
+        "id": "resp_1", "object": "response", "created_at": 1_798_500_000, "status": status, "error": error,
+        "incomplete_details": reason, "model": model,
+        "output": [{"type": "reasoning", "id": "rs_1", "summary": [], "content": null}, message],
+        "reasoning": {"effort": "medium", "summary": null}, "store": false,
+        "usage": {
+            "input_tokens": tokens, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+            "output_tokens": WRITTEN_TOKENS, "output_tokens_details": {"reasoning_tokens": THOUGHT_TOKENS},
+            "total_tokens": tokens + WRITTEN_TOKENS
+        }
+    })
+}
+
+/// What the model has thought is a step of its own, and its tokens are not among those of the output.
+fn of_google(question: &Question, model: &str, tokens: u64, how: Option<&Misbehaviour>) -> Value {
+    let draft = draft(question).to_string();
+    let mut steps = vec![
+        json!({"type": "thought", "signature": "c2lnbmVk"}),
+        json!({"type": "model_output", "content": [{"type": "text", "text": draft}]}),
+    ];
+    let (status, errors) = match how {
+        Some(Misbehaviour::Refusal) => {
+            steps.pop();
+            let code = "prohibited_content";
+            (
+                "failed",
+                json!([{"code": code, "message": "It would not say."}]),
+            )
+        }
+        Some(Misbehaviour::MaxTokens) => ("incomplete", json!([])),
+        Some(Misbehaviour::Failed) => {
+            let error = json!({"code": "api_error", "message": question.words()});
+            ("failed", json!([error]))
+        }
+        _ => ("completed", json!([])),
+    };
+    json!({
+        "id": "v1_1", "object": "interaction", "status": status, "model": model, "steps": steps, "errors": errors,
+        "created": "2026-12-29T09:00:00Z", "updated": "2026-12-29T09:00:20Z",
+        "usage": {
+            "total_input_tokens": tokens, "input_tokens_by_modality": [{"modality": "text", "tokens": tokens}],
+            "total_cached_tokens": 0, "total_tool_use_tokens": 0,
+            "total_output_tokens": WRITTEN_TOKENS - THOUGHT_TOKENS, "total_thought_tokens": THOUGHT_TOKENS,
+            "total_tokens": tokens + WRITTEN_TOKENS
+        }
+    })
+}
+
 /// An answer as a stream: https://platform.claude.com/docs/en/build-with-claude/streaming
 fn summary(question: &Question, asked: &str, tokens: u64, how: Option<&Misbehaviour>) -> String {
     let has_changed = how == Some(&Misbehaviour::AnotherModel);
@@ -1106,12 +1442,22 @@ fn summary(question: &Question, asked: &str, tokens: u64, how: Option<&Misbehavi
     if stop_reason != "refusal" {
         block(json!({"type": "text", "text": ""}), pieces.collect());
     }
+    if how == Some(&Misbehaviour::Failed) {
+        // Nothing comes behind it.
+        let error = json!({"type": "api_error", "message": question.words()});
+        events.push(json!({"type": "error", "error": error}));
+        return as_stream(&events);
+    }
     events.push(json!({
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": null, "stop_details": details},
         "usage": {"input_tokens": tokens, "output_tokens": WRITTEN_TOKENS, "iterations": attempts}
     }));
     events.push(json!({"type": "message_stop"}));
+    as_stream(&events)
+}
+
+fn as_stream(events: &[Value]) -> String {
     let events = events.iter().map(|event| {
         let name = event["type"].as_str().unwrap();
         format!("event: {name}\ndata: {event}\n\n")

@@ -80,7 +80,8 @@ function isWhole(files: Files, from: number, to: number) {
 
 describe("something breaks during a recording", () => {
   before(async () => {
-    ({ host, coHost, desktop, link, cable } = await gather(stack));
+    // The other tests have the other providers of models.
+    ({ host, coHost, desktop, link, cable } = await gather(stack, "openai"));
   }, { timeout: 180_000 });
 
   after(() => stack.stop());
@@ -469,7 +470,7 @@ describe("something breaks during a recording", () => {
     const row = page.getByRole("main").locator("li:has(h3)").last();
     // One of three people is written down, and the service has the sound of the other two.
     services.misbehave("transcript", null, "silence", "silence");
-    await makeTranscript(row, "ElevenLabs");
+    await makeTranscript(row, ["ElevenLabs", "OpenAI"]);
     await until("one of them to be written down", async () => /^作っています… [1-9]\d?%$/.test(await stateOf(row)));
     await until("the others to be on their way", () => services.of("transcript").length === 3);
     await stack.endServer("SIGKILL");
@@ -479,7 +480,7 @@ describe("something breaks during a recording", () => {
     await sleep(4000);
     assert.match(await stateOf(row), /^作っています… [1-9]\d?%$/, "it is not over, and what was written is still there");
 
-    services.misbehave("summary", { status: 529 });
+    services.misbehave("summary", { status: 503 });
     await services.start();
     await isMade(row, 60);
     say(`the transcript is there ${round((Date.now() - broke) / 1000)} s after our server was`);
@@ -488,12 +489,12 @@ describe("something breaks during a recording", () => {
       [200, null, null, 200, 200],
       "who was written down before that is not sent again",
     );
-    assert.deepEqual(services.of("summary").map(({ status }) => status), [529, 200]);
+    assert.deepEqual(services.of("summary").map(({ status }) => status), [503, 200]);
 
     // Nothing disturbs this one.
     const after = await transcriptOf(host, recording);
     await row.getByRole("button", { name: "発言録を開く" }).click();
-    await makeTranscriptAgain(page, "ElevenLabs");
+    await makeTranscriptAgain(page, ["ElevenLabs", "OpenAI"]);
     const again = await until("another one to be there", async () => {
       const now = await transcriptOf(host, recording);
       const { transcript, summary } = now.recording.texts;
@@ -508,7 +509,7 @@ describe("something breaks during a recording", () => {
     );
     await until("the speech service to have nothing left", () => services.kept.size === 0);
     const { sent } = services;
-    assert.deepEqual(new Set(services.asked.map(({ service }) => service)), new Set(["elevenlabs", "anthropic"]));
+    assert.deepEqual(new Set(services.asked.map(({ service }) => service)), new Set(["elevenlabs", "openai"]));
     // Whatever our server could still have in mind, after all that went wrong.
     await sleep(10_000);
     assert.deepEqual(services.sent, sent);

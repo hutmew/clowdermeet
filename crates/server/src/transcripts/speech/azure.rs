@@ -11,7 +11,8 @@ use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Errors, ServiceFailure, Sound, Speech, Word, Written};
+use super::{Sound, Speech, Word, Written};
+use crate::transcripts::asking::{Errors, ServiceFailure, client};
 use crate::transcripts::settings::{Key, TextSettings};
 
 const PATIENCE: Duration = Duration::from_secs(3 * 60);
@@ -19,6 +20,7 @@ const ERRORS: Errors = Errors {
     service: "azure",
     codes,
     used_up: &["QuotaViolation"],
+    refused: &[],
 };
 
 pub struct Azure {
@@ -33,7 +35,7 @@ pub struct Azure {
 impl Azure {
     pub fn new(settings: &TextSettings, says_language: bool) -> anyhow::Result<Self> {
         Ok(Self {
-            client: super::client(&settings.url)?,
+            client: client(&settings.url)?,
             url: settings.url.clone(),
             key: settings.key.clone(),
             says_language,
