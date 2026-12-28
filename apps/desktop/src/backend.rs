@@ -7,13 +7,14 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use clowdermeet_protocol::{
-    Account, AccountId, CreateRoomRequest, DeviceMark, EntryAnswer, EntryDecision, EntryRequest,
-    ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedAddress, InvitedId, JoinResponse,
-    KnownPerson, LoginEntry, LoginId, LoginOptions, LoginToken, MailCode, ManagedAccount, Meeting,
-    MeetingList, Password, ProofStarted, ProofToken, RecordingAccess, RecordingList, RecordingMode,
-    RecordingState, RegisteringChange, RegisteringSettings, RegistrationLinkCreated,
-    RegistrationLinkEntry, RegistrationLinkId, RegistrationLinkToken, RemovalRequest, RequestToken,
-    Role, RoomId, SessionToken, UpdateAccountRequest,
+    Account, AccountId, Corrected, CorrectionRequest, CreateRoomRequest, DeviceMark, EntryAnswer,
+    EntryDecision, EntryRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedAddress,
+    InvitedId, JoinResponse, KnownPerson, LoginEntry, LoginId, LoginOptions, LoginToken, MailCode,
+    MakeTranscriptRequest, ManagedAccount, Meeting, MeetingList, Password, ProofStarted,
+    ProofToken, RecordingAccess, RecordingList, RecordingMode, RecordingState, RecordingTexts,
+    RegisteringChange, RegisteringSettings, RegistrationLinkCreated, RegistrationLinkEntry,
+    RegistrationLinkId, RegistrationLinkToken, RemovalRequest, RequestToken, Role, RoomId,
+    SessionToken, TextOrder, Transcript, UpdateAccountRequest,
 };
 use futures_util::future::LocalBoxFuture;
 use reqwest::Url;
@@ -21,7 +22,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::api::{Api, Failure, ServerClock};
-pub use crate::api::{By, FileOf, FileStream, NewLogin, RecordingsOf};
+pub use crate::api::{By, FileOf, FileStream, NewLogin, RecordingsOf, TextFile, TextsOf};
 use crate::call::{self, Call, CallError, Choices, Equipment, Permissions};
 use crate::login::{self, Listener};
 
@@ -162,6 +163,30 @@ pub trait Backend {
     fn recordings(&self, of: RecordingsOf) -> Reply<RecordingList>;
     /// The bytes of this part of a file. The stream can be read from any thread.
     fn file(&self, of: FileOf, part: Range<u64>) -> Reply<FileStream>;
+
+    /// What was said in a recording, and its summary. This and `transcript_file` are for whoever may see the recordings,
+    /// and everything else about them for the host and the co-hosts. It answers too if there is nothing to read yet.
+    fn transcript(&self, of: TextsOf) -> Reply<Transcript>;
+    /// This, `retry_transcript` and `make_summary` send something to a service, and cost money. Each is refused with
+    /// `conflict` if the services are not those any more that were shown to the person, or if the texts are in another
+    /// state than the person saw: the list of recordings has both then. `Failure::TooOften` if there were too many.
+    fn make_transcript(&self, of: TextsOf, order: MakeTranscriptRequest) -> Reply<RecordingTexts>;
+    /// Goes on with one that has failed, or tries again what is missing in one that is there.
+    fn retry_transcript(&self, of: TextsOf, order: TextOrder) -> Reply<RecordingTexts>;
+    /// Ends what is being made, and throws away what has failed. One from before stays.
+    fn stop_transcript(&self, of: TextsOf) -> Reply<()>;
+    /// With its summary, and with whatever is being made.
+    fn delete_transcript(&self, of: TextsOf) -> Reply<()>;
+    /// Whatever somebody else has changed in the meantime stays as it is, and the answer says so.
+    fn correct_lines(&self, of: TextsOf, corrections: CorrectionRequest) -> Reply<Corrected>;
+    fn make_summary(&self, of: TextsOf, order: TextOrder) -> Reply<RecordingTexts>;
+    /// Ends the one that is being made, or throws away that it has failed. One from before stays.
+    fn stop_summary(&self, of: TextsOf) -> Reply<()>;
+    fn delete_summary(&self, of: TextsOf) -> Reply<()>;
+    /// The transcript and the summary as one text, to be saved. `utc_offset` is how many minutes the clock of whoever
+    /// saves it is ahead of UTC, for the times in it.
+    fn transcript_file(&self, of: TextsOf, utc_offset: i32) -> Reply<TextFile>;
+
     /// Ends every call and resolves once the others can see that we are gone.
     fn leave(&self) -> LocalBoxFuture<'static, ()>;
 }
@@ -765,6 +790,56 @@ impl Backend for Online {
     fn file(&self, of: FileOf, part: Range<u64>) -> Reply<FileStream> {
         let api = self.api.as_of_now();
         self.run(async move { api.file(&of, part).await })
+    }
+
+    fn transcript(&self, of: TextsOf) -> Reply<Transcript> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.transcript(&of).await })
+    }
+
+    fn make_transcript(&self, of: TextsOf, order: MakeTranscriptRequest) -> Reply<RecordingTexts> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.make_transcript(&of, &order).await })
+    }
+
+    fn retry_transcript(&self, of: TextsOf, order: TextOrder) -> Reply<RecordingTexts> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.retry_transcript(&of, &order).await })
+    }
+
+    fn stop_transcript(&self, of: TextsOf) -> Reply<()> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.stop_transcript(&of).await })
+    }
+
+    fn delete_transcript(&self, of: TextsOf) -> Reply<()> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.delete_transcript(&of).await })
+    }
+
+    fn correct_lines(&self, of: TextsOf, corrections: CorrectionRequest) -> Reply<Corrected> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.correct_lines(&of, &corrections).await })
+    }
+
+    fn make_summary(&self, of: TextsOf, order: TextOrder) -> Reply<RecordingTexts> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.make_summary(&of, &order).await })
+    }
+
+    fn stop_summary(&self, of: TextsOf) -> Reply<()> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.stop_summary(&of).await })
+    }
+
+    fn delete_summary(&self, of: TextsOf) -> Reply<()> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.delete_summary(&of).await })
+    }
+
+    fn transcript_file(&self, of: TextsOf, utc_offset: i32) -> Reply<TextFile> {
+        let api = self.api.as_of_now();
+        self.run(async move { api.transcript_file(&of, utc_offset).await })
     }
 
     fn leave(&self) -> LocalBoxFuture<'static, ()> {

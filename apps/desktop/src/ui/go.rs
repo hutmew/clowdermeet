@@ -4,7 +4,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use clowdermeet_protocol::{Meeting, RecordingAccess, RegistrationLinkToken, Role, RoomId};
+use clowdermeet_protocol::{
+    Meeting, RecordingAccess, RecordingId, RegistrationLinkToken, Role, RoomId,
+};
 use gpui_kit::SharedString;
 
 use super::assistant::Assistant;
@@ -29,6 +31,11 @@ pub enum Go {
     Records(RoomId),
     /// Those that somebody may see because they were in the call.
     RecordsAfterCall(Rc<Ending>),
+    /// The same page with what was said in one of them in place of the list, to which it leads back.
+    Transcript {
+        ending: Rc<Ending>,
+        recording: RecordingId,
+    },
     /// Of the own account.
     Settings,
     /// Of everybody, for administrators.

@@ -15,15 +15,18 @@ use clowdermeet_desktop::ui::Prefill;
 use clowdermeet_desktop::ui::assistant::{self, Ask, Assistant};
 use clowdermeet_desktop::ui::captions::Words;
 use clowdermeet_desktop::ui::notes::{Notes, Todo};
+use clowdermeet_desktop::ui::words::room::removal::{ASK_FROM_NOW_ON_HINT, effect};
 use clowdermeet_protocol::{
     EntryDecision, EntryRequestId, ErrorCode, FailureReason, GuestEntry, ParticipantId,
-    RecordingAccess, RecordingMode, RecordingState, RemovalRequest, Role, UnixMillis,
+    RecordingAccess, RecordingMode, RecordingState, RemovalRequest, Role, TextService,
+    TextServices, UnixMillis,
 };
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, Role as Aria, TestAppContext, px, size};
 use tokio::sync::watch;
 
 use super::support::devices::device;
+use super::support::fake::transcripts::{service, services};
 use super::support::fake::{FakeServer, Question, SERVER_CLOCK, link};
 use super::support::mac::Mac;
 use super::*;
@@ -360,6 +363,12 @@ fn the_layout_changes_by_button_by_key_and_from_the_menu(cx: &mut TestAppContext
     click(cx, window, "choose-stage");
     assert_stage(cx, true);
     assert!(!is_shown(cx, window, "choose-stage"));
+
+    // What somebody presses in another window is not for this one.
+    let (another, _meeting) = open_room(cx, &FakeServer::new(Role::Guest));
+    press(cx, another, "1");
+    assert!(is_on(cx, another, "grid"));
+    assert_stage(cx, true);
 }
 
 #[gpui_kit::test]
@@ -972,6 +981,12 @@ fn somebody_is_taken_out_of_the_call(cx: &mut TestAppContext) {
     click(cx, window, "people");
     click(cx, window, "remove-参加者B");
     assert!(is_shown(cx, window, "remove-question"));
+    // What it says can be heard too.
+    let said = ["question-text", "remove-ask-hint"].map(|id| label(cx, window, id).unwrap());
+    assert_eq!(
+        said,
+        [effect(GuestEntry::Open), ASK_FROM_NOW_ON_HINT].map(str::to_owned)
+    );
     click(cx, window, "remove-cancel");
     assert!(!is_shown(cx, window, "remove-question"));
 
@@ -1511,6 +1526,102 @@ fn the_notices_stand_in_order_with_their_buttons(cx: &mut TestAppContext) {
     }
     click(cx, window, "show-records");
     assert!(is_on(cx, window, "records-tab"));
+
+    // Nothing is wrong with what is only to be known, so it stands below what is.
+    server.call.send_modify(|call| {
+        call.recording = Some(recording(RecordingMode::Audio, None));
+        call.text_services = Some(services());
+    });
+    server.refuses(Refusal::Screen(MediaFailure::Denied));
+    let shown = notices(cx, window);
+    let shown: Vec<_> = shown.iter().map(|(id, _)| &**id).collect();
+    let of = |id: &str| shown.iter().position(|one| *one == id).unwrap();
+    assert!(of("request-notice") < of("told-notice"), "{shown:?}");
+}
+
+/// The most important rule about the services: nobody is recorded for one of them without reading its name.
+#[gpui_kit::test]
+fn whoever_is_recorded_reads_where_it_may_go(cx: &mut TestAppContext) {
+    const TOLD: &str = "told-notice";
+    let both = "録画した音声、発言の文章、参加者の名前、ミーティングの名前は、発言録と要約を作るために、\
+                外部のサービス（ElevenLabs、Anthropic）へ送られることがあります。";
+    let only_speech = "録画した音声、参加者の名前、ミーティングの名前は、発言録を作るために、\
+                       外部のサービス（ElevenLabs）へ送られることがあります。";
+    let only_summary = "発言の文章、参加者の名前、ミーティングの名前は、要約を作るために、\
+                        外部のサービス（Anthropic）へ送られることがあります。";
+    let is_inside = |name: &str| TextService {
+        name: name.into(),
+        outside: false,
+    };
+    let (speech, summary) = (services().speech, services().summary);
+    let whisper = is_inside("Whisper");
+    let cases = [
+        (speech.clone(), summary.clone(), Some(both)),
+        (speech.clone(), None, Some(only_speech)),
+        (speech, Some(is_inside("Qwen")), Some(only_speech)),
+        (whisper.clone(), summary, Some(only_summary)),
+        (whisper.clone(), Some(is_inside("Qwen")), None),
+        (whisper, None, None),
+    ];
+    for role in [Role::Host, Role::CoHost, Role::Invited, Role::Guest] {
+        let server = FakeServer::new(role);
+        let window = match role {
+            Role::Guest => open_room(cx, &server).0,
+            _ => open_call(cx, &server).0,
+        };
+        for (speech, summary, sentence) in cases.clone() {
+            server.set_recording(RecordingState::Idle);
+            server.set_text_services(Some(TextServices { speech, summary }));
+            assert!(!is_shown(cx, window, TOLD), "nothing is recorded");
+            // From the first moment to the last.
+            for state in [
+                RecordingState::Starting,
+                recording(RecordingMode::Audio, None),
+                recording(RecordingMode::Video, Some(UnixMillis(5))),
+                RecordingState::Stopping,
+            ] {
+                server.set_recording(state);
+                assert_eq!(label(cx, window, TOLD).as_deref(), sentence, "{role:?}");
+            }
+        }
+        server.set_text_services(None);
+        assert!(!is_shown(cx, window, TOLD), "{role:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn whoever_has_read_where_it_may_go_reads_it_again_of_the_next(cx: &mut TestAppContext) {
+    const TOLD: &str = "told-notice";
+    let server = FakeServer::new(Role::Guest);
+    server.set_text_services(Some(services()));
+    let (window, _mac) = open_room(cx, &server);
+    let is_recorded = || server.set_recording(recording(RecordingMode::Audio, None));
+    is_recorded();
+    let of_told = notices(cx, window).into_iter().find(|(id, _)| id == TOLD);
+    assert_eq!(of_told, Some((TOLD.into(), vec!["close-told".into()])));
+    click(cx, window, "close-told");
+    assert!(!is_shown(cx, window, TOLD));
+    // Whatever else happens to this recording, and also if we cannot read for a while how it stands.
+    server.set_recording(recording(RecordingMode::Video, Some(UnixMillis(5))));
+    assert!(!is_shown(cx, window, TOLD));
+    server.call.send_modify(|call| call.recording = None);
+    is_recorded();
+    assert!(!is_shown(cx, window, TOLD));
+
+    // It says something new with another service.
+    server.set_text_services(Some(TextServices {
+        speech: service("Microsoft Azure"),
+        summary: None,
+    }));
+    let sentence = label(cx, window, TOLD).unwrap();
+    assert!(sentence.contains("（Microsoft Azure）"), "{sentence}");
+    click(cx, window, "close-told");
+    assert!(!is_shown(cx, window, TOLD));
+
+    server.set_recording(RecordingState::Idle);
+    assert!(!is_shown(cx, window, TOLD));
+    is_recorded();
+    assert!(is_shown(cx, window, TOLD));
 }
 
 #[gpui_kit::test]
@@ -1692,6 +1803,30 @@ fn the_host_chooses_who_may_see_the_recordings(cx: &mut TestAppContext) {
         reads.contains("参加者全員") && reads.contains("ホストだけ"),
         "{reads}"
     );
+}
+
+/// Whoever chooses that everybody may see the recordings reads there that the texts go with them.
+#[gpui_kit::test]
+fn the_access_in_the_call_covers_the_texts_where_there_are_some(cx: &mut TestAppContext) {
+    const RECORDINGS: &str =
+        "参加した人は、このミーティングのすべての録画を見たり保存したりできます。";
+    const TEXTS: &str = "発言録と要約があれば、それも読めます。";
+    for has_texts in [false, true] {
+        let server = FakeServer::new(Role::Host);
+        server.set_recording_access(RecordingAccess::Everyone);
+        server.set_text_services(has_texts.then(services));
+        let (window, _mac) = open_call(cx, &server);
+        // As long as nobody has asked for them, nothing is asked about them.
+        assert_eq!(server.times(Question::LoginOptions), 0);
+        click(cx, window, "people");
+        click(cx, window, "records-tab");
+        let expected = match has_texts {
+            true => format!("{RECORDINGS}{TEXTS}"),
+            false => RECORDINGS.to_owned(),
+        };
+        let hint = label(cx, window, "recording-access-hint");
+        assert_eq!(hint, Some(expected));
+    }
 }
 
 #[gpui_kit::test]

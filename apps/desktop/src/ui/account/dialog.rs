@@ -13,7 +13,7 @@ use crate::api::Failure;
 use crate::backend::{Reply, RoomAccess};
 use crate::ui::Go;
 use crate::ui::button::{Button, Skin};
-use crate::ui::dialog::{Opened, Sheet, problem_in, said, wide};
+use crate::ui::dialog::{Opened, Sheet, paragraph, problem_in, said, wide};
 use crate::ui::shared::Shared;
 use crate::ui::words::account as words;
 
@@ -171,7 +171,9 @@ impl Render for LoginDialog {
         let Some(opened) = &self.opened else {
             return div().into_any_element();
         };
-        let connected = self.is_during_call().then_some(words::DURING_CALL);
+        let connected = self
+            .is_during_call()
+            .then(|| paragraph("during-call", words::DURING_CALL));
         let (content, foot) = match &self.step {
             Step::Form(form, _) => (form.clone().into_any_element(), None),
             Step::Identifying(_) => {

@@ -57,7 +57,8 @@ export function useFocusOnMount<T extends HTMLElement>() {
  * For a form that is one step of several, or stands in a dialog: its first field has the focus when it comes. With a
  * problem the focus goes to the field that has `aria-invalid`, or else to the first one again. A `Landing` around the
  * form leaves it there. Another step needs another `key`. An object that is made anew each time brings the focus back
- * also when the same thing is wrong once more.
+ * also when the same thing is wrong once more. What stands in a field of one line can be typed over at once. In one of
+ * several lines the next letter comes after it.
  */
 export function useFormFocus(problem?: string | object | null) {
   const form = useRef<HTMLFormElement>(null);
@@ -65,11 +66,12 @@ export function useFormFocus(problem?: string | object | null) {
   useEffect(() => {
     if (isOpen.current && !problem) return;
     isOpen.current = true;
-    const fields = [...(form.current?.querySelectorAll<HTMLInputElement>("input:not([hidden])") ?? [])];
+    const all = form.current?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input:not([hidden]), textarea");
+    const fields = [...(all ?? [])];
     const field = fields.find((input) => input.ariaInvalid === "true") ?? fields[0];
-    // Ready to be typed over.
     field?.focus();
-    field?.select();
+    if (field instanceof HTMLTextAreaElement) field.setSelectionRange(field.value.length, field.value.length);
+    else field?.select();
   }, [problem]);
   // While we develop, React takes every new part away once and puts it back. A dialog takes the focus again then.
   useEffect(() => () => void (isOpen.current = false), []);
@@ -90,9 +92,17 @@ export function useLostFocus(element: RefObject<HTMLElement | null>, then: () =>
   );
 }
 
+/**
+ * Whether this key belongs to a word that is being composed, as in Japanese, and is none of ours. Safari tells of the
+ * one that ends the word only afterwards, with this number and nothing else.
+ */
+export const isComposing = (event: KeyboardEvent) => event.isComposing || event.keyCode === 229;
+
 /** What somebody can go on with in this part of the page. */
 const controlsIn = (part: Element) =>
-  [...part.querySelectorAll<HTMLElement>("a[href], button:enabled, input:enabled, select:enabled")];
+  [...part.querySelectorAll<HTMLElement>(
+    "a[href], button:enabled, input:enabled, select:enabled, textarea:enabled",
+  )];
 
 /**
  * The same for a row that goes out of its list. The focus then is on the same control of the row that has come into its

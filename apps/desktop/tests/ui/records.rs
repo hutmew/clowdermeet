@@ -1,5 +1,7 @@
 //! The recordings: the list, playing and saving them.
 
+mod texts;
+
 use std::path::Path;
 use std::sync::Arc;
 

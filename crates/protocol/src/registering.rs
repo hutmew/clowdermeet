@@ -28,6 +28,8 @@ pub struct LoginOptions {
     pub mail: bool,
     /// One line that whoever runs the server has set for people who need help.
     pub contact: Option<String>,
+    /// Whether this server makes transcripts, or has some from before.
+    pub texts: bool,
 }
 
 /// What a stranger has to know about registering.

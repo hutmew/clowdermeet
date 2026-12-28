@@ -10,6 +10,7 @@ use axum::extract::{self, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use clowdermeet_protocol::unseen::is_unseen;
 use clowdermeet_protocol::{
     Account, ApiError, ErrorCode, LOGIN_HEADER, LoginKind, LoginToken, RecordingAccess, Role,
     RoomId, SessionToken,
@@ -108,7 +109,7 @@ impl From<sqlx::Error> for Failure {
 }
 
 /// Whether the database is gone, restarting or out of room, as opposed to a mistake of ours.
-fn is_away(error: &sqlx::Error) -> bool {
+pub fn is_away(error: &sqlx::Error) -> bool {
     match error {
         sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) => true,
         // PostgreSQL's classes for lost connections, lacking resources and being stopped. A connection
@@ -338,6 +339,7 @@ pub fn body<T>(json: Result<Json<T>, JsonRejection>) -> Result<T, Failure> {
         .map_err(|error| Failure::invalid(error.body_text()))
 }
 
+/// What somebody has typed into a field, without white space at its ends. There has to be something to see.
 pub fn text(value: &str, what: &str, max_chars: usize) -> Result<String, Failure> {
     let value = value.trim();
     let count = value.chars().count();
@@ -345,6 +347,9 @@ pub fn text(value: &str, what: &str, max_chars: usize) -> Result<String, Failure
         return Err(Failure::invalid(format!(
             "{what} needs 1 to {max_chars} characters"
         )));
+    }
+    if is_unseen(value) {
+        return Err(Failure::invalid(format!("nothing of {what} can be seen")));
     }
     Ok(value.to_owned())
 }

@@ -103,6 +103,13 @@ pub fn part() -> Part {
             view.server.known.borrow_mut().clear();
             view.press(&["new-meeting"]);
         }),
+        ("create-added", |view| {
+            has_texts(view);
+            invite_some(view);
+            view.press(&["guest-entry-open", "recording-access-everyone"]);
+            leave(view);
+            view.act(|window, cx| scroll("create-page", 600., window, cx));
+        }),
         ("meeting", |view| view.press(&["settings-room"])),
         ("meeting-created", |view| {
             view.press(&["new-meeting", "create"]);
@@ -132,6 +139,8 @@ pub fn part() -> Part {
             view.press(&["settings-room", "guest-entry-open"]);
         }),
         ("meeting-many", |view| {
+            has_texts(view);
+            view.call.recording_access = RecordingAccess::Everyone;
             many_people(view);
             invite_everybody(&view.server);
             view.press(&["settings-room"]);
@@ -153,6 +162,11 @@ fn start() -> View {
     view.call.guest_entry = GuestEntry::Ask;
     fill_dashboard(&view.server);
     view
+}
+
+/// The server makes transcripts, so whoever may see the recordings may read those too.
+fn has_texts(view: &mut View) {
+    view.call.text_services = Some(support::fake::transcripts::services());
 }
 
 /// The meeting of the call is the first one, and there are some others.

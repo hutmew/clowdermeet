@@ -1,10 +1,14 @@
-//! A text input with its name above it.
+//! Text inputs with their names above them. This file has the one for a single line, and `long.rs` those for longer
+//! texts.
 
+mod long;
+
+use gpui_kit::base::input::{InputBaseState, InputModeKind};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, Focusable as _, MouseButton, Role, SharedString,
-    TestSupportExt as _, Window, deferred, div, px,
+    App, Context, Div, Entity, EntityInputHandler as _, Focusable as _, MouseButton, Pixels, Role,
+    SharedString, TestSupportExt as _, Window, deferred, div, px,
 };
 
 use super::button::{Button, Skin, ring};
@@ -12,6 +16,8 @@ use super::clause::clause_line;
 use super::icon::{self, Icon};
 use super::theme::{self, Typed as _};
 use super::words::copy as copy_what;
+
+pub use long::{Changed, LineEvent, LinesField, LongLine};
 
 pub const HEIGHT: f32 = 46.4;
 
@@ -61,6 +67,25 @@ pub fn unlabelled(
     cx: &App,
 ) -> Div {
     face(id, name.into(), input, state, window, cx)
+}
+
+/// A field to look for something in what stands below it.
+pub fn search_field(
+    id: &'static str,
+    name: &'static str,
+    input: &Entity<InputState>,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let glass = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(13.))
+        .flex()
+        .items_center()
+        .child(Icon::Search.view(icon::SMALL, theme::QUIET));
+    face_from(px(38.), id, name.into(), input, State::Open, window, cx).child(glass)
 }
 
 /// The same for something else that takes what is typed.
@@ -139,6 +164,19 @@ fn face(
     window: &Window,
     cx: &App,
 ) -> Div {
+    face_from(px(14.), id, name, input, state, window, cx)
+}
+
+/// The same, with what is typed so far from its left edge.
+fn face_from(
+    left: Pixels,
+    id: &'static str,
+    name: SharedString,
+    input: &Entity<InputState>,
+    state: State,
+    window: &Window,
+    cx: &App,
+) -> Div {
     let ink = match state {
         State::Locked => theme::QUIET,
         _ => theme::TEXT,
@@ -153,7 +191,8 @@ fn face(
                 .readonly(matches!(state, State::Locked | State::Shown))
                 // Its own `h` is for several lines only.
                 .min_h_full()
-                .px(px(14.))
+                .pl(left)
+                .pr(px(14.))
                 .py_0()
                 .typed(letters_in(state, window))
                 .text_color(ink),
@@ -223,11 +262,11 @@ fn frame(content: impl IntoElement, is_focused: bool, state: State, window: &Win
 /// Like `maxlength` in the browser: whatever was typed or pasted beyond it is cut off at its end, and the text around
 /// it stays. Belongs on every `InputEvent::Change`. None comes while an input method still composes, so what is
 /// unfinished may be longer.
-pub fn keep_within(
-    input: &mut InputState,
+pub fn keep_within<Kind: InputModeKind>(
+    input: &mut InputBaseState<Kind>,
     most_chars: usize,
     window: &mut Window,
-    cx: &mut Context<InputState>,
+    cx: &mut Context<InputBaseState<Kind>>,
 ) {
     let text = input.value();
     let excess = text.chars().count().saturating_sub(most_chars);
@@ -240,6 +279,44 @@ pub fn keep_within(
     let text = [&before[..cursor], after].concat();
     input.set_value(first_chars(&text, most_chars), window, cx);
     input.set_selected_range(cursor..cursor, cx);
+}
+
+/// Pastes only as much as `keep_within` would leave, because a field takes many seconds for a text that is as long as a
+/// book. False if all of it has room: then the field does it by itself.
+pub fn paste_within<Kind: InputModeKind>(
+    input: &Entity<InputBaseState<Kind>>,
+    most_chars: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let copied = cx.read_from_clipboard().and_then(|copied| copied.text());
+    let field = input.read(cx);
+    let Some(copied) = copied.filter(|_| !field.is_composing()) else {
+        return false;
+    };
+    let stays = field.value().chars().count() - field.selected_value().chars().count();
+    let fits = first_chars(&copied, most_chars.saturating_sub(stays));
+    let is_cut = fits.len() < copied.len();
+    if is_cut {
+        input.update(cx, |input, cx| input.replace(fits, window, cx));
+    }
+    is_cut
+}
+
+/// What Escape does while an input method still composes: the word goes, as in the browser, and nothing of it counts as
+/// typed. False if there is none, and then the key is for something else.
+pub fn give_up_word<Kind: InputModeKind>(
+    input: &Entity<InputBaseState<Kind>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let is_composing = input.read(cx).is_composing();
+    if is_composing {
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    }
+    is_composing
 }
 
 pub fn first_chars(text: &str, most: usize) -> String {

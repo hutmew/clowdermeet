@@ -20,7 +20,7 @@ pub trait Player {
     /// After the end it begins again at the start.
     fn play(&self);
     fn pause(&self);
-    /// In seconds from the beginning.
+    /// In seconds from the beginning. After the end it stands still there, and `play` goes on from it.
     fn go_to(&self, second: f64);
     /// The picture for now, if there is a new one.
     fn picture(&self) -> Option<PixelBuffer>;

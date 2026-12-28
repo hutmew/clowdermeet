@@ -3,7 +3,7 @@ use ts_rs::TS;
 
 use crate::{
     InvitedId, LivekitToken, ParticipantId, Person, RecordingState, RequestToken, RoomId,
-    SessionToken, UnixMillis,
+    SessionToken, TextServices, UnixMillis,
 };
 
 /// How many people a meeting can have on its list, co-hosts among them.
@@ -27,7 +27,7 @@ pub enum Role {
 }
 
 impl Role {
-    /// Start, upgrade and stop.
+    /// Start, upgrade and stop, and everything that makes, changes or removes a transcript or a summary.
     pub fn can_control_recording(self) -> bool {
         match self {
             Self::Host | Self::CoHost => true,
@@ -35,7 +35,7 @@ impl Role {
         }
     }
 
-    /// See the list and have the files.
+    /// See the list and have the files, the transcripts and the summaries.
     pub fn can_see_recordings(self, access: RecordingAccess) -> bool {
         match self {
             Self::Host | Self::CoHost => true,
@@ -117,6 +117,10 @@ pub struct RoomMetadata {
     /// Can be missing in a room that is older than this field. It counts as `ask` then.
     #[serde(default)]
     pub guest_entry: GuestEntry,
+    /// Where the audio and what is said may go once something is recorded. Clients tell everybody, from the state
+    /// `starting` on. Null on a server that makes no transcripts, and missing in a room that is older than this field.
+    #[serde(default)]
+    pub text_services: Option<TextServices>,
 }
 
 impl RoomMetadata {
@@ -257,6 +261,8 @@ pub struct InviteInfo {
     pub recording_active: Option<bool>,
     /// Name of the account, if a login that works was sent along.
     pub logged_in_as: Option<String>,
+    /// As in `RoomMetadata`, for whoever is about to come in while something is recorded.
+    pub text_services: Option<TextServices>,
 }
 
 /// `POST /api/invites/{invite}/join`: comes in as somebody new.
@@ -266,6 +272,19 @@ pub struct JoinRequest {
     pub display_name: String,
     /// Of somebody who was let in. Then the name of the request counts and not the one here.
     pub request: Option<RequestToken>,
+    /// Whether this client shows people to whom their audio and what they say may go, before joining and in the call.
+    /// One from before does not, and does not say it.
+    #[serde(default)]
+    pub names_services: bool,
+}
+
+/// `POST /api/rooms/{room_id}/rejoin`. The body can be missing, and counts as `false` then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "protocol.ts")]
+pub struct RejoinRequest {
+    /// As in `JoinRequest`.
+    #[serde(default)]
+    pub names_services: bool,
 }
 
 /// Also the answer to `POST /api/rooms/{room_id}/rejoin`, with which somebody comes back as the same

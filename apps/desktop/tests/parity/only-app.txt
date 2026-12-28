@@ -35,6 +35,7 @@ clowdermeet を終了
 
 # For saving and for a video in full screen a browser has its own ways.
 保存しています… {}%
+保存しています…
 {}の保存をやめる
 保存しました
 ファイルを保存できませんでした。もう一度お試しください。

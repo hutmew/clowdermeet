@@ -1,18 +1,29 @@
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
+  correctLines,
+  deleteSummary,
+  deleteTranscript,
   endLogin,
+  getTranscript,
   joinRoom,
   listMeetings,
   listRecordings,
   logOut,
+  makeSummary,
+  makeTranscript,
   recordingFileUrl,
   rejoinRoom,
   removeInvited,
+  retryTranscript,
   setGuestEntry,
   setInvited,
   startRecording,
+  stopSummary,
+  stopTranscript,
   toApiFailure,
+  transcriptTextUrl,
 } from "./api";
+import type { TextServices } from "./generated/protocol";
 
 afterEach(() => void vi.unstubAllGlobals());
 
@@ -45,7 +56,24 @@ test("coming back sends the session and no name", async () => {
   await rejoinRoom("room 1", "secret");
   expect(fetch).toHaveBeenCalledWith(
     "/api/rooms/room%201/rejoin",
-    expect.objectContaining({ method: "POST", body: undefined, headers: { authorization: "Bearer secret" } }),
+    expect.objectContaining({
+      method: "POST",
+      body: '{"names_services":true}',
+      headers: { authorization: "Bearer secret", "content-type": "application/json" },
+    }),
+  );
+});
+
+// Otherwise the server takes it that this client does not say where the audio goes, and the host is warned in vain.
+test("joining says that this client names the services", async () => {
+  const fetch = answer(new Response("{}"));
+  await joinRoom("invite 1", { display_name: "参加者A", request: null });
+  expect(fetch).toHaveBeenCalledWith(
+    "/api/invites/invite%201/join",
+    expect.objectContaining({
+      method: "POST",
+      body: '{"display_name":"参加者A","request":null,"names_services":true}',
+    }),
   );
 });
 
@@ -72,8 +100,50 @@ test.each([
   expect(fetch).toHaveBeenCalledWith(address, expect.objectContaining({ method, body }));
 });
 
+const shown: TextServices = {
+  speech: { name: "話す", outside: true },
+  summary: { name: "まとめる", outside: true },
+};
+const order = JSON.stringify({ shown });
+const toMake = { terms: ["用語"], summary: true, replace: false, shown };
+const correction = { id: 7, text: "カエル", was: "帰る" };
+
+describe.each([undefined, "secret"])("with the session %s", (session) => {
+  test.each([
+    ["the text", () => getTranscript("r/1", "a?b", session), "GET", "/transcript", undefined],
+    ["a transcript", () => makeTranscript("r/1", "a?b", toMake, session), "POST", "/transcript", JSON.stringify(toMake)],
+    ["going on", () => retryTranscript("r/1", "a?b", shown, session), "POST", "/transcript/retry", order],
+    ["stopping", () => stopTranscript("r/1", "a?b", session), "DELETE", "/transcript/making", undefined],
+    ["no transcript", () => deleteTranscript("r/1", "a?b", session), "DELETE", "/transcript", undefined],
+    [
+      "other words",
+      () => correctLines("r/1", "a?b", [correction], session),
+      "PUT",
+      "/transcript/lines",
+      JSON.stringify({ lines: [correction] }),
+    ],
+    ["a summary", () => makeSummary("r/1", "a?b", shown, session), "POST", "/summary", order],
+    ["stopping the summary", () => stopSummary("r/1", "a?b", session), "DELETE", "/summary/making", undefined],
+    ["no summary", () => deleteSummary("r/1", "a?b", session), "DELETE", "/summary", undefined],
+  ])("asks for %s", async (_, ask, method, address, body) => {
+    const fetch = answer(new Response("{}"));
+    await ask();
+    expect(fetch).toHaveBeenCalledWith(
+      `/api/rooms/r%2F1/recordings/a%3Fb${address}`,
+      expect.objectContaining({
+        method,
+        body,
+        headers: {
+          ...(body && { "content-type": "application/json" }),
+          ...(session && { authorization: "Bearer secret" }),
+        },
+      }),
+    );
+  });
+});
+
 test("an answer without a body is no mistake", async () => {
-  for (const ask of [logOut, () => endLogin("l")]) {
+  for (const ask of [logOut, () => endLogin("l"), () => stopTranscript("r", "a"), () => deleteSummary("r", "a")]) {
     answer(new Response(null, { status: 204 }));
     await expect(ask()).resolves.toBeUndefined();
   }
@@ -81,6 +151,7 @@ test("an answer without a body is no mistake", async () => {
 
 test("the address of a file has no secret in it and keeps the name in its own part", () => {
   expect(recordingFileUrl("rec", "a/b?.wav")).toBe("/api/recordings/rec/files/a%2Fb%3F.wav");
+  expect(transcriptTextUrl("a/b?", -210)).toBe("/api/recordings/a%2Fb%3F/transcript.txt?utc_offset=-210");
 });
 
 test.each([

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use clowdermeet_protocol::{
     GuestEntry, JoinResponse, ParticipantAttributes, ParticipantId, RecordingAccess,
-    RecordingState, Role, RoomMetadata,
+    RecordingState, Role, RoomMetadata, TextServices,
 };
 use livekit::participant::{ConnectionQuality, ParticipantKind};
 use livekit::prelude::*;
@@ -98,6 +98,7 @@ struct Session {
     recording: Option<RecordingState>,
     guest_entry: GuestEntry,
     recording_access: RecordingAccess,
+    text_services: Option<TextServices>,
 }
 
 /// Our role as everybody sees it.
@@ -161,6 +162,7 @@ impl Session {
             recording: Some(joined.recording.clone()),
             guest_entry: joined.guest_entry,
             recording_access: joined.recording_access,
+            text_services: None,
         };
         session.read_metadata();
         session.read_role();
@@ -365,6 +367,7 @@ impl Session {
                 self.recording = Some(metadata.recording);
                 self.guest_entry = metadata.guest_entry;
                 self.recording_access = metadata.recording_access;
+                self.text_services = metadata.text_services;
             }
             Err(error) => {
                 tracing::warn!(%error, "unreadable state of the room");
@@ -382,6 +385,7 @@ impl Session {
             recording: self.recording.clone(),
             guest_entry: self.guest_entry,
             recording_access: self.recording_access,
+            text_services: self.text_services.clone(),
             camera: self.camera.state(),
             sharing: self.screen.is_sharing(),
             signal: if is_online { signal(self.quality) } else { 0 },

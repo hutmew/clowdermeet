@@ -1,6 +1,6 @@
 // What breaks during a recording: the media server, the network and the pictures of one person, the video recorder
 // and our own server. And while the app shares its screen, plays a file and saves one. At the end the mail server is
-// away. scripts/e2e.sh failure
+// away, and the services for transcripts are while one is made. scripts/e2e.sh failure
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import { codeIn } from "./lib/mail.ts";
 import { DesktopPerson, newLogin, WebPerson } from "./lib/people.ts";
 import { chordHertz, fullTime } from "./lib/signal.ts";
 import { run, sleep, Stack, until } from "./lib/stack.ts";
+import { isMade, linesIn, makeTranscript, makeTranscriptAgain, stateOf, transcriptOf } from "./lib/transcript.ts";
 import { shown, watch } from "./lib/video.ts";
 
 const stack = new Stack("failure", 18080);
@@ -458,6 +459,60 @@ describe("something breaks during a recording", () => {
     await page.getByRole("heading", { name: "新しいパスワードを決める" }).waitFor();
     assert.equal(await alert.count(), 0);
     assert.equal(mail.to(logins.司会.email).length, mailsBefore, "nothing was kept of what was refused");
+  });
+
+  it("our server is killed while a transcript is made, and the services are away: every word is there once", async () => {
+    const { services } = stack;
+    const { page } = host;
+    const recording = (await recordings(host))[0]!;
+    await page.goto(`/meetings/${host.joined!.room_id}/recordings`);
+    const row = page.getByRole("main").locator("li:has(h3)").last();
+    // One of three people is written down, and the service has the sound of the other two.
+    services.misbehave("transcript", null, "silence", "silence");
+    await makeTranscript(row, "ElevenLabs");
+    await until("one of them to be written down", async () => /^作っています… [1-9]\d?%$/.test(await stateOf(row)));
+    await until("the others to be on their way", () => services.of("transcript").length === 3);
+    await stack.endServer("SIGKILL");
+    await services.stop();
+    await stack.startServer();
+    broke = Date.now();
+    await sleep(4000);
+    assert.match(await stateOf(row), /^作っています… [1-9]\d?%$/, "it is not over, and what was written is still there");
+
+    services.misbehave("summary", { status: 529 });
+    await services.start();
+    await isMade(row, 60);
+    say(`the transcript is there ${round((Date.now() - broke) / 1000)} s after our server was`);
+    assert.deepEqual(
+      services.of("transcript").map(({ status }) => status),
+      [200, null, null, 200, 200],
+      "who was written down before that is not sent again",
+    );
+    assert.deepEqual(services.of("summary").map(({ status }) => status), [529, 200]);
+
+    // Nothing disturbs this one.
+    const after = await transcriptOf(host, recording);
+    await row.getByRole("button", { name: "発言録を開く" }).click();
+    await makeTranscriptAgain(page, "ElevenLabs");
+    const again = await until("another one to be there", async () => {
+      const now = await transcriptOf(host, recording);
+      const { transcript, summary } = now.recording.texts;
+      const isComplete = transcript.status === "complete" && !transcript.making && summary.status === "complete";
+      return isComplete && now.summary!.made_at > after.summary!.made_at && now;
+    }, 30);
+    say(`${again.lines.length} lines`);
+    assert.equal(new Set(linesIn(after).map(({ name }) => name)).size, 3);
+    assert.deepEqual(
+      after.lines.map(({ participant_id, start_ms, end_ms, text }) => [participant_id, start_ms, end_ms, text]),
+      again.lines.map(({ participant_id, start_ms, end_ms, text }) => [participant_id, start_ms, end_ms, text]),
+    );
+    await until("the speech service to have nothing left", () => services.kept.size === 0);
+    const { sent } = services;
+    assert.deepEqual(new Set(services.asked.map(({ service }) => service)), new Set(["elevenlabs", "anthropic"]));
+    // Whatever our server could still have in mind, after all that went wrong.
+    await sleep(10_000);
+    assert.deepEqual(services.sent, sent);
+    assert.deepEqual(services.complaints, []);
   });
 
   it("everybody got the mails that they should have, and no other", () => {

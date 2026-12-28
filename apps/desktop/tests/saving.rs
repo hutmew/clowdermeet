@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use clowdermeet_desktop::backend::FileOf;
-use clowdermeet_desktop::saving::{self, Saving, SavingEvent, Savings};
+use clowdermeet_desktop::api::Failure;
+use clowdermeet_desktop::backend::{FileOf, TextsOf};
+use clowdermeet_desktop::saving::{self, Item, Saving, SavingEvent, Savings};
 use clowdermeet_desktop::ui::outside::{ChooseFile, Outside};
-use clowdermeet_protocol::{RecordingFile, Role, UnixMillis};
+use clowdermeet_protocol::{RecordingFile, RecordingId, Role, UnixMillis};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use support::fake::{FakeServer, Question, recorded};
+use support::fake::transcripts::services;
+use support::fake::{FakeServer, Question, recorded, room};
 use support::mac::Mac;
 
 mod support;
@@ -100,6 +102,32 @@ impl<'a> Stage<'a> {
         self.save(file);
     }
 
+    /// Of the recording, which has a transcript by then.
+    fn texts(&self) -> TextsOf {
+        let recording = self.server.recordings.borrow()[0].id.clone();
+        self.server.set_text_services(Some(services()));
+        self.server.has_transcript(&recording.0);
+        TextsOf {
+            room: room(),
+            recording,
+            session: None,
+        }
+    }
+
+    /// For somebody in Tokyo.
+    fn save_texts(&mut self, of: &TextsOf) {
+        let (savings, of) = (self.savings.clone(), of.clone());
+        self.window.update(|window, cx| {
+            savings.update(cx, |savings, cx| savings.save_texts(of, 540, window, cx));
+        });
+        self.window.run_until_parked();
+    }
+
+    fn of_texts(&mut self, of: &TextsOf) -> Option<Saving> {
+        self.window
+            .update(|_, cx| self.savings.read(cx).of_texts(&of.recording))
+    }
+
     fn stop(&mut self, of: &FileOf) {
         let savings = self.savings.clone();
         self.window
@@ -156,7 +184,8 @@ fn a_file_is_saved_as_it_is(cx: &mut TestAppContext) {
     assert_eq!(*stage.mac.suggested.borrow(), [&*of.name]);
     assert_eq!(stage.of(&of), Some(Saving::Saved));
     assert_eq!(*stage.server.asked_for.borrow(), [(of.clone(), 0..9)]);
-    assert_eq!(*stage.events.borrow(), [SavingEvent::Saved(of)]);
+    let saved = SavingEvent::Saved(Item::File(of));
+    assert_eq!(*stage.events.borrow(), [saved]);
 }
 
 #[gpui_kit::test]
@@ -212,7 +241,8 @@ fn a_file_that_breaks_off_leaves_nothing_behind(cx: &mut TestAppContext) {
     stage.server.standing_still.borrow_mut().clear();
     stage.window.run_until_parked();
     assert_eq!(stage.of(of), Some(Saving::Failed));
-    assert_eq!(*stage.events.borrow(), [SavingEvent::Failed(of.clone())]);
+    let failed = SavingEvent::Failed(Item::File(of.clone()));
+    assert_eq!(*stage.events.borrow(), [failed]);
     assert_eq!(fs::read(&place).unwrap(), b"what was there");
     assert_eq!(stage.in_folder().len(), 1);
     assert!(!growing.parent().unwrap().exists());
@@ -486,4 +516,97 @@ fn without_a_panel_and_without_a_folder_it_fails(cx: &mut TestAppContext) {
     stage.save(&file);
     assert_eq!(stage.of(&file.0), Some(Saving::Failed));
     assert_eq!(stage.server.times(Question::File), 0);
+}
+/// With the sign at its beginning by which other programs see that it is UTF-8.
+#[gpui_kit::test]
+fn a_text_is_saved_as_the_server_writes_it(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let (texts, (sound, _)) = (stage.texts(), stage.file(1, b"all of it"));
+    let place = stage.folder.join("chosen.txt");
+    *stage.mac.place.borrow_mut() = Some(place.clone());
+    stage.save_texts(&texts);
+    let saved = fs::read_to_string(&place).unwrap();
+    assert!(
+        saved.starts_with("\u{feff}定例ミーティング\nこんばんは。") && saved.ends_with('\n'),
+        "{saved}"
+    );
+    let name = format!("transcript-{}.txt", texts.recording);
+    assert_eq!(*stage.mac.suggested.borrow(), [name]);
+    assert_eq!(*stage.server.offsets.borrow(), [540]);
+    assert_eq!(stage.of_texts(&texts), Some(Saving::Saved));
+    assert_eq!(stage.of(&sound), None);
+    let saved = SavingEvent::Saved(Item::Texts(texts));
+    assert_eq!(*stage.events.borrow(), [saved]);
+}
+
+/// The name comes with the answer, so nobody is asked where to before that.
+#[gpui_kit::test]
+fn a_text_is_asked_for_once(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let texts = stage.texts();
+    stage.server.never_answers(Question::TranscriptFile);
+    stage.save_texts(&texts);
+    stage.save_texts(&texts);
+    assert_eq!(stage.server.times(Question::TranscriptFile), 1);
+    assert_eq!(stage.of_texts(&texts), Some(Saving::Writing(0)));
+    assert_eq!(stage.mac.suggested.borrow().len(), 0);
+}
+
+#[gpui_kit::test]
+fn whoever_does_not_want_the_text_after_all_gets_none(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let texts = stage.texts();
+    stage.save_texts(&texts);
+    assert_eq!(stage.mac.suggested.borrow().len(), 1);
+    assert_eq!(stage.of_texts(&texts), None);
+    assert_eq!(stage.events.borrow().len(), 0);
+}
+
+#[gpui_kit::test]
+fn a_text_that_does_not_come_can_be_saved_later(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let texts = stage.texts();
+    *stage.mac.place.borrow_mut() = Some(stage.folder.join("chosen.txt"));
+    let gone = Failure::Unreachable;
+    stage.server.fails(Question::TranscriptFile, gone);
+    stage.save_texts(&texts);
+    assert_eq!(stage.of_texts(&texts), Some(Saving::Failed));
+    let failed = SavingEvent::Failed(Item::Texts(texts.clone()));
+    assert_eq!(*stage.events.borrow(), [failed]);
+    // Nobody chooses a place for nothing.
+    assert_eq!(stage.mac.suggested.borrow().len(), 0);
+    assert_eq!(stage.in_folder().len(), 0);
+
+    stage.server.answers_again(Question::TranscriptFile);
+    stage.save_texts(&texts);
+    assert_eq!(stage.of_texts(&texts), Some(Saving::Saved));
+    assert_eq!(stage.in_folder(), ["chosen.txt"]);
+}
+
+#[gpui_kit::test]
+fn whoever_may_not_read_it_gets_no_text(cx: &mut TestAppContext) {
+    let mut stage = Stage::new(cx);
+    let texts = stage.texts();
+    *stage.mac.place.borrow_mut() = Some(stage.folder.join("chosen.txt"));
+    stage.server.is_logged_in.set(false);
+    stage.save_texts(&texts);
+    assert_eq!(stage.of_texts(&texts), Some(Saving::Failed));
+    assert_eq!(stage.mac.suggested.borrow().len(), 0);
+    assert_eq!(stage.in_folder().len(), 0);
+}
+
+/// As with `--save-to`. The server decides about this name too.
+#[gpui_kit::test]
+fn the_name_of_a_text_does_not_lead_out_of_the_chosen_folder(cx: &mut TestAppContext) {
+    let folder = std::env::temp_dir().join(format!("clowdermeet-texts-{}", std::process::id()));
+    fs::create_dir_all(folder.join("inside")).unwrap();
+    let mut stage = Stage::with(cx, Some(saving::into(folder.join("inside"))));
+    // The name is `transcript-` with this and `.txt`.
+    stage.server.recordings.borrow_mut()[0].id = RecordingId("/../../outside".into());
+    let texts = stage.texts();
+    stage.save_texts(&texts);
+    assert_eq!(stage.of_texts(&texts), Some(Saving::Saved));
+    assert!(folder.join("inside/outside.txt").exists());
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    fs::remove_dir_all(folder).unwrap();
 }

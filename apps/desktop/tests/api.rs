@@ -13,20 +13,21 @@ use axum::{Json, Router};
 use clowdermeet_desktop::api::{Api, Failure};
 use clowdermeet_desktop::backend::{
     AccountChange, Backend as _, By, FileOf, FileStream, LostCall, MeetingChange, NewLogin,
-    NotJoined, Online, RecordingsOf, RoomAccess,
+    NotJoined, Online, RecordingsOf, RoomAccess, TextFile, TextsOf,
 };
 use clowdermeet_desktop::call::{CallError, Choices, Colour, Equipment};
 use clowdermeet_protocol::{
     Account, AccountId, AccountList, ApiError, AppLoginCode, AppLoginResponse, AppLoginVerifier,
-    CreateRoomRequest, DeviceMark, EntryAnswer, EntryDecision, EntryRequest, EntryRequestCreated,
-    EntryRequestId, EntryRequestList, ErrorCode, GuestEntry, InviteInfo, InviteToken,
-    InvitedAddress, InvitedId, JoinResponse, LivekitToken, LoginId, LoginKind, LoginList,
-    LoginOptions, LoginToken, MailCode, MeetingList, ParticipantId, Password, PeopleList,
-    ProofStarted, ProofToken, RecordingAccess, RecordingAccessSetting, RecordingId, RecordingList,
-    RecordingMode, RecordingState, RegisteringChange, RegisteringOffer, RegisteringSettings,
+    Corrected, Correction, CorrectionRequest, CreateRoomRequest, DeviceMark, EntryAnswer,
+    EntryDecision, EntryRequest, EntryRequestCreated, EntryRequestId, EntryRequestList, ErrorCode,
+    GuestEntry, InviteInfo, InviteToken, InvitedAddress, InvitedId, JoinResponse, LineId,
+    LivekitToken, LoginId, LoginKind, LoginList, LoginOptions, LoginToken, MailCode,
+    MakeTranscriptRequest, MeetingList, ParticipantId, Password, PeopleList, ProofStarted,
+    ProofToken, RecordingAccess, RecordingAccessSetting, RecordingId, RecordingList, RecordingMode,
+    RecordingState, RecordingTexts, RegisteringChange, RegisteringOffer, RegisteringSettings,
     RegistrationLinkCreated, RegistrationLinkId, RegistrationLinkList, RegistrationLinkToken,
-    RemovalRequest, RequestToken, Role, RoomId, SessionToken, StartRecordingRequest, UnixMillis,
-    UpdateAccountRequest, WebAddress, WhoMayRegister,
+    RemovalRequest, RequestToken, Role, RoomId, SessionToken, StartRecordingRequest, TextOrder,
+    Transcript, UnixMillis, UpdateAccountRequest, WebAddress, WhoMayRegister,
 };
 use futures_util::stream;
 use serde::Serialize;
@@ -38,6 +39,7 @@ use tokio::time::timeout;
 
 mod support;
 use support::fake::registering::{registration_link, registration_link_entry};
+use support::fake::transcripts::{line, services};
 use support::fake::{known, login_entry, managed, meeting, person, recorded};
 
 async fn serve(router: Router) -> (Api, SocketAddr) {
@@ -244,6 +246,38 @@ fn recording() -> RecordingId {
     RecordingId("recording".into())
 }
 
+fn texts_of(session: Option<SessionToken>) -> TextsOf {
+    TextsOf {
+        room: room(),
+        recording: recording(),
+        session,
+    }
+}
+
+fn text_order() -> TextOrder {
+    TextOrder { shown: services() }
+}
+
+fn transcript_order() -> MakeTranscriptRequest {
+    MakeTranscriptRequest {
+        terms: vec!["田んぼ".into()],
+        summary: true,
+        replace: false,
+        shown: services(),
+    }
+}
+
+fn corrections() -> CorrectionRequest {
+    let correction = Correction {
+        id: LineId(3),
+        text: "カエル".into(),
+        was: "かえる".into(),
+    };
+    CorrectionRequest {
+        lines: vec![correction],
+    }
+}
+
 fn file_of(session: Option<SessionToken>) -> FileOf {
     FileOf {
         recording: recording(),
@@ -321,6 +355,7 @@ async fn whatever_was_pasted_stays_one_part_of_the_address() {
                 entry: GuestEntry::Open,
                 recording_active: Some(true),
                 logged_in_as: None,
+                text_services: None,
             })
         }),
     );
@@ -462,6 +497,7 @@ async fn every_step_to_an_account_goes_to_its_own_route() {
         registering: RegisteringOffer::Free,
         mail: true,
         contact: Some("内線 1234".into()),
+        texts: true,
     };
     server.answers(options.clone());
     assert_eq!(api.login_options().await, Ok(options));
@@ -754,7 +790,10 @@ async fn every_way_to_a_login_goes_to_its_own_route() {
 async fn every_question_about_recordings_goes_to_its_own_route() {
     let server = Recorder::start().await;
     let recordings = vec![recorded("recording", UnixMillis(5))];
-    let list = RecordingList { recordings };
+    let list = RecordingList {
+        recordings,
+        text_services: Some(services()),
+    };
     server.answers(list.clone());
     for (login, session) in [(false, true), (true, false), (true, true)] {
         let api = Api::new(format!("http://{}", server.address).parse().unwrap()).unwrap();
@@ -773,6 +812,133 @@ async fn every_question_about_recordings_goes_to_its_own_route() {
         assert_eq!(arrived.login.is_some(), login);
         assert_eq!(arrived.session.is_some(), session);
     }
+}
+
+#[tokio::test]
+async fn every_question_about_texts_goes_to_its_own_route() {
+    let server = Recorder::start().await;
+    let api = &server.api;
+    let of = texts_of(Some(session()));
+    let shown = json!({
+        "speech": {"name": "ElevenLabs", "outside": true},
+        "summary": {"name": "Anthropic", "outside": true},
+    });
+
+    let transcript = Transcript {
+        room_title: "定例".into(),
+        recording: recorded("recording", UnixMillis(5)),
+        text_services: Some(services()),
+        terms: vec!["田んぼ".into()],
+        speakers: Vec::new(),
+        lines: vec![line(3, "a", 1000, "かえる")],
+        holes: Vec::new(),
+        summary: None,
+    };
+    server.answers(transcript.clone());
+    assert_eq!(api.transcript(&of).await, Ok(transcript));
+    let address = "/api/rooms/room/recordings/recording";
+    server.expect(&format!("GET {address}/transcript"), Value::Null);
+
+    let texts = RecordingTexts {
+        told_speech: true,
+        version: "one".into(),
+        ..RecordingTexts::default()
+    };
+    server.answers(texts.clone());
+    let texts = Ok(texts);
+    assert_eq!(api.make_transcript(&of, &transcript_order()).await, texts);
+    server.expect(
+        &format!("POST {address}/transcript"),
+        json!({"terms": ["田んぼ"], "summary": true, "replace": false, "shown": shown}),
+    );
+    assert_eq!(api.retry_transcript(&of, &text_order()).await, texts);
+    server.expect(
+        &format!("POST {address}/transcript/retry"),
+        json!({"shown": shown}),
+    );
+    assert_eq!(api.make_summary(&of, &text_order()).await, texts);
+    server.expect(&format!("POST {address}/summary"), json!({"shown": shown}));
+
+    let corrected = Corrected {
+        lines: vec![line(3, "a", 1000, "カエル")],
+        late: vec![LineId(4)],
+    };
+    server.answers(corrected.clone());
+    assert_eq!(api.correct_lines(&of, &corrections()).await, Ok(corrected));
+    server.expect(
+        &format!("PUT {address}/transcript/lines"),
+        json!({"lines": [{"id": 3, "text": "カエル", "was": "かえる"}]}),
+    );
+
+    server.answers_nothing();
+    assert_eq!(api.stop_transcript(&of).await, Ok(()));
+    server.expect(&format!("DELETE {address}/transcript/making"), Value::Null);
+    assert_eq!(api.delete_transcript(&of).await, Ok(()));
+    server.expect(&format!("DELETE {address}/transcript"), Value::Null);
+    assert_eq!(api.stop_summary(&of).await, Ok(()));
+    server.expect(&format!("DELETE {address}/summary/making"), Value::Null);
+    assert_eq!(api.delete_summary(&of).await, Ok(()));
+    server.expect(&format!("DELETE {address}/summary"), Value::Null);
+
+    server.refuses(StatusCode::CONFLICT, ErrorCode::Conflict);
+    let refused = api.make_summary(&of, &text_order()).await;
+    assert_eq!(refused, Err(Failure::Refused(ErrorCode::Conflict)));
+}
+
+#[tokio::test]
+async fn texts_come_with_the_login_the_session_or_both() {
+    let mut server = Patient::start().await;
+    let api = server.api.clone();
+    let text = "\u{feff}定例\n";
+    for (has_login, has_session) in [(false, true), (true, false), (true, true)] {
+        api.log_out();
+        if has_login {
+            api.resume_login(&login()).unwrap();
+        }
+        let of = texts_of(has_session.then(session));
+        let expected = |request: &str| Arrived {
+            request: request.into(),
+            login: has_login.then(|| "login".into()),
+            session: has_session.then(|| "Bearer session".into()),
+            range: None,
+            body: Value::Null,
+        };
+        let answering = async {
+            let (arrived, answer) = server.next().await;
+            answer.send(().into_response()).unwrap();
+            arrived
+        };
+        let (_, arrived) = tokio::join!(api.transcript(&of), answering);
+        let address = "GET /api/rooms/room/recordings/recording/transcript";
+        assert_eq!(arrived, expected(address));
+
+        let answering = async {
+            let (arrived, answer) = server.next().await;
+            let name = "attachment; filename=\"transcript-20261228-2105.txt\"";
+            let headers = [("content-disposition", name)];
+            answer.send((headers, text).into_response()).unwrap();
+            arrived
+        };
+        let (file, arrived) = tokio::join!(api.transcript_file(&of, 540), answering);
+        let as_sent = TextFile {
+            name: "transcript-20261228-2105.txt".into(),
+            bytes: text.into(),
+        };
+        assert_eq!(file, Ok(as_sent));
+        let address = "GET /api/recordings/recording/transcript.txt?utc_offset=540";
+        assert_eq!(arrived, expected(address));
+    }
+    // West of Greenwich, and a file that could end up anywhere.
+    let answering = async {
+        let (arrived, answer) = server.next().await;
+        let headers = [("content-disposition", "attachment; filename=\"../a.txt\"")];
+        answer.send((headers, text).into_response()).unwrap();
+        arrived.request
+    };
+    let of = texts_of(None);
+    let (file, request) = tokio::join!(api.transcript_file(&of, -480), answering);
+    assert_eq!(file, Err(Failure::UnreadableAnswer));
+    assert!(request.ends_with("/transcript.txt?utc_offset=-480"));
 }
 
 fn part_of_a_file(range: &str, body: impl Into<Body>) -> Response {
@@ -1021,13 +1187,13 @@ async fn every_question_about_coming_in_goes_to_its_own_route() {
     assert_eq!(joined.unwrap().0, admission());
     server.expect(
         "POST /api/invites/abc/join",
-        json!({"display_name": "参加者D", "request": "request"}),
+        json!({"display_name": "参加者D", "request": "request", "names_services": true}),
     );
     let joined = api.join(&invite, "参加者D".into(), None).await;
     assert_eq!(joined.unwrap().0, admission());
     server.expect(
         "POST /api/invites/abc/join",
-        json!({"display_name": "参加者D", "request": null}),
+        json!({"display_name": "参加者D", "request": null, "names_services": true}),
     );
     let back = api.rejoin(&room(), &session()).await;
     assert_eq!(back.unwrap().0, admission());
@@ -1036,6 +1202,7 @@ async fn every_question_about_coming_in_goes_to_its_own_route() {
     };
     assert_eq!(arrived.request, "POST /api/rooms/room/rejoin");
     assert_eq!(arrived.session.as_deref(), Some("Bearer session"));
+    assert_eq!(arrived.body, json!({"names_services": true}));
 
     let requests = vec![EntryRequest {
         id: EntryRequestId("one".into()),
@@ -1068,7 +1235,7 @@ fn link_id() -> RegistrationLinkId {
 }
 
 /// Without the change of the password, for which there has to be a login.
-const QUESTIONS: usize = 47;
+const QUESTIONS: usize = 57;
 
 /// What comes back does not matter here.
 async fn ask_everything(api: &Api) {
@@ -1110,6 +1277,17 @@ async fn ask_everything(api: &Api) {
     };
     let _ = api.recordings(&of).await;
     let _ = api.file(&file_of(None), 0..5).await;
+    let of = texts_of(None);
+    let _ = api.transcript(&of).await;
+    let _ = api.make_transcript(&of, &transcript_order()).await;
+    let _ = api.retry_transcript(&of, &text_order()).await;
+    let _ = api.stop_transcript(&of).await;
+    let _ = api.delete_transcript(&of).await;
+    let _ = api.correct_lines(&of, &corrections()).await;
+    let _ = api.make_summary(&of, &text_order()).await;
+    let _ = api.stop_summary(&of).await;
+    let _ = api.delete_summary(&of).await;
+    let _ = api.transcript_file(&of, 0).await;
     let _ = api.people().await;
     let _ = api.meetings(20).await;
     let _ = api.create(&new_meeting()).await;

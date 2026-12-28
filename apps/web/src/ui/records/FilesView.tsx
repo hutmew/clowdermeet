@@ -1,36 +1,31 @@
-import type { ComponentProps } from "react";
-import type { RecordedVideo, RecordingFile, RecordingSummary } from "../../generated/protocol";
+import type { RecordedVideo, RecordingFile, RecordingSummary, TextServices } from "../../generated/protocol";
 import { fileLabels } from "../../logic/messages";
-import { describeDuration, formatDuration } from "../../logic/recording";
+import { describeDuration } from "../../logic/recording";
 import { Button, IconButton } from "../parts/Button";
 import { Icon } from "../parts/Icon";
 import { Notice } from "../parts/Notice";
+import { NotPlayed, PlayerView, type Player } from "./Player";
+import { TextsRow, type TextActions } from "./TextsRow";
 
 export type Listing =
   | { kind: "loading" }
   /** Without `onReload` where asking again cannot help. */
   | { kind: "failed"; text: string; onReload?: () => void }
-  /** With a `problem` it is the list from before, because the last request for it failed. */
-  | { kind: "list"; recordings: RecordingSummary[]; problem?: string };
-
-/** One file at a time. */
-export type Player = {
-  open: { url: string; playing: boolean; seconds: number; length: number } | null;
-  /** The address of the file that could not be played. */
-  failed: string | null;
-  /** What the element that plays needs besides its address. */
-  media: ComponentProps<"video">;
-  onToggle: (url: string, recording: RecordingSummary) => void;
-  onSeek: (seconds: number) => void;
-  /** Absent where the browser cannot do it. */
-  onFullscreen?: () => void;
-};
+  | {
+      kind: "list";
+      recordings: RecordingSummary[];
+      /** What makes text of them. Null on a server that makes none. */
+      services: TextServices | null;
+      /** Then it is the list from before, because the last request for it failed. */
+      problem?: string;
+    };
 
 export type FilesProps = {
   listing: Listing;
   player: Player;
   /** The address of a file, for playing and for saving. */
   fileUrl: (recordingId: string, name: string) => string;
+  texts: TextActions;
   /** With a heading of its own. Elsewhere the page or the panel says what this is. */
   titled?: boolean;
 };
@@ -45,7 +40,7 @@ export function FilesView({ titled, ...rest }: FilesProps) {
   );
 }
 
-function Content({ listing, player, fileUrl, level }: Omit<FilesProps, "titled"> & { level: number }) {
+function Content({ listing, player, fileUrl, texts, level }: Omit<FilesProps, "titled"> & { level: number }) {
   if (listing.kind === "loading") {
     return (
       <div className="empty" role="status">
@@ -63,7 +58,7 @@ function Content({ listing, player, fileUrl, level }: Omit<FilesProps, "titled">
       </div>
     );
   }
-  const { recordings, problem } = listing;
+  const { recordings, services, problem } = listing;
   return (
     <>
       {problem && <Notice problem>{problem}</Notice>}
@@ -80,6 +75,7 @@ function Content({ listing, player, fileUrl, level }: Omit<FilesProps, "titled">
               <li key={recording.id}>
                 <Head recording={recording} level={level} />
                 <ul>
+                  <TextsRow recording={recording} hasService={services !== null} actions={texts} />
                   {recording.files.map((file, i) => {
                     const url = fileUrl(recording.id, file.name);
                     const label = labels[i]!;
@@ -163,59 +159,8 @@ function File({ url, file, label, recording, player }: FileProps) {
       {open && (
         <PlayerView player={player} open={open} label={label} video={kind.type === "composite_video"} onToggle={toggle} />
       )}
-      {player.failed === url && <Notice problem>ファイルを開けませんでした。もう一度再生してください。</Notice>}
+      {player.failed === url && <NotPlayed />}
     </li>
-  );
-}
-
-type PlayerProps = {
-  player: Player;
-  open: NonNullable<Player["open"]>;
-  label: string;
-  video: boolean;
-  onToggle: () => void;
-};
-
-function PlayerView({ player, open, label, video, onToggle }: PlayerProps) {
-  const { url, playing, seconds, length } = open;
-  // Both take the same. Without `controls` a browser shows nothing for sound.
-  const Media = (video ? "video" : "audio") as "video";
-  const [at, end] = [formatDuration(seconds * 1000), formatDuration(length * 1000)];
-  return (
-    <div className="player">
-      <Media {...player.media} key={url} src={url} aria-label={video ? label : undefined} />
-      <div className="flex">
-        <IconButton
-          icon={playing ? "pause" : "play"}
-          label={playing ? "再生を一時停止" : "再生を再開"}
-          className="ico sm"
-          onClick={onToggle}
-        />
-        <input
-          type="range"
-          min={0}
-          // Whole seconds, like the time beside it, so that both arrive at the end together.
-          max={Math.floor(length)}
-          value={Math.floor(seconds)}
-          aria-label="再生位置"
-          aria-valuetext={`${at} / ${end}`}
-          onChange={(e) => player.onSeek(e.target.valueAsNumber)}
-        />
-        <span className="time">
-          <span>{at}</span>
-          {` / ${end}`}
-        </span>
-        {video && player.onFullscreen && (
-          <IconButton
-            icon="full"
-            label="全画面表示"
-            className="ico sm"
-            data-addition="player-fullscreen"
-            onClick={player.onFullscreen}
-          />
-        )}
-      </div>
-    </div>
   );
 }
 

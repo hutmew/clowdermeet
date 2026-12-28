@@ -168,13 +168,17 @@ impl Sheet {
     }
 }
 
+/// The word of most questions for not doing it.
+pub const LEAVE: &str = "やめる";
+
 /// Asks before something that takes something away from somebody, or lets them do much.
 pub struct Question<'a> {
     pub id: &'static str,
     pub title: SharedString,
-    /// The word for doing it, and the id of its button and of the one that gives up.
+    /// The word for doing it, and the id of its button.
     pub confirm: (&'static str, &'static str),
-    pub cancel: &'static str,
+    /// The same for leaving it as it is: `LEAVE`, unless that would mean stopping what is going on.
+    pub cancel: (&'static str, &'static str),
     /// On its way.
     pub busy: bool,
     /// Why it did not work.
@@ -204,6 +208,7 @@ impl Question<'_> {
         cx: &mut App,
     ) -> impl IntoElement {
         let (word, id) = self.confirm;
+        let (leave, leave_id) = self.cancel;
         let cancel = close.clone();
         let foot = div()
             .flex()
@@ -215,8 +220,8 @@ impl Question<'_> {
                     .on_click(move |_, window, cx| confirm(window, cx)),
             )
             .child(
-                wide(Button::new(self.cancel, "やめる", Skin::NORMAL))
-                    .child("やめる")
+                wide(Button::new(leave_id, leave, Skin::NORMAL))
+                    .child(leave)
                     .on_click(move |_, window, cx| cancel(window, cx)),
             );
         let content = said()
@@ -242,6 +247,22 @@ pub fn said() -> gpui_kit::Div {
         .gap(px(12.))
         .typed(Type::new(13., 400., 1.85))
         .text_color(theme::fade(theme::TEXT, 0.88))
+}
+
+/// A paragraph of it. Without a role a screen reader would leave the words out.
+pub fn paragraph(id: &'static str, text: impl Into<SharedString>) -> impl Styled + IntoElement {
+    let text = text.into();
+    div()
+        .id(id)
+        .role(Role::Label)
+        .aria_label(text.clone())
+        .test_support()
+        .child(text)
+}
+
+/// What a question says below its title.
+pub fn asks(text: impl Into<SharedString>) -> impl IntoElement {
+    paragraph("question-text", text)
 }
 
 /// Why something in a dialog did not work.

@@ -1,5 +1,7 @@
+import type { Match } from "../../logic/transcript";
 import { Avatar } from "../parts/Avatar";
-import { Orb, Sound } from "../parts/Orb";
+import { Orb } from "../parts/Orb";
+import { Line as LineView, Marked } from "../transcript/Line";
 import { aiName, type Line } from "./ai";
 
 /** Who said what, and when. */
@@ -7,33 +9,27 @@ export function Transcript({ lines }: { lines: Line[] }) {
   return (
     <div className="log">
       {lines.map(({ id, who, time, text, mark, live, stopped }) => (
-        <article key={id} className="message">
-          {who === "ai" ? <Orb speaking={live} /> : <Avatar name={who.name} video={who.video} />}
-          <div>
-            <div className="row">
-              <b className="ellipsis">{who === "ai" ? aiName : who.name}</b>
-              {live && <Sound />}
-              <time>{time}</time>
-            </div>
-            <p>
-              <Marked text={text} mark={mark} />
-              {stopped && <small>　発言停止</small>}
-            </p>
-          </div>
-        </article>
+        <LineView
+          key={id}
+          who={
+            who === "ai"
+              ? { name: aiName, face: <Orb speaking={live} /> }
+              : { name: who.name, face: <Avatar name={who.name} video={who.video} /> }
+          }
+          time={<time>{time}</time>}
+          live={live}
+        >
+          <p>
+            <Marked text={text} places={placeOf(mark, text)} />
+            {stopped && <small>　発言停止</small>}
+          </p>
+        </LineView>
       ))}
     </div>
   );
 }
 
-function Marked({ text, mark }: { text: string; mark?: string }) {
-  const at = mark ? text.indexOf(mark) : -1;
-  if (!mark || at < 0) return text;
-  return (
-    <>
-      {text.slice(0, at)}
-      <mark>{mark}</mark>
-      {text.slice(at + mark.length)}
-    </>
-  );
+function placeOf(mark: string | undefined, text: string): Match[] {
+  const from = mark ? text.indexOf(mark) : -1;
+  return !mark || from < 0 ? [] : [{ from, to: from + mark.length }];
 }

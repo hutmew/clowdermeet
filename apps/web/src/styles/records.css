@@ -106,6 +106,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* What is known of a transcript can take two lines. */
+.file .state {
+  text-wrap: balance;
+  word-break: auto-phrase;
+}
+
 .file .type {
   border-radius: 10px;
   width: 36px;
@@ -274,5 +280,12 @@
 @media (max-width: 370px) {
   .files .file .type {
     display: none;
+  }
+
+  /* The longer of its two buttons gets the room that the other one does not need. */
+  .dialog:has(.stopping) .btn.wide {
+    flex: auto;
+    width: auto;
+    padding: 0 8px;
   }
 }

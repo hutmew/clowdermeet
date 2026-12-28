@@ -481,6 +481,18 @@ impl Stage<'_> {
             seen.end.at
         );
         assert!((1.0..2.1).contains(&seen.end.at));
+        // Somebody chooses a place after the end. It goes on from there, and not from the beginning.
+        player.go_to(length - 1.);
+        self.watch(&player, 4., |now| now.state == PlayState::Ended)
+            .await;
+        let place = length * 0.3;
+        player.go_to(place);
+        assert_eq!(player.watch().borrow().state, PlayState::Paused);
+        player.play();
+        let seen = self.watch(&player, 2., |_| false).await;
+        println!("from its end it went to {place:.2} s: {}", seen.told());
+        assert_eq!(seen.end.state, PlayState::Playing);
+        assert!((1.0..2.1).contains(&(seen.end.at - place)));
         drop(player);
         self.is_over().await;
 

@@ -157,7 +157,7 @@ fn web() -> Client {
             && !left_out.iter().any(|part| path.contains(part))
     };
     let files = read("../web/src", is_read, |source| {
-        with_imported_names(of_the_web(source))
+        with_parts(with_imported_names(of_the_web(source)))
     });
     let mut entries = BTreeMap::new();
     for (path, tokens) in &files {
@@ -224,6 +224,42 @@ fn with_imported_names(tokens: Vec<Token>) -> Vec<Token> {
             if let Some(whole) = imported.get(first) {
                 *name = format!("{whole}{}", &name[first.len()..]);
             }
+        }
+    }
+    kept
+}
+
+/// `const { none } = homeText;` stands for `homeText.none` alone, and not for all that is below `homeText`.
+fn with_parts(tokens: Vec<Token>) -> Vec<Token> {
+    let is_plain = |token: &Token| matches!(token, Token::Name(_) | Token::Sign(',' | ':'));
+    let mut kept: Vec<Token> = Vec::new();
+    for token in tokens {
+        let Token::Name(of) = &token else {
+            kept.push(token);
+            continue;
+        };
+        let parts = match kept.as_slice() {
+            [before @ .., Token::Sign('}'), Token::Sign('=')] => before
+                .iter()
+                .rposition(|token| *token == Token::Sign('{'))
+                .map(|start| (start, &before[start + 1..])),
+            _ => None,
+        };
+        let Some((start, parts)) = parts.filter(|(_, parts)| parts.iter().all(is_plain)) else {
+            kept.push(token);
+            continue;
+        };
+        // Behind a name there can be another one for it.
+        let parts: Vec<Token> = parts
+            .split(|token| *token == Token::Sign(','))
+            .filter_map(|part| match part.first() {
+                Some(Token::Name(part)) => Some(Token::Name(format!("{of}.{part}"))),
+                _ => None,
+            })
+            .collect();
+        kept.truncate(start);
+        for part in parts {
+            kept.extend([Token::Sign('('), part, Token::Sign(')')]);
         }
     }
     kept
@@ -300,7 +336,10 @@ fn app() -> Client {
             if let Token::Name(name) = token
                 && name.starts_with("words::")
             {
-                assert!(known.contains(name), "{path}: there is no {name}");
+                // One of an enum has the name of that before its own.
+                let of = name.rsplit_once("::").map(|(of, _)| of);
+                let is_known = known.contains(name) || of.is_some_and(|of| known.contains(of));
+                assert!(is_known, "{path}: there is no {name}");
             }
         }
     }
@@ -337,7 +376,9 @@ fn of_words(module: &str, tokens: &[Token]) -> BTreeMap<String, Entry> {
                 modules.pop();
             }
             Token::Sign('}') => depth -= 1,
-            Token::Name(word) if depth == 0 && ["const", "fn"].contains(&before(1)) => {
+            Token::Name(word)
+                if depth == 0 && ["const", "enum", "fn", "struct"].contains(&before(1)) =>
+            {
                 name = Some([modules.join("::"), word.clone()].join("::"));
                 entries.insert(name.clone().unwrap(), Entry::default());
             }
@@ -347,8 +388,11 @@ fn of_words(module: &str, tokens: &[Token]) -> BTreeMap<String, Entry> {
                 };
                 match token {
                     Token::Text(text) => entry.texts.push(text.clone()),
-                    Token::Name(name) if stands_for_more(tokens, at) => {
-                        entry.names.push(name.clone());
+                    Token::Name(name)
+                        if stands_for_more(tokens, at) || is_handed_over(tokens, at) =>
+                    {
+                        let name = name.strip_prefix("self::").unwrap_or(name);
+                        entry.names.push(name.to_owned());
                     }
                     _ => {}
                 }
@@ -406,6 +450,12 @@ fn stands_for_more(tokens: &[Token], at: usize) -> bool {
     let is_called = tokens.get(at + 1) == Some(&Token::Sign('('));
     let is_constant = name.starts_with(|letter: char| letter.is_ascii_uppercase());
     name.contains("::") || is_constant || is_called && !is_method
+}
+
+/// `text` in `making.and_then(text)`. Among the words it can be one of their functions.
+fn is_handed_over(tokens: &[Token], at: usize) -> bool {
+    let before = at.checked_sub(1).map(|at| &tokens[at]);
+    before == Some(&Token::Sign('(')) && tokens.get(at + 1) == Some(&Token::Sign(')'))
 }
 
 /// `use a::{b, c as d};` makes `b` stand for `a::b`, and `d` for `a::c`.

@@ -8,17 +8,18 @@ use ts_rs::{Config, ExportError, TS};
 use crate::{
     Account, AccountList, ApiError, AppChangePasswordRequest, AppFinishPasswordResetRequest,
     AppFinishRegistrationRequest, AppLoginApproval, AppLoginRequest, AppLoginResponse,
-    AppLoginTokenRequest, AppPasswordLoginRequest, ChangePasswordRequest, CodeRequest,
-    CreateRoomRequest, EntryAnswer, EntryDecision, EntryRequestCreated, EntryRequestForm,
-    EntryRequestList, EntryRequestProof, FinishNewEmailRequest, FinishPasswordResetRequest,
-    FinishRegistrationRequest, GuestEntrySetting, InviteInfo, InvitedSetting, JoinRequest,
-    JoinResponse, LoginList, LoginOptions, LoginRequest, MeetingList, NewEmailRequest,
-    NewRegistrationLink, ParticipantAttributes, PasswordLinkInfo, PasswordLinkRequest,
-    PasswordResetRequest, PeopleList, ProofRequest, ProofStarted, RecordingAccessSetting,
-    RecordingClock, RecordingList, RecordingManifest, RegisteringChange, RegisteringSettings,
-    RegistrationLinkCreated, RegistrationLinkList, RegistrationLinkRequest, RegistrationRequest,
-    RemovalRequest, RoomMetadata, SetPasswordRequest, StartRecordingRequest, UpdateAccountRequest,
-    UpdateOwnAccountRequest, WebAddress,
+    AppLoginTokenRequest, AppPasswordLoginRequest, ChangePasswordRequest, CodeRequest, Corrected,
+    CorrectionRequest, CreateRoomRequest, EntryAnswer, EntryDecision, EntryRequestCreated,
+    EntryRequestForm, EntryRequestList, EntryRequestProof, FinishNewEmailRequest,
+    FinishPasswordResetRequest, FinishRegistrationRequest, GuestEntrySetting, InviteInfo,
+    InvitedSetting, JoinRequest, JoinResponse, LoginList, LoginOptions, LoginRequest,
+    MakeTranscriptRequest, MeetingList, NewEmailRequest, NewRegistrationLink,
+    ParticipantAttributes, PasswordLinkInfo, PasswordLinkRequest, PasswordResetRequest, PeopleList,
+    ProofRequest, ProofStarted, RecordingAccessSetting, RecordingClock, RecordingList,
+    RecordingManifest, RegisteringChange, RegisteringSettings, RegistrationLinkCreated,
+    RegistrationLinkList, RegistrationLinkRequest, RegistrationRequest, RejoinRequest,
+    RemovalRequest, RoomMetadata, SetPasswordRequest, StartRecordingRequest, TextOrder, Transcript,
+    UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
 };
 
 /// Creates `protocol.ts` in `directory` with the types below and all types they use.
@@ -77,6 +78,7 @@ pub fn export(directory: &Path) -> Result<(), ExportError> {
     EntryRequestList::export_all(&config)?;
     EntryDecision::export_all(&config)?;
     JoinRequest::export_all(&config)?;
+    RejoinRequest::export_all(&config)?;
     JoinResponse::export_all(&config)?;
     ParticipantAttributes::export_all(&config)?;
     RoomMetadata::export_all(&config)?;
@@ -84,6 +86,11 @@ pub fn export(directory: &Path) -> Result<(), ExportError> {
     StartRecordingRequest::export_all(&config)?;
     RecordingClock::export_all(&config)?;
     RecordingList::export_all(&config)?;
+    Transcript::export_all(&config)?;
+    MakeTranscriptRequest::export_all(&config)?;
+    TextOrder::export_all(&config)?;
+    CorrectionRequest::export_all(&config)?;
+    Corrected::export_all(&config)?;
     RecordingManifest::export_all(&config)?;
 
     // ts-rs leaves spaces at the ends of lines, which git takes for mistakes.

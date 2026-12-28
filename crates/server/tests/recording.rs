@@ -111,7 +111,7 @@ async fn late_joiners_are_told_before_and_on_joining() {
         get().await,
         json!({
             "room_title": "Radio", "role": "guest", "entry": "open", "recording_active": false,
-            "logged_in_as": null,
+            "logged_in_as": null, "text_services": null,
         })
     );
 
@@ -942,6 +942,7 @@ async fn whoever_is_still_in_the_call_is_told_what_is_true_after_a_restart() {
         recording,
         recording_access: RecordingAccess::Everyone,
         guest_entry: GuestEntry::Open,
+        text_services: None,
     };
     let interrupted = RecordingState::Failed {
         reason: FailureReason::Interrupted,

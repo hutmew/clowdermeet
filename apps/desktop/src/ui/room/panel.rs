@@ -104,6 +104,8 @@ impl RoomView {
         let foot = match panel {
             _ if !self.role().can_manage_entry() => None,
             Panel::People => Some(self.render_ways_in(space, cx)),
+            // It is about the list, and so it goes with that.
+            Panel::Records if self.is_reading(cx) => None,
             Panel::Records => Some(self.render_access(window, cx)),
             Panel::Notes | Panel::Transcript => None,
         };
@@ -365,7 +367,7 @@ impl RoomView {
         let choose = move |access, _: &mut Window, cx: &mut gpui_kit::App| {
             room.update(cx, |room, cx| room.choose_access(access, cx));
         };
-        recording_access(access, std::rc::Rc::new(choose), window, cx)
+        recording_access(access, self.has_texts, std::rc::Rc::new(choose), window, cx)
     }
 
     /// Ourselves first, then the others in the order in which they came.

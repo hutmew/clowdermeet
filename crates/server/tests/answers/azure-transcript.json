@@ -1,0 +1,39 @@
+{
+  "durationMilliseconds": 7000,
+  "combinedPhrases": [{ "text": "こんばんは、世界。 Hello, world! Good afternoon." }],
+  "phrases": [
+    {
+      "offsetMilliseconds": 120,
+      "durationMilliseconds": 1300,
+      "text": "こんばんは、世界。",
+      "words": [
+        { "text": "こんばんは", "offsetMilliseconds": 120, "durationMilliseconds": 740 },
+        { "text": "世界", "offsetMilliseconds": 900, "durationMilliseconds": 520 }
+      ],
+      "locale": "ja",
+      "confidence": 0.78
+    },
+    {
+      "offsetMilliseconds": 1900,
+      "durationMilliseconds": 900,
+      "text": "Hello, world!",
+      "words": [
+        { "text": "hello", "offsetMilliseconds": 1900, "durationMilliseconds": 400 },
+        { "text": "world", "offsetMilliseconds": 2360, "durationMilliseconds": 440 }
+      ],
+      "locale": "en",
+      "confidence": 0.78
+    },
+    {
+      "offsetMilliseconds": 5960,
+      "durationMilliseconds": 640,
+      "text": "Good afternoon.",
+      "words": [
+        { "text": "Good", "offsetMilliseconds": 5960, "durationMilliseconds": 240 },
+        { "text": "afternoon.", "offsetMilliseconds": 6200, "durationMilliseconds": 400 }
+      ],
+      "locale": "en",
+      "confidence": 0.93
+    }
+  ]
+}

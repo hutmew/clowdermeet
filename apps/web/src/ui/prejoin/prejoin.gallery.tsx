@@ -1,6 +1,8 @@
 import { nothing, type GalleryViews } from "../../gallery/gallery";
 import { picture, samples } from "../../gallery/samples";
 import { apiMessage, connectMessage, deviceProblems } from "../../logic/messages";
+import { toldSentence } from "../../logic/transcript";
+import { sampleServices } from "../records/sample";
 import { ClosedView } from "./ClosedView";
 import { CheckingView, UnusableView } from "./InviteViews";
 import type { Asking } from "./PrejoinView";
@@ -71,6 +73,17 @@ export const views: GalleryViews = {
   "prejoin-waiting-h600": asked(waiting),
   "prejoin-waiting-late": asked({ ...waiting, late: true }),
   "prejoin-waiting-offline": asked({ ...waiting, late: true, offline: true }),
+  "prejoin-recording-told": {
+    node: prejoin({
+      ai: undefined,
+      role: "guest",
+      loggedInAs: null,
+      displayName: people.E,
+      ...recorded,
+      told: toldSentence(sampleServices),
+    }),
+    addition: true,
+  },
   "prejoin-let-in-recorded": asked({ kind: "let_in" }, { recording: true }),
   "prejoin-refused": asked({ kind: "refused", mayAskAgain: false }),
   "prejoin-refused-again": asked({ kind: "refused", mayAskAgain: true }),

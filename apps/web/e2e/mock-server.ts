@@ -1,6 +1,7 @@
 // Stands in for crates/server. The media side is real: tokens are signed for the local LiveKit, which is told about
 // roles and about people who have to go, and the recording state is published in the room metadata, as the contract
-// says. What the server does about accounts is in mock-accounts.ts and mock-registering.ts.
+// says. What the server does about accounts is in mock-accounts.ts and mock-registering.ts, and what it does about
+// transcripts in mock-texts.ts.
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect, createServer as createTcpServer, type Socket } from "node:net";
@@ -9,6 +10,7 @@ import type {
   AppLoginTokenRequest,
   ChangePasswordRequest,
   CodeRequest,
+  CorrectionRequest,
   CreateRoomRequest,
   EntryAnswer,
   EntryDecision,
@@ -28,7 +30,9 @@ import type {
   JoinRequest,
   JoinResponse,
   KnownPerson,
+  LoginOptions,
   LoginRequest,
+  MakeTranscriptRequest,
   Meeting,
   NewEmailRequest,
   NewRegistrationLink,
@@ -39,17 +43,21 @@ import type {
   RecordingAccess,
   RecordingAccessSetting,
   RecordingFileKind,
+  RecordingList,
   RecordingMode,
   RecordingState,
   RecordingSummary,
   RegisteringChange,
   RegistrationLinkRequest,
   RegistrationRequest,
+  RejoinRequest,
   RemovalRequest,
   Role,
   RoomMetadata,
   SetPasswordRequest,
   StartRecordingRequest,
+  TextOrder,
+  TextServices,
   UpdateAccountRequest,
   UpdateOwnAccountRequest,
 } from "../src/generated/protocol";
@@ -58,6 +66,7 @@ import { canRemove } from "../src/logic/roles";
 import { signToken } from "../../../scripts/livekit-token.mjs";
 import { account, Accounts, label, managed, person, Refusal, secret, text, type Login, type StoredAccount } from "./mock-accounts";
 import { Registering } from "./mock-registering";
+import { MockTexts } from "./mock-texts";
 import { API_PORT, SIGNAL_PROXY_PORT, WEB_ORIGIN } from "./ports";
 
 export const LIVEKIT_URL = process.env.LIVEKIT_URL ?? "";
@@ -80,9 +89,14 @@ type Room = {
   /** How many the media server had last time. */
   people_inside: number;
   state: RecordingState;
-  recordings: RecordingSummary[];
+  /** Since when, and which services stood on every screen then. Null while nothing is recorded. */
+  announced: { at: number; services: TextServices | null } | null;
+  /** What there is of them as text is in `MockServer.texts`. */
+  recordings: Recorded[];
   files: Map<string, { type: string; body: Buffer }>;
 };
+
+type Recorded = Omit<RecordingSummary, "texts">;
 
 /** An entry in the list of invited people. */
 type Invited = {
@@ -109,6 +123,8 @@ type Member = {
   session: string | null;
   /** When the media server last had them. */
   seen_at: number;
+  /** Whether their client says to whom their voice may go. */
+  names_services: boolean;
 };
 
 /** Somebody who has asked to come in. */
@@ -279,6 +295,8 @@ export class MockServer {
   accounts!: Accounts;
   /** Who may register, the mails with their codes, and what can go wrong with both. */
   registering!: Registering;
+  /** All transcripts and summaries, and what the services do about them. See `useServices`. */
+  texts!: MockTexts;
   livekitUrl = LIVEKIT_URL;
   refuseRecording = false;
   /** A stop is then answered with `stopping`, and the video is added by `finishVideo`. */
@@ -295,6 +313,7 @@ export class MockServer {
 
   constructor() {
     this.forgetAccounts();
+    this.texts = new MockTexts(() => this.now());
   }
 
   private forgetAccounts() {
@@ -302,10 +321,11 @@ export class MockServer {
     this.registering = new Registering(this.accounts, () => this.now(), (account) => this.bindInvitations(account));
   }
 
-  /** As it is at the beginning of every test: nobody has an account, and there are no meetings. */
+  /** As it is at the beginning of every test: nobody has an account, there are no meetings, and no service for texts. */
   async reset() {
     for (const room of this.rooms.splice(0)) await livekit("DeleteRoom", { roomCreate: true }, { room: room.id });
     this.forgetAccounts();
+    this.texts = new MockTexts(() => this.now());
     this.aheadMs = 0;
     this.livekitUrl = LIVEKIT_URL;
     this.refuseRecording = false;
@@ -334,6 +354,12 @@ export class MockServer {
   forgetLogins() {
     this.accounts.endAll();
     void this.keepRoles();
+  }
+
+  /** This server makes transcripts with these from now on, or none any more. Everybody in a call hears of it. */
+  async useServices(services: TextServices | null) {
+    this.texts.change(services);
+    for (const room of this.rooms) await this.publish(room);
   }
 
   async start() {
@@ -407,7 +433,8 @@ export class MockServer {
   }
 
   private metadata({ state, recording_access, guest_entry }: Room): string {
-    return JSON.stringify({ recording: state, recording_access, guest_entry } satisfies RoomMetadata);
+    const text_services = this.texts.services;
+    return JSON.stringify({ recording: state, recording_access, guest_entry, text_services } satisfies RoomMetadata);
   }
 
   /** Tells everybody in the call. Nobody, if there is none. */
@@ -480,7 +507,9 @@ export class MockServer {
     const login = this.accounts.byToken(ofApp === undefined ? cookies.get("clowdermeet-login") : String(ofApp));
     if (path[0] === "recordings") {
       const session = cookies.get(`clowdermeet-files-${this.roomOfFile(path[1]!)?.id}`);
-      return this.recordingFile(request, response, path, login, this.memberWith(session));
+      const member = this.memberWith(session);
+      if (path[2] === "transcript.txt") return this.textFile(response, path[1]!, url.searchParams, login, member);
+      return this.recordingFile(request, response, path, login, member);
     }
 
     const { status, body, cookies: set } = await this.answer({
@@ -538,7 +567,7 @@ export class MockServer {
 
     switch (`${method} ${path.join("/")}`) {
       case "GET login":
-        return { body: registering.options() };
+        return { body: { ...registering.options(), texts: this.texts.areThere() } satisfies LoginOptions };
       case "POST registration-links/read":
         registering.readLink((body as RegistrationLinkRequest).link);
         return {};
@@ -741,6 +770,7 @@ export class MockServer {
       return { body: { meetings: all.slice(0, count).map((room) => this.meeting(room, mine)), more: all.length > count } };
     }
 
+    if (what === "recordings" && which) return this.aboutTexts(question, which);
     switch (`${method} ${path.slice(2).join("/")}`) {
       case "POST rejoin":
         return this.comeBack(question);
@@ -756,8 +786,11 @@ export class MockServer {
         await this.stopRecording(room);
         return { body: room.state };
       }
-      case "GET recordings":
-        return { body: { recordings: this.require(question, canSeeRecordings, true).recordings } };
+      case "GET recordings": {
+        const room = this.require(question, canSeeRecordings, true);
+        const recordings = room.recordings.map((recording) => this.withTexts(recording, roleOf(login, room)));
+        return { body: { recordings, text_services: this.texts.services } satisfies RecordingList };
+      }
       case "GET requests":
         this.requestListsAskedBy.push(login && login.account.display_name);
         return { body: { requests: this.requests(this.require(question, isHostOrCoHost)) } };
@@ -848,6 +881,7 @@ export class MockServer {
       last_used_at: now,
       people_inside: 0,
       state: { status: "idle" },
+      announced: null,
       recordings: [],
       files: new Map(),
     };
@@ -954,7 +988,9 @@ export class MockServer {
         const entry = entryFor(role, room);
         const recording_active = entry === "open" ? isActive(room) : null;
         const logged_in_as = login && login.account.display_name;
-        return { body: { room_title: room.title, role, entry, recording_active, logged_in_as } satisfies InviteInfo };
+        const text_services = this.texts.services;
+        const body = { room_title: room.title, role, entry, recording_active, logged_in_as, text_services };
+        return { body: body satisfies InviteInfo };
       }
       case "POST requests":
         return { body: { request: this.ask(room, role, login, body as EntryRequestForm) } };
@@ -1015,7 +1051,8 @@ export class MockServer {
     return state === "let_in" && decided_at > this.now() - 10 * minute;
   }
 
-  private async join(room: Room, role: Role, login: Login | null, { display_name, request }: JoinRequest): Promise<Answer> {
+  private async join(room: Room, role: Role, login: Login | null, asked: JoinRequest): Promise<Answer> {
+    const { display_name, request, names_services } = asked;
     const typed = text(display_name, 64);
     const asking = this.askingWith(room, request);
     const letIn = asking && this.wasLetIn(asking) ? asking : null;
@@ -1024,19 +1061,21 @@ export class MockServer {
     room.requests = room.requests.filter((other) => other !== asking);
     const now = this.now();
     const session = secret();
-    const member = { room, participant: `p-${randomUUID()}`, name: letIn?.name ?? typed, login, session, seen_at: now };
+    const [participant, name] = [`p-${randomUUID()}`, letIn?.name ?? typed];
+    const member = { room, participant, name, login, session, seen_at: now, names_services };
     room.members.push(member);
     room.last_used_at = now;
     this.hasCome(room, login);
     return this.admit(member, session, login);
   }
 
-  private async comeBack({ member, path, login }: Question): Promise<Answer> {
+  private async comeBack({ member, path, body, login }: Question): Promise<Answer> {
     if (!member?.session) throw new Refusal("unauthorized");
     const { room, seen_at, session } = member;
     if (room.id !== path[1]) throw new Refusal("forbidden");
     if (seen_at <= this.now() - 10 * minute) requireEntry(roleOf(login, room), room, false);
     member.login = login;
+    member.names_services = (body as RejoinRequest | undefined)?.names_services ?? false;
     this.hasCome(room, login);
     void this.keepRoles();
     return this.admit(member, session, login);
@@ -1074,8 +1113,75 @@ export class MockServer {
 
   // Recordings
 
+  private withTexts(recording: Recorded, role: Role): RecordingSummary {
+    return { ...recording, texts: this.texts.of(recording.id, isHostOrCoHost(role)) };
+  }
+
+  /** The transcript and the summary of one recording. */
+  private aboutTexts(question: Question, id: string): Answer {
+    const { method, path, body, login } = question;
+    const { texts } = this;
+    const asked = `${method} ${path.slice(4).join("/")}`;
+    const room = this.require(question, asked === "GET transcript" ? canSeeRecordings : isHostOrCoHost, true);
+    const recording = room.recordings.find((one) => one.id === id);
+    if (!recording) throw new Refusal("not_found");
+    const role = roleOf(login, room);
+    switch (asked) {
+      case "GET transcript":
+        return { body: texts.read(room, this.withTexts(recording, role), isHostOrCoHost(role)) };
+      case "PUT transcript/lines":
+        return { body: texts.correct(id, body as CorrectionRequest) };
+      case "DELETE transcript/making":
+        texts.stop(id);
+        return {};
+      case "DELETE transcript":
+        texts.remove(id);
+        return {};
+      case "DELETE summary/making":
+        texts.stopSummary(id);
+        return {};
+      case "DELETE summary":
+        texts.removeSummary(id);
+        return {};
+      case "POST transcript":
+        texts.make(room.id, id, body as MakeTranscriptRequest);
+        break;
+      case "POST transcript/retry":
+        texts.again(id, body as TextOrder);
+        break;
+      case "POST summary":
+        texts.makeSummary(id, body as TextOrder);
+        break;
+      default:
+        throw new Refusal("not_found");
+    }
+    return { status: 202, body: texts.of(id, true) };
+  }
+
   private roomOfFile(recording: string): Room | undefined {
     return this.rooms.find(({ recordings }) => recordings.some(({ id }) => id === recording));
+  }
+
+  private requireFiles(room: Room, login: Login | null, member: Member | null) {
+    const role = roleOf(login, room);
+    if (role === "guest" && member?.room !== room) throw new Refusal(login ? "forbidden" : "unauthorized");
+    if (!canSeeRecordings(role, room)) throw new Refusal("forbidden");
+  }
+
+  /** The transcript for saving, by the cookies alone as well. */
+  private textFile(response: ServerResponse, id: string, query: URLSearchParams, login: Login | null, member: Member | null) {
+    const room = this.roomOfFile(id);
+    if (!room) throw new Refusal("not_found");
+    this.requireFiles(room, login, member);
+    const offset = Number(query.get("utc_offset") ?? 0);
+    if (!Number.isInteger(offset) || Math.abs(offset) > 840) throw new Refusal("invalid_request");
+    const { name, text } = this.texts.file(room.title, room.recordings.find((one) => one.id === id)!, offset);
+    response.writeHead(200, {
+      "content-type": "text/plain; charset=utf-8",
+      "content-disposition": `attachment; filename="${name}"`,
+      "cache-control": "private, no-store",
+    });
+    response.end(text);
   }
 
   /** By the cookies alone, as a player or a download link asks, and in byte ranges. */
@@ -1091,9 +1197,7 @@ export class MockServer {
     const room = this.roomOfFile(recording!);
     const file = room?.files.get(`${recording}/${name}`);
     if (!room || !file) throw new Refusal("not_found");
-    const role = roleOf(login, room);
-    if (role === "guest" && member?.room !== room) throw new Refusal(login ? "forbidden" : "unauthorized");
-    if (!canSeeRecordings(role, room)) throw new Refusal("forbidden");
+    this.requireFiles(room, login, member);
     const { type, body } = file;
     const [, from, to] = /^bytes=(\d+)-(\d*)$/.exec(range ?? "") ?? [];
     const headers = { "content-type": type, "accept-ranges": "bytes", "cache-control": "private, no-store" };
@@ -1113,6 +1217,7 @@ export class MockServer {
       if (mode !== "video" || room.state.mode === "video") return;
       await this.publish(room, { ...room.state, mode: "video" });
     } else {
+      room.announced = { at: this.now(), services: this.texts.services };
       await this.publish(room, { status: "starting" });
       const started_at = Date.now();
       await this.publish(room, { status: "recording", mode, started_at, video_started_at: null, video_lost: false });
@@ -1124,13 +1229,22 @@ export class MockServer {
     }
   }
 
+  /** The services that everybody knew of who was there. Null if the client of one of them cannot show such a thing. */
+  private async toldServices({ id, members, announced }: Room): Promise<TextServices | null> {
+    const inside = new Set((await this.participants(id)).map(({ identity }) => identity));
+    const wereThere = members.filter(({ participant, seen_at }) => inside.has(participant) || seen_at >= announced!.at);
+    return wereThere.every(({ names_services }) => names_services) ? announced!.services : null;
+  }
+
   private async stopRecording(room: Room) {
     if (room.state.status !== "recording") return;
     const { mode, started_at, video_lost } = room.state;
+    const told = await this.toldServices(room);
+    room.announced = null;
     await this.publish(room, { status: "stopping" });
     const id = `rec-${randomUUID()}`;
     // Listed with its audio first, like a recording whose video is still being written.
-    const recording: RecordingSummary = {
+    const recording: Recorded = {
       id,
       video: mode === "video" ? "finishing" : video_lost ? "lost" : "none",
       started_at,
@@ -1150,6 +1264,7 @@ export class MockServer {
     add("mixed.wav", "audio/wav", wav(), { type: "mixed_audio" });
     addManifest([]);
     room.recordings.push(recording);
+    this.texts.add(id, [{ participant_id: "p", display_name: "司会" }], told);
 
     const finish = async () => {
       if (mode === "video") {

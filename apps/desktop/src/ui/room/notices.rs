@@ -7,7 +7,7 @@ use gpui_kit::{
     px,
 };
 
-use super::RoomView;
+use super::{RoomView, is_recorded};
 use crate::call::{CallState, Camera, Command, MediaFailure, Microphone};
 use crate::ui::button::{Button, Skin};
 use crate::ui::icon::{self, Icon};
@@ -17,13 +17,14 @@ use crate::ui::space::Space;
 use crate::ui::theme::{self, Type, Typed as _};
 use crate::ui::words::RECORDINGS;
 use crate::ui::words::room::{devices, requests};
+use crate::ui::words::transcript::told_sentence;
 
 const RECONNECTING: &str = "接続が不安定です。再接続しています。";
 const CLOSE: &str = "閉じる";
 const AGAIN: &str = "もう一度試す";
 
 /// The ids of all the buttons that a notice can have.
-pub(super) const BUTTONS: [&str; 9] = [
+pub(super) const BUTTONS: [&str; 10] = [
     "close-connection",
     "close-microphone",
     "try-microphone",
@@ -33,6 +34,7 @@ pub(super) const BUTTONS: [&str; 9] = [
     "show-requests",
     "close-requests",
     "close-request",
+    "close-told",
 ];
 
 /// Which notices somebody has closed. Each comes back when it has something new to say.
@@ -240,7 +242,33 @@ impl RoomView {
                 is_urgent: false,
             });
         }
+        if let Some(text) = self.untold() {
+            let close = Action::new("close-told", CLOSE, |room, _, cx| {
+                room.told = room.untold();
+                cx.notify();
+            });
+            notices.push(Notice {
+                id: "told-notice",
+                text,
+                tone: Tone::Calm,
+                role: Role::Status,
+                buttons: vec![close],
+                about: None,
+                is_urgent: false,
+            });
+        }
         notices
+    }
+
+    /// Where audio and words may go while the call is recorded, unless they have closed this already. Everybody who is
+    /// recorded has to know it, whatever their role is, also whoever comes in later: the same stood on the page before, but
+    /// in a small window nobody has to pass it there.
+    fn untold(&self) -> Option<SharedString> {
+        if !is_recorded(&self.state) {
+            return None;
+        }
+        let sentence = SharedString::from(told_sentence(self.state.text_services.as_ref())?);
+        (self.told.as_ref() != Some(&sentence)).then_some(sentence)
     }
 
     /// Keeps in mind which notice has the keyboard, because nobody can ask it once it is gone.

@@ -18,16 +18,17 @@ import {
 
 const { people } = samples;
 
-type Changes = Partial<Pick<Parameters<typeof MeetingView>[0], "created" | "newLink" | "problem">> &
+type Changes = Partial<Pick<Parameters<typeof MeetingView>[0], "texts" | "created" | "newLink" | "problem">> &
   Partial<Meeting> & { control?: MeetingControl };
 
-const page = ({ created = false, newLink = null, problem = null, ...changes }: Changes = {}) => {
+const page = ({ texts = false, created = false, newLink = null, problem = null, ...changes }: Changes = {}) => {
   const shown = meeting(changes);
   return (
     <MeetingView
       account={account(shown.role === "host" ? {} : { name: people.B })}
       meeting={shown}
       control={changes.control ?? control()}
+      texts={texts}
       actions={actions}
       created={created}
       newLink={newLink}
@@ -60,7 +61,7 @@ export const views: GalleryViews = {
   meeting: { node: page(), addition: true },
   "meeting-narrow": { node: page({ control: crowd, title: longTitle }), addition: true },
   "meeting-created": { node: page({ created: true, last_used_at: now, created_at: now }), addition: true },
-  "meeting-many": { node: page({ control: crowd, recording_access: "everyone" }), addition: true },
+  "meeting-many": { node: page({ control: crowd, recording_access: "everyone", texts: true }), addition: true },
   "meeting-moved": { node: page({ control: moved }), addition: true },
   "meeting-co-host": { node: page({ role: "co_host", host: person(people.A), control: seenByCoHost }), addition: true },
   "meeting-replaced": { node: page({ control: replaced }), addition: true },

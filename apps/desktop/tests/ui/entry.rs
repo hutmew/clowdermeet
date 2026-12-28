@@ -1,6 +1,7 @@
 //! The way into a call and out of it: the link, the page before joining, asking to come in, coming back, and the page
 //! after the call.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use clowdermeet_desktop::api::Failure;
@@ -13,7 +14,7 @@ use clowdermeet_desktop::permission::Permission;
 use clowdermeet_desktop::ui::{Prefill, words};
 use clowdermeet_protocol::{
     EntryAnswer, ErrorCode, GuestEntry, RecordingAccess, RecordingMode, RecordingState,
-    RequestToken, Role,
+    RequestToken, Role, TextService, TextServices,
 };
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -21,6 +22,7 @@ use gpui_kit::{
 };
 
 use super::support::devices::device;
+use super::support::fake::transcripts::{service, services};
 use super::support::fake::{FakeServer, Question, access, link};
 use super::support::mac::Mac;
 use super::*;
@@ -174,6 +176,114 @@ fn a_recording_that_starts_before_joining_is_announced(cx: &mut TestAppContext) 
     server.set_recording(recording(RecordingMode::Audio, None));
     cx.executor().advance_clock(Duration::from_secs(5));
     assert!(is_shown(cx, window, "recording-warning"));
+}
+
+const MAY_GO: &str = "録画した音声、発言の文章、参加者の名前、ミーティングの名前は、発言録と要約を作るために、\
+                      外部のサービス（ElevenLabs、Anthropic）へ送られることがあります。";
+
+/// The most important rule about the services: nobody comes into a recording without reading where it may go.
+#[gpui_kit::test]
+fn whoever_joins_a_recording_reads_where_it_may_go(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    server.set_text_services(Some(services()));
+    let (window, _prejoin) = open_prejoin(cx, &server);
+    let warning = |cx: &mut TestAppContext| label(cx, window, "recording-warning");
+    // As long as nothing is recorded, nothing goes anywhere.
+    assert_eq!(warning(cx), None);
+    server.set_recording(recording(RecordingMode::Audio, None));
+    wait(cx, 5);
+    let recorded = Failure::Recorded.to_string();
+    assert_eq!(warning(cx), Some(format!("{recorded}{MAY_GO}")));
+
+    let whisper = TextService {
+        name: "Whisper".into(),
+        outside: false,
+    };
+    let inside = TextServices {
+        speech: whisper,
+        summary: None,
+    };
+    for services in [Some(inside), None] {
+        server.set_text_services(services);
+        wait(cx, 5);
+        assert_eq!(warning(cx).as_ref(), Some(&recorded));
+    }
+}
+
+/// 参加者E looks at the page before joining.
+fn open_with_name(cx: &mut TestAppContext, server: &Rc<FakeServer>) -> AnyWindowHandle {
+    let prefill = Prefill {
+        name: Some("参加者E".into()),
+        ..with_link()
+    };
+    open_app(cx, server, &Mac::new(cx), prefill)
+}
+
+/// The same stood on the page before, but in a small window nobody has to pass it there.
+#[gpui_kit::test]
+fn whoever_joins_a_recorded_call_reads_once_more_where_it_may_go(cx: &mut TestAppContext) {
+    let reads_and_closes = |cx: &mut TestAppContext, window| {
+        assert!(is_shown(cx, window, "leave"));
+        assert_eq!(label(cx, window, "told-notice").as_deref(), Some(MAY_GO));
+        click(cx, window, "close-told");
+        assert!(!is_shown(cx, window, "told-notice"));
+    };
+    let open = |cx: &mut TestAppContext, begins_before: bool| {
+        let server = FakeServer::new(Role::Guest);
+        server.set_text_services(Some(services()));
+        if begins_before {
+            server.set_recording(recording(RecordingMode::Audio, None));
+        }
+        let window = open_with_name(cx, &server);
+        assert_eq!(is_shown(cx, window, "recording-warning"), begins_before);
+        (window, server)
+    };
+    let (window, server) = open(cx, true);
+    click(cx, window, "join");
+    reads_and_closes(cx, window);
+    // They have read of these services only.
+    server.set_text_services(Some(TextServices {
+        speech: service("Microsoft Azure"),
+        summary: None,
+    }));
+    assert!(is_shown(cx, window, "told-notice"));
+
+    // The page says it after the first press, which did not lead into the call.
+    let (window, server) = open(cx, false);
+    server.set_recording(recording(RecordingMode::Audio, None));
+    click(cx, window, "join");
+    let warning = label(cx, window, "recording-warning").unwrap();
+    assert!(warning.ends_with(MAY_GO), "{warning}");
+    click(cx, window, "join");
+    reads_and_closes(cx, window);
+
+    // The page had nothing to say.
+    let (window, server) = open(cx, false);
+    click(cx, window, "join");
+    assert!(is_shown(cx, window, "leave"));
+    assert!(!is_shown(cx, window, "told-notice"));
+    server.set_recording(recording(RecordingMode::Audio, None));
+    reads_and_closes(cx, window);
+}
+
+/// Also whoever is brought in without pressing anything, and whoever comes back by themselves after closing it.
+#[gpui_kit::test]
+fn whoever_comes_into_a_recorded_call_by_themselves_reads_it_too(cx: &mut TestAppContext) {
+    let server = FakeServer::new(Role::Guest);
+    server.set_text_services(Some(services()));
+    server.set_recording(recording(RecordingMode::Audio, None));
+    let (window, _mac) = open_room(cx, &server);
+    assert!(is_shown(cx, window, "told-notice"));
+
+    let window = open_with_name(cx, &server);
+    click(cx, window, "join");
+    assert!(is_shown(cx, window, "leave"));
+    click(cx, window, "close-told");
+    assert!(!is_shown(cx, window, "told-notice"));
+    loses_the_connection(cx, &server);
+    wait(cx, 3);
+    assert!(is_shown(cx, window, "leave"));
+    assert!(is_shown(cx, window, "told-notice"));
 }
 
 #[gpui_kit::test]
@@ -660,6 +770,7 @@ fn whoever_asks_comes_in_once_the_host_says_so(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn whoever_is_let_in_during_a_recording_decides_once_more(cx: &mut TestAppContext) {
     let server = FakeServer::new(Role::Guest);
+    server.set_text_services(Some(services()));
     let window = open_for_asking(cx, &server);
     assert!(!is_shown(cx, window, "recording-warning"));
     click(cx, window, "ask");
@@ -672,10 +783,13 @@ fn whoever_is_let_in_during_a_recording_decides_once_more(cx: &mut TestAppContex
         label(cx, window, "entry-state").as_deref(),
         Some(words::entry::LET_IN)
     );
-    assert!(is_shown(cx, window, "recording-warning"));
+    let warning = label(cx, window, "recording-warning").unwrap();
+    assert!(warning.ends_with(MAY_GO), "{warning}");
     assert_eq!(server.times(Question::Call), 0);
     click(cx, window, "join");
     assert!(is_shown(cx, window, "leave"));
+    // Here once more, as for everybody who comes into a recording.
+    assert!(is_shown(cx, window, "told-notice"));
     assert_eq!(server.joined_with.borrow().len(), 1);
 }
 

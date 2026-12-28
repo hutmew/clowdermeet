@@ -1,9 +1,9 @@
 // Against crates/server, which also serves the page, with its real recorder and Egress instead of the mock:
 // scripts/with-stack.sh --server pnpm --filter @clowdermeet/web e2e
 import { stat } from "node:fs/promises";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { codeIn } from "../../../e2e/lib/mail.ts";
-import type { AppLoginResponse, RecordingManifest } from "../src/generated/protocol";
+import type { AppLoginResponse, MeetingList, RecordingList, RecordingManifest } from "../src/generated/protocol";
 import { waitLikeTheApp } from "./app";
 import {
   answerRequest,
@@ -145,7 +145,7 @@ test("real server: record, come back after a reload, share, play, seek and save"
 });
 
 const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
-const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
+const button = (place: Page | Locator, name: string) => place.getByRole("button", { name, exact: true });
 const radio = (page: Page, name: string) => page.getByRole("radio", { name, exact: true });
 const alert = (page: Page) => page.getByRole("alert");
 
@@ -163,9 +163,11 @@ async function expectPlayingSound(page: Page) {
 }
 
 async function setPassword(page: Page, link: string, password: string) {
-  await page.goto(link);
+  // Where this page is open already, the browser changes only the address. The page then loads itself anew, and until
+  // that has happened the one from before is still there.
+  await Promise.all([page.waitForEvent("load"), page.goto(link)]);
   await expect(heading(page, "パスワードの設定")).toBeVisible();
-  expect(new URL(page.url()).hash).toBe("");
+  expect(await page.evaluate(() => window.location.hash)).toBe("");
   await page.getByLabel("新しいパスワード", { exact: true }).fill(password);
   await button(page, "設定してログイン").click();
 }
@@ -408,6 +410,78 @@ test("real server: ask and be let in, log in during the call, record, and take s
   await expect(partner.getByRole("button", { name: "ミーティングの設定" })).toHaveCount(0);
 
   for (const page of [host, elsewhere, guest, partner]) await page.context().close();
+});
+
+/**
+ * A microphone with one tone that never stops. By it the pretend service of e2e/lib/services.ts knows who speaks, and it
+ * takes the beeps of the browser's own false one for nobody.
+ */
+const speak = (page: Page, hertz: number) =>
+  page.addInitScript((frequency) => {
+    const open = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (wish) => {
+      if (!wish?.audio) return open(wish);
+      const context = new AudioContext();
+      const voice = new OscillatorNode(context, { frequency });
+      const sound = context.createMediaStreamDestination();
+      voice.connect(new GainNode(context, { gain: 0.3 })).connect(sound);
+      voice.start();
+      return sound.stream;
+    };
+  }, hertz);
+
+test("real server: what was said in a recording is written down and summed up, corrected and deleted", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const [{ page: host }] = await realPeople(browser, ["参加者A"]);
+  const guest = await newPage(browser);
+  await Promise.all([speak(host, 660), speak(guest, 1000)]);
+  const link = await createMeeting(host, { title: "発言録の確認" });
+  await join(host, link, "司会");
+  await join(guest, link, "参加者E");
+  await expectPlayingSound(host);
+  await chooseRecording(host, "音声のみ");
+  for (const page of [host, guest]) {
+    await expect(page.getByTestId("told-notice")).toContainText("外部のサービス（ElevenLabs、Anthropic）へ送られることがあります。");
+  }
+  await host.waitForTimeout(6000);
+  await chooseRecording(host, "録画を停止");
+  await expect(guest.getByTestId("recording-notice")).toHaveText("", { timeout: 60_000 });
+
+  await openRecords(host);
+  const list = host.getByRole("region", { name: "録画一覧" });
+  const state = list.locator(".state");
+  await expect(state).toHaveText("まだ作っていません");
+  await button(list, "発言録を作る").click();
+  await button(host.getByRole("dialog", { name: "発言録を作る" }), "作る").click();
+  await expect(state).toHaveText(/^要約と\d+件の発言$/, { timeout: 30_000 });
+  await button(list, "発言録を開く").click();
+  const lines = host.locator("[data-line]");
+  await expect(lines.filter({ hasText: "司会" }).first()).toContainText("いち、に、さん、し、");
+  await expect(lines.filter({ hasText: "参加者E" }).first()).toContainText("one, two, three, four, ");
+  await expect(host.locator(".summary")).toContainText(`2人が${await lines.count()}行を話しました。`);
+
+  // The guest has neither the button nor the right.
+  const { meetings } = (await (await host.request.get("/api/rooms")).json()) as MeetingList;
+  const room = meetings[0]!.room_id;
+  const { recordings } = (await (await host.request.get(`/api/rooms/${room}/recordings`)).json()) as RecordingList;
+  const file = `/api/recordings/${recordings[0]!.id}/transcript.txt?utc_offset=540`;
+  await expect(listButton(guest)).toHaveCount(0);
+  expect((await guest.request.get(file)).status()).toBe(403);
+  expect(await (await host.request.get(file)).text()).toContain("いち、に、さん、し、");
+
+  const first = lines.first();
+  await first.hover();
+  await button(first, "この発言を直す").click();
+  await first.getByRole("textbox").fill("ここは直しました。");
+  await button(first, "変更する").click();
+  await expect(first).toContainText("ここは直しました。 修正済み");
+
+  await button(host.locator(".transcript"), "その他の操作").click();
+  await host.getByRole("menuitem", { name: "発言録と要約を削除" }).click();
+  await button(host.getByRole("dialog"), "削除する").click();
+  await expect(host.getByText("発言録を削除しました。")).toBeVisible();
+  await expect(state).toHaveText("まだ作っていません");
+  for (const page of [host, guest]) await page.context().close();
 });
 
 test("real server: the desktop app gets a login through the browser", async ({ browser }) => {

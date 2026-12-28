@@ -24,7 +24,7 @@ type Props = {
 
 /** The side panel: at its head either tabs or a title, and below them what was chosen. */
 export function Panel({ ref, room, panel, opener }: Props) {
-  const { others, look, ai, access, guestLink, requests, settings, records } = room;
+  const { others, look, ai, access, guestLink, requests, settings, records, reading } = room;
   const scroller = useRef<HTMLDivElement>(null);
   // An answer stands above the lines.
   const follows = panel === "log" && !ai?.answer;
@@ -32,7 +32,7 @@ export function Panel({ ref, room, panel, opener }: Props) {
   useLayoutEffect(() => {
     const { current } = scroller;
     if (current) current.scrollTop = follows ? current.scrollHeight : 0;
-  }, [panel, ai?.answer?.text, follows && ai?.transcript]);
+  }, [panel, reading, ai?.answer?.text, follows && ai?.transcript]);
   useLostFocus(ref, () => opener.current?.focus());
   const isWritten = panel === "notes" || panel === "log";
   return (
@@ -51,7 +51,7 @@ export function Panel({ ref, room, panel, opener }: Props) {
       </div>
       {isWritten && ai && <Ask onSend={ai.actions.question} />}
       {panel === "people" && guestLink && <GuestLinkButton {...guestLink} onSettings={settings?.onOpen} />}
-      {panel === "records" && access && <AccessSetting {...access} />}
+      {panel === "records" && !reading && access && <AccessSetting {...access} />}
     </aside>
   );
 }

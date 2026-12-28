@@ -2,12 +2,14 @@
 //! meetings of that account and one link, and it follows the rules of the real one: whoever is not logged in is a
 //! guest, guest entry decides how guests come in, and the role decides the rest. `rules` holds both to them.
 //!
-//! `registering` is the part of it with which people prove their address.
+//! `registering` is the part of it with which people prove their address, and `transcripts` the one that has what was
+//! said in the recordings.
 //!
 //! What it knows is in public fields, which a test changes at any time. `fails` and `never_answers` bring trouble to
 //! one question, and the lists at the end say what has been asked.
 
 pub mod registering;
+pub mod transcripts;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -20,6 +22,7 @@ use clowdermeet_desktop::api::{Failure, Piece, ServerClock};
 use clowdermeet_desktop::backend::{
     AccountChange, Backend, By, Entry, FileOf, FileStream, Joined, LoginAttempt, LostCall,
     MeetingChange, NewLogin, NotJoined, RecordingRequest, RecordingsOf, Reply, RoomAccess,
+    TextFile, TextsOf,
 };
 use clowdermeet_desktop::call::{
     Call, CallControl, CallState, Camera, Choices, Command, Connection, DeviceChoice, EndReason,
@@ -27,15 +30,16 @@ use clowdermeet_desktop::call::{
 };
 use clowdermeet_desktop::playback::SoundSink;
 use clowdermeet_protocol::{
-    Account, AccountId, AppLoginResponse, CreateRoomRequest, DeviceMark, EntryAnswer,
-    EntryDecision, EntryRequest, EntryRequestId, ErrorCode, GuestEntry, InviteInfo, InviteToken,
-    InvitedId, InvitedPerson, KnownPerson, LinkReplaced, LoginEntry, LoginId, LoginKind,
-    LoginOptions, LoginToken, MAX_INVITED, MailCode, ManagedAccount, Meeting, MeetingControl,
-    MeetingList, ParticipantId, Password, Person, ProofStarted, ProofToken, RecordedVideo,
-    RecordingAccess, RecordingFile, RecordingFileKind, RecordingId, RecordingList, RecordingState,
-    RecordingSummary, RegisteringChange, RegisteringSettings, RegistrationLinkCreated,
-    RegistrationLinkEntry, RegistrationLinkId, RegistrationLinkToken, RemovalRequest, RequestToken,
-    Role, RoomId, SessionToken, UnixMillis, WhoMayRegister,
+    Account, AccountId, AppLoginResponse, Corrected, CorrectionRequest, CreateRoomRequest,
+    DeviceMark, EntryAnswer, EntryDecision, EntryRequest, EntryRequestId, ErrorCode, GuestEntry,
+    InviteInfo, InviteToken, InvitedId, InvitedPerson, KnownPerson, LinkReplaced, LoginEntry,
+    LoginId, LoginKind, LoginOptions, LoginToken, MAX_INVITED, MailCode, MakeTranscriptRequest,
+    ManagedAccount, Meeting, MeetingControl, MeetingList, ParticipantId, Password, Person,
+    ProofStarted, ProofToken, RecordedVideo, RecordingAccess, RecordingFile, RecordingFileKind,
+    RecordingId, RecordingList, RecordingState, RecordingSummary, RecordingTexts,
+    RegisteringChange, RegisteringSettings, RegistrationLinkCreated, RegistrationLinkEntry,
+    RegistrationLinkId, RegistrationLinkToken, RemovalRequest, RequestToken, Role, RoomId,
+    SessionToken, TextOrder, TextServices, Transcript, UnixMillis, WhoMayRegister,
 };
 use futures_util::future::LocalBoxFuture;
 use reqwest::Url;
@@ -43,6 +47,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use registering::Mail;
+use transcripts::Texts;
 
 /// Five minutes ahead of this Mac.
 pub const SERVER_CLOCK: ServerClock = ServerClock { ahead_ms: 300_000 };
@@ -120,6 +125,13 @@ pub struct FakeServer {
     pub stands_still_after: Cell<Option<u64>>,
     pub standing_still: RefCell<Vec<mpsc::Sender<Piece>>>,
 
+    text_services: RefCell<Option<TextServices>>,
+    /// What there is of the recordings, by their ids. In `recordings` it counts for nothing. `change_texts` and what
+    /// stands beside it change it.
+    texts: RefCell<HashMap<RecordingId, Texts>>,
+    /// The names and special words that the meeting has kept.
+    pub terms: RefCell<Vec<String>>,
+
     browser: watch::Sender<Option<Result<(), Failure>>>,
     /// How many logins there have been.
     login_count: Cell<usize>,
@@ -149,6 +161,13 @@ pub struct FakeServer {
     pub mark: RefCell<Option<DeviceMark>>,
     pub changed_accounts: RefCell<Vec<(AccountId, AccountChange)>>,
     pub asked_for: RefCell<Vec<(FileOf, Range<u64>)>>,
+    /// Every order from the dialog, also those that were refused.
+    pub ordered: RefCell<Vec<MakeTranscriptRequest>>,
+    /// The services that were shown at each `retry_transcript` and `make_summary`.
+    pub shown: RefCell<Vec<TextServices>>,
+    pub corrected: RefCell<Vec<CorrectionRequest>>,
+    /// The offset from UTC of each `transcript_file`.
+    pub offsets: RefCell<Vec<i32>>,
     pub said_goodbye: Rc<Cell<bool>>,
 }
 
@@ -201,6 +220,16 @@ pub enum Question {
     Record,
     Recordings,
     File,
+    Transcript,
+    MakeTranscript,
+    RetryTranscript,
+    StopTranscript,
+    DeleteTranscript,
+    CorrectLines,
+    MakeSummary,
+    StopSummary,
+    DeleteSummary,
+    TranscriptFile,
 }
 
 type Answer = LocalBoxFuture<'static, Result<Joined, NotJoined>>;
@@ -270,6 +299,7 @@ impl FakeServer {
                 recording: Some(RecordingState::Idle),
                 guest_entry: GuestEntry::Open,
                 recording_access: RecordingAccess::Hosts,
+                text_services: None,
                 camera: Camera::Off,
                 sharing: false,
                 signal: 4,
@@ -285,6 +315,9 @@ impl FakeServer {
             breaks_off_after: Default::default(),
             stands_still_after: Default::default(),
             standing_still: Default::default(),
+            text_services: Default::default(),
+            texts: Default::default(),
+            terms: Default::default(),
             browser: watch::Sender::new(None),
             login_count: Default::default(),
             new_logins: Default::default(),
@@ -306,6 +339,10 @@ impl FakeServer {
             mark: Default::default(),
             changed_accounts: Default::default(),
             asked_for: Default::default(),
+            ordered: Default::default(),
+            shown: Default::default(),
+            corrected: Default::default(),
+            offsets: Default::default(),
             said_goodbye: Default::default(),
         });
         server.set_role(role);
@@ -578,26 +615,35 @@ impl FakeServer {
         answer()
     }
 
-    /// For the recordings of a meeting. The role comes with the login, or with the session.
+    /// What decides about the recordings of a meeting. The role comes with the login, or with the session.
+    fn right_to_recordings(
+        &self,
+        room_id: &RoomId,
+        session: Option<&SessionToken>,
+    ) -> Result<(Role, RecordingAccess), Failure> {
+        let is_logged_in = self.is_logged_in.get();
+        let is_inside = session == Some(&access().session) && !self.was_taken_out.get();
+        match self.find_meeting(room_id) {
+            Ok(meeting) if is_logged_in => Ok((meeting.role, meeting.recording_access)),
+            _ if is_inside && *room_id == room() => {
+                Ok((self.own_role(), self.call.borrow().recording_access))
+            }
+            _ if !is_logged_in && !is_inside => Err(Failure::Refused(ErrorCode::Unauthorized)),
+            _ => Err(Failure::Refused(ErrorCode::Forbidden)),
+        }
+    }
+
+    /// For seeing them.
     fn for_recordings<T>(
         &self,
         room_id: &RoomId,
         session: Option<&SessionToken>,
-        answer: impl FnOnce() -> Result<T, Failure>,
+        answer: impl FnOnce(Role) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        let is_logged_in = self.is_logged_in.get();
-        let is_inside = session == Some(&access().session) && !self.was_taken_out.get();
-        let right = match self.find_meeting(room_id) {
-            Ok(meeting) if is_logged_in => Some((meeting.role, meeting.recording_access)),
-            _ if is_inside && *room_id == room() => {
-                Some((self.own_role(), self.call.borrow().recording_access))
-            }
-            _ => None,
-        };
-        match right {
-            Some((role, access)) if role.can_see_recordings(access) => answer(),
-            None if !is_logged_in && !is_inside => Err(Failure::Refused(ErrorCode::Unauthorized)),
-            _ => Err(Failure::Refused(ErrorCode::Forbidden)),
+        let (role, access) = self.right_to_recordings(room_id, session)?;
+        match role.can_see_recordings(access) {
+            true => answer(role),
+            false => Err(Failure::Refused(ErrorCode::Forbidden)),
         }
     }
 
@@ -1325,6 +1371,7 @@ impl Backend for FakeServer {
                     entry,
                     recording_active: (entry == GuestEntry::Open).then(|| self.is_recording()),
                     logged_in_as: self.logged_in_as(),
+                    text_services: self.text_services.borrow().clone(),
                 })
             })
         })
@@ -1459,11 +1506,12 @@ impl Backend for FakeServer {
 
     fn recordings(&self, of: RecordingsOf) -> Reply<RecordingList> {
         self.reply(Question::Recordings, || {
-            self.for_recordings(&of.room, of.session.as_ref(), || {
-                let is_known = of.room == room();
-                let recordings = is_known.then(|| self.recordings.borrow().clone());
+            self.for_recordings(&of.room, of.session.as_ref(), |role| {
+                let recordings = self.recordings.borrow();
+                let known = recordings.iter().filter(|_| of.room == room());
                 Ok(RecordingList {
-                    recordings: recordings.unwrap_or_default(),
+                    recordings: known.map(|one| self.with_texts(one, role)).collect(),
+                    text_services: self.text_services.borrow().clone(),
                 })
             })
         })
@@ -1476,7 +1524,7 @@ impl Backend for FakeServer {
             let recordings = self.recordings.borrow();
             let recording = recordings.iter().find(|one| one.id == of.recording);
             let recording = recording.ok_or_else(missing)?;
-            self.for_recordings(&room(), of.session.as_ref(), || {
+            self.for_recordings(&room(), of.session.as_ref(), |_| {
                 let mut files = recording.files.iter();
                 let file = files.find(|file| file.name == of.name);
                 let file = file.ok_or_else(missing)?;
@@ -1505,6 +1553,66 @@ impl Backend for FakeServer {
                 Ok(stream)
             })
         })
+    }
+
+    fn transcript(&self, of: TextsOf) -> Reply<Transcript> {
+        self.reply(Question::Transcript, || self.read_transcript(&of))
+    }
+
+    fn make_transcript(&self, of: TextsOf, order: MakeTranscriptRequest) -> Reply<RecordingTexts> {
+        self.ordered.borrow_mut().push(order.clone());
+        self.reply(Question::MakeTranscript, || {
+            self.order_transcript(&of, order)
+        })
+    }
+
+    fn retry_transcript(&self, of: TextsOf, order: TextOrder) -> Reply<RecordingTexts> {
+        self.shown.borrow_mut().push(order.shown.clone());
+        self.reply(Question::RetryTranscript, || self.order_again(&of, order))
+    }
+
+    fn stop_transcript(&self, of: TextsOf) -> Reply<()> {
+        self.reply(Question::StopTranscript, || {
+            self.end_texts(&of, |texts| texts.order = None)
+        })
+    }
+
+    fn delete_transcript(&self, of: TextsOf) -> Reply<()> {
+        self.reply(Question::DeleteTranscript, || {
+            self.end_texts(&of, |texts| {
+                (texts.written, texts.order) = (None, None);
+                (texts.summary, texts.summary_order) = (None, None);
+            })
+        })
+    }
+
+    fn correct_lines(&self, of: TextsOf, corrections: CorrectionRequest) -> Reply<Corrected> {
+        self.corrected.borrow_mut().push(corrections.clone());
+        self.reply(Question::CorrectLines, || self.correct(&of, &corrections))
+    }
+
+    fn make_summary(&self, of: TextsOf, order: TextOrder) -> Reply<RecordingTexts> {
+        self.shown.borrow_mut().push(order.shown.clone());
+        self.reply(Question::MakeSummary, || self.order_summary(&of, order))
+    }
+
+    fn stop_summary(&self, of: TextsOf) -> Reply<()> {
+        self.reply(Question::StopSummary, || {
+            self.end_texts(&of, |texts| texts.summary_order = None)
+        })
+    }
+
+    fn delete_summary(&self, of: TextsOf) -> Reply<()> {
+        self.reply(Question::DeleteSummary, || {
+            self.end_texts(&of, |texts| {
+                (texts.summary, texts.summary_order) = (None, None);
+            })
+        })
+    }
+
+    fn transcript_file(&self, of: TextsOf, utc_offset: i32) -> Reply<TextFile> {
+        self.offsets.borrow_mut().push(utc_offset);
+        self.reply(Question::TranscriptFile, || self.text_file(&of, utc_offset))
     }
 
     fn leave(&self) -> LocalBoxFuture<'static, ()> {
@@ -1611,6 +1719,7 @@ pub fn recorded(id: &str, started_at: UnixMillis) -> RecordingSummary {
             file("b.wav", 12_000_000, of("b")),
             file("manifest.json", 2_000, RecordingFileKind::Manifest),
         ],
+        texts: RecordingTexts::default(),
     }
 }
 

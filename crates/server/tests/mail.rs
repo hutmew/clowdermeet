@@ -8,7 +8,7 @@ mod support;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -24,11 +24,9 @@ use futures_util::future::{BoxFuture, join_all};
 use reqwest::Method;
 use serde_json::json;
 use support::certificates::{secure_receiver, starttls_receiver};
-use support::database::new_database;
 use support::fakes::{Caller, server_with};
 use support::mail::{Login, Manner, Receiver};
-use support::program::program_in;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use support::program::{program_in, starts_and_says};
 use tokio::sync::Semaphore;
 
 const ORIGIN: &str = "https://meet.example.com";
@@ -1115,47 +1113,6 @@ async fn the_program_starts_without_its_mail_server() {
     ];
     starts_and_says(&nowhere, "the mail server does not work").await;
     starts_and_says(&[], "this server sends no mail").await;
-}
-
-async fn starts_and_says(variables: &[(&str, &str)], expected: &'static str) {
-    let folder = tempfile::tempdir().unwrap();
-    let mut program = program_in(folder.path());
-    program
-        .env_clear()
-        .env("DATABASE_URL", new_database().await)
-        .env("SERVER_ADDR", "127.0.0.1:0")
-        .env("RECORDINGS_DIR", "recordings")
-        .env("WEB_DIR", "web")
-        .env("WEB_ORIGIN", "http://localhost:5183")
-        .env("LIVEKIT_URL", "ws://127.0.0.1:1")
-        .env("LIVEKIT_API_KEY", "key")
-        .env("LIVEKIT_API_SECRET", "secret")
-        .env("EGRESS_RECORDINGS_DIR", "/recordings")
-        .env("EGRESS_PAGE_URL", "http://127.0.0.1:1/egress/")
-        .envs(variables.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut running = program.spawn().unwrap();
-    let line = |lines: BufReader<_>, wanted: &'static str| async move {
-        let mut lines = lines.lines();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains(wanted) {
-                return;
-            }
-        }
-        panic!("it never says: {wanted}");
-    };
-    let out: BufReader<Box<dyn tokio::io::AsyncRead + Unpin>> =
-        BufReader::new(Box::new(running.stdout.take().unwrap()));
-    let log: BufReader<Box<dyn tokio::io::AsyncRead + Unpin>> =
-        BufReader::new(Box::new(running.stderr.take().unwrap()));
-    let both = async {
-        line(out, "listening on http://").await;
-        line(log, expected).await;
-    };
-    let both = tokio::time::timeout(Duration::from_secs(20), both).await;
-    both.expect("it takes too long");
-    running.kill().await.unwrap();
 }
 
 const OWNER: &str = "owner@example.com";

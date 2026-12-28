@@ -390,6 +390,8 @@
 
 .field input,
 .field select,
+.field textarea,
+.field.wrapping::after,
 .input {
   width: 100%;
   min-width: 0;
@@ -410,6 +412,7 @@
 
 .field input:focus,
 .field select:focus,
+.field textarea:focus,
 .input:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--soft);
@@ -421,6 +424,36 @@
 
 .field option {
   background: var(--paper);
+}
+
+/* Several lines */
+.field textarea {
+  display: block;
+  min-height: 46px;
+  line-height: 1.7;
+  resize: vertical;
+}
+
+/* One line that wraps. What stands in it stands behind it once more, unseen, and gives the field its height. */
+.field.wrapping {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.field.wrapping textarea,
+.field.wrapping::after {
+  grid-area: 1 / 1;
+  overflow: hidden;
+  resize: none;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* The space keeps an empty one as high as a line. */
+.field.wrapping::after {
+  content: attr(data-value) " ";
+  box-sizing: border-box;
+  line-height: 1.7;
+  visibility: hidden;
 }
 
 .picker {
@@ -545,6 +578,8 @@
 
   .field input,
   .field select,
+  .field textarea,
+  .field.wrapping::after,
   .input {
     font-size: 16px;
   }

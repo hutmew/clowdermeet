@@ -1,7 +1,11 @@
-use clowdermeet_protocol::{RecordingId, RecordingSummary, RoomId, UnixMillis};
+use clowdermeet_protocol::{RecordingFileKind, RecordingId, RecordingSummary, RoomId, UnixMillis};
+use sqlx::postgres::PgRow;
 use sqlx::types::Json;
+use sqlx::{PgConnection, Row};
 
-use super::{Store, from_text, to_text};
+use super::texts::{TextView, texts, texts_columns, texts_tables};
+use super::{Store, to_text, word};
+use crate::transcripts::{Service, Today};
 
 /// A recording that has been stopped.
 #[derive(Clone, Debug)]
@@ -10,29 +14,47 @@ pub struct Recorded {
     pub summary: RecordingSummary,
 }
 
-type Row = (
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    bool,
-    Json<Vec<clowdermeet_protocol::RecordingFile>>,
-);
+/// The rows that `recorded` reads. The rest of the query follows.
+macro_rules! select_recorded {
+    ($rest:literal) => {
+        concat!(
+            "select room_id, recordings.id, video, started_at, ended_at, interrupted, files, ",
+            texts_columns!(),
+            " from recordings",
+            texts_tables!(),
+            $rest
+        )
+    };
+}
 
-fn recorded(row: Row) -> sqlx::Result<Recorded> {
-    let (room, id, video, started_at, ended_at, interrupted, Json(files)) = row;
+fn recorded(row: &PgRow, view: TextView) -> sqlx::Result<Recorded> {
+    let millis = |column| Ok::<_, sqlx::Error>(UnixMillis(row.try_get::<i64, _>(column)? as u64));
+    let Json(files) = row.try_get("files")?;
     Ok(Recorded {
-        room_id: RoomId(room),
+        room_id: RoomId(row.try_get("room_id")?),
         summary: RecordingSummary {
-            id: RecordingId(id),
-            video: from_text(video)?,
-            started_at: UnixMillis(started_at as u64),
-            ended_at: UnixMillis(ended_at as u64),
-            interrupted,
+            id: RecordingId(row.try_get("id")?),
+            video: word(row, "video")?,
+            started_at: millis("started_at")?,
+            ended_at: millis("ended_at")?,
+            interrupted: row.try_get("interrupted")?,
             files,
+            texts: texts(row, view)?,
         },
     })
+}
+
+/// None also if it is not over yet. For whoever is in a transaction already.
+pub(super) async fn recording_in(
+    connection: &mut PgConnection,
+    id: &RecordingId,
+    view: TextView,
+) -> sqlx::Result<Option<Recorded>> {
+    let row = sqlx::query(select_recorded!(
+        " where recordings.id = $1 and ended_at is not null"
+    ));
+    let row = row.bind(&id.0).fetch_optional(connection).await?;
+    row.map(|row| recorded(&row, view)).transpose()
 }
 
 /// A recording that was running or whose video was being finished when the server ended.
@@ -49,19 +71,26 @@ pub struct Unfinished {
 }
 
 impl Store {
-    /// Remembers a recording that has just begun, for a server that starts again after a crash.
+    /// Remembers a recording that has just begun, for a server that starts again after a crash. `told` are the
+    /// services that stand in the metadata of the room since the recording was announced there.
     pub async fn begin_recording(
         &self,
         room: &RoomId,
         id: &RecordingId,
         started_at: UnixMillis,
+        told: Today,
     ) -> sqlx::Result<()> {
-        sqlx::query("insert into recordings (id, room_id, started_at) values ($1, $2, $3)")
-            .bind(&id.0)
-            .bind(&room.0)
-            .bind(started_at.0 as i64)
-            .execute(&self.0)
-            .await?;
+        sqlx::query(
+            "insert into recordings (id, room_id, started_at, told_speech, told_summary)
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(&id.0)
+        .bind(&room.0)
+        .bind(started_at.0 as i64)
+        .bind(told.speech.and_then(Service::named))
+        .bind(told.summary.and_then(Service::named))
+        .execute(&self.0)
+        .await?;
         Ok(())
     }
 
@@ -123,12 +152,23 @@ impl Store {
         Ok(rows.into_iter().map(named).collect())
     }
 
-    /// Adds the recording to the list of its room. Called again when its video is there.
+    /// Adds the recording to the list of its room. Called again when its video is there. `summary.texts` is not looked
+    /// at.
+    ///
+    /// The first time is when it is over, and then it is written down whether everybody whose voice is in it was told
+    /// about the services. Later nobody could find that out, because `remove_expired` removes the participants.
     pub async fn save_recording(
         &self,
         room: &RoomId,
         summary: &RecordingSummary,
     ) -> sqlx::Result<()> {
+        let mut change = self.0.begin().await?;
+        let was_over: Option<bool> = sqlx::query_scalar(
+            "select ended_at is not null from recordings where id = $1 for update",
+        )
+        .bind(&summary.id.0)
+        .fetch_optional(&mut *change)
+        .await?;
         sqlx::query(
             "insert into recordings (id, room_id, video, started_at, ended_at, interrupted, files)
              values ($1, $2, $3, $4, $5, $6, $7)
@@ -145,33 +185,52 @@ impl Store {
         .bind(summary.ended_at.0 as i64)
         .bind(summary.interrupted)
         .bind(Json(&summary.files))
-        .execute(&self.0)
+        .execute(&mut *change)
         .await?;
-        Ok(())
+        if was_over != Some(true) {
+            let voices = summary.files.iter().filter_map(|file| match &file.kind {
+                RecordingFileKind::ParticipantAudio { participant_id, .. } => {
+                    Some(&*participant_id.0)
+                }
+                _ => None,
+            });
+            let voices: Vec<&str> = voices.collect();
+            // Also if nobody knows whose voices there are.
+            sqlx::query(
+                "update recordings set told_speech = null, told_summary = null
+                 where id = $1 and (cardinality($2::text[]) = 0 or exists (
+                     select from unnest($2::text[]) as voice (id)
+                     left join participants on participants.id = voice.id
+                     where not coalesce(names_services, false)))",
+            )
+            .bind(&summary.id.0)
+            .bind(voices)
+            .execute(&mut *change)
+            .await?;
+        }
+        change.commit().await
     }
 
-    pub async fn recording(&self, id: &RecordingId) -> sqlx::Result<Option<Recorded>> {
-        let row = sqlx::query_as(
-            "select room_id, id, video, started_at, ended_at, interrupted, files
-             from recordings where id = $1 and ended_at is not null",
-        )
-        .bind(&id.0)
-        .fetch_optional(&self.0)
-        .await?;
-        row.map(recorded).transpose()
+    /// None also if it is not over yet.
+    pub async fn recording(
+        &self,
+        id: &RecordingId,
+        view: TextView,
+    ) -> sqlx::Result<Option<Recorded>> {
+        recording_in(&mut *self.0.acquire().await?, id, view).await
     }
 
     /// Oldest first.
-    pub async fn recordings_of(&self, room: &RoomId) -> sqlx::Result<Vec<RecordingSummary>> {
-        let rows = sqlx::query_as(
-            "select room_id, id, video, started_at, ended_at, interrupted, files
-             from recordings where room_id = $1 and ended_at is not null order by started_at",
-        )
-        .bind(&room.0)
-        .fetch_all(&self.0)
-        .await?;
-        rows.into_iter()
-            .map(|row| Ok(recorded(row)?.summary))
-            .collect()
+    pub async fn recordings_of(
+        &self,
+        room: &RoomId,
+        view: TextView,
+    ) -> sqlx::Result<Vec<RecordingSummary>> {
+        let rows = sqlx::query(select_recorded!(
+            " where room_id = $1 and ended_at is not null order by started_at"
+        ));
+        let rows = rows.bind(&room.0).fetch_all(&self.0).await?;
+        let summary = |row: &PgRow| Ok(recorded(row, view)?.summary);
+        rows.iter().map(summary).collect()
     }
 }

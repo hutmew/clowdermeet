@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { RecordingState } from "../../generated/protocol";
+import { toldSentence } from "../../logic/transcript";
 import { roomNotices } from "./roomNotices";
 
 const nothing = () => {};
@@ -21,6 +22,18 @@ const quiet: Parameters<typeof roomNotices>[0] = {
 };
 const labels = (known: Partial<typeof quiet>) =>
   roomNotices({ ...quiet, ...known })[0]!.actions?.map(({ label }) => label);
+const recorded: Extract<RecordingState, { status: "recording" }> = {
+  status: "recording",
+  mode: "audio",
+  started_at: 1000,
+  video_started_at: null,
+  video_lost: false,
+};
+const told = {
+  text: toldSentence({ speech: { name: "ElevenLabs", outside: true }, summary: null }),
+  closed: null,
+  onClose: nothing,
+};
 const failed = (reason: "could_not_start" | "video_lost", mayList = true) => {
   const recording: RecordingState = { status: "failed", reason };
   return labels({ recording, mayList });
@@ -29,18 +42,45 @@ const failed = (reason: "could_not_start" | "video_lost", mayList = true) => {
 describe("notices in the room", () => {
   test("none while everything is well", () => expect(roomNotices(quiet)).toEqual([]));
 
-  test("all of them, the connection first and what the person has just tried last", () => {
+  test("all of them, the connection first and where the audio may go last", () => {
     const all = roomNotices({
       ...quiet,
       call: { status: { kind: "reconnecting" }, audioBlocked: true, micProblem: "denied" },
       cameraProblem: "denied",
-      recording: null,
+      recording: { ...recorded, video_lost: true },
       requests: { count: 2, onOpen: nothing, onClose: nothing },
       problem: "だめでした。",
+      told,
     });
     expect(all.map(({ id }) => id)).toEqual([
-      "connection", "audio", "microphone", "camera", "recording-problem", "requests", "problem",
+      "connection", "audio", "microphone", "camera", "recording-problem", "requests", "problem", "told",
     ]);
+  });
+
+  test("everybody hears where the audio may go for as long as it is recorded, until they have closed it", () => {
+    const states: RecordingState[] = [{ status: "starting" }, recorded, { status: "stopping" }];
+    for (const recording of states) {
+      for (const mayList of [true, false]) {
+        const [notice, ...others] = roomNotices({ ...quiet, recording, mayList, told });
+        expect(notice).toMatchObject({ id: "told", calm: true, addition: "told" });
+        expect(notice!.text).toBe(
+          "録画した音声、参加者の名前、ミーティングの名前は、発言録を作るために、外部のサービス（ElevenLabs）へ送られることがあります。",
+        );
+        expect(notice!.problem).toBeUndefined();
+        expect(notice!.actions!.map(({ label }) => label)).toEqual(["閉じる"]);
+        expect(others).toEqual([]);
+      }
+      expect(roomNotices({ ...quiet, recording, told: { ...told, closed: told.text } })).toEqual([]);
+      // Another service than the one that they have closed.
+      const another = { ...told, closed: toldSentence({ speech: { name: "Microsoft Azure", outside: true }, summary: null }) };
+      expect(roomNotices({ ...quiet, recording, told: another })).toHaveLength(1);
+      // Nothing leaves this server.
+      expect(roomNotices({ ...quiet, recording, told: { ...told, text: null } })).toEqual([]);
+    }
+    const others: RecordingState[] = [{ status: "idle" }, { status: "failed", reason: "could_not_start" }];
+    for (const recording of [...others, null]) {
+      expect(roomNotices({ ...quiet, recording, told }).map(({ id }) => id)).not.toContain("told");
+    }
   });
 
   test("somebody who asks to come in is told about without a name, and does not interrupt", () => {

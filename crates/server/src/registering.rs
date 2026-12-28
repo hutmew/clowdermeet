@@ -160,6 +160,7 @@ async fn login_options(State(app): State<Arc<App>>) -> Result<Json<LoginOptions>
         registering,
         mail: has_mail,
         contact: app.config.contact.clone(),
+        texts: app.services.speech.is_some() || app.store.has_transcripts().await?,
     }))
 }
 

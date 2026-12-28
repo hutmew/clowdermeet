@@ -36,8 +36,10 @@ export type RoomViewProps = {
   recording: RecordingState | null;
   /** A start or a stop is on its way, and the room does not show it yet. */
   recordingBusy: boolean;
-  /** The list of recordings. Absent for whoever may not see it. */
+  /** The list of recordings, or what was said in one of them. Absent for whoever may not see it. */
   records?: ReactNode;
+  /** Whether it is the text of one recording. The panel then belongs to that alone. */
+  reading?: boolean;
   /** Who may see and save the recordings. Only for the host and co-hosts, like the next four. */
   access?: Access;
   /** The link of the meeting. */
@@ -92,7 +94,7 @@ export type Remove = {
 };
 
 export type RoomNotice = {
-  id: "connection" | "audio" | "microphone" | "camera" | "recording-problem" | "requests" | "problem";
+  id: "connection" | "audio" | "microphone" | "camera" | "recording-problem" | "requests" | "problem" | "told";
   text: string;
   /** In red. */
   problem?: boolean;

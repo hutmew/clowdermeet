@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { JoinResponse } from "../../generated/protocol";
+import type { JoinResponse, RecordingId } from "../../generated/protocol";
 import { mediaMessage, roleChanged, type MediaDevice } from "../../logic/messages";
 import {
   canSeeRecordings,
   guestEntry,
+  isActive,
   isHostOrCoHost,
   parseRecordingMetadata,
   recordingAccess,
 } from "../../logic/recording";
+import { textServices, toldSentence } from "../../logic/transcript";
 import type { CallSession, MediaFailure } from "../../media";
 import { forgetStay, remember, type Choices } from "../../stay";
 import type { Ending } from "../ended/Ended";
@@ -49,6 +51,10 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
   const triedMicrophone = useRef(false);
   const { look, isNarrow, ...lookActions } = useLook();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** What they have closed about where the recording of now may go. */
+  const [toldClosed, setToldClosed] = useState<string | null>(null);
+  /** The recording whose transcript is open in the panel, in place of the list. */
+  const [reading, setReading] = useState<RecordingId | null>(null);
   const [own, ...others] = call.people;
   // The media room says it, a moment after joining. From then on nothing else counts.
   const role = own?.role ?? join.role;
@@ -57,6 +63,7 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
   const access = recordingAccess(call.roomMetadata, join.recording_access);
   const entry = guestEntry(call.roomMetadata, join.guest_entry);
   const mayList = canSeeRecordings(role, access);
+  const sentence = toldSentence(textServices(call.roomMetadata));
   const { startsAnew, ...recording } = useRecording(join, state, setProblem);
   const devices = useDevices(call, look, (kind, device, id) =>
     run(device, session.switchDevice(kind, id), { devices: { [kind]: id } }),
@@ -89,6 +96,16 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
 
   // The next time is worth a new notice.
   useChange(call.status.kind, () => setConnectionClosed(false));
+  const isOver = state !== null && !isActive(state);
+  useEffect(() => {
+    // They are told again of the next one. A media room that says nothing for a moment is not the end of this one.
+    if (isOver) setToldClosed(null);
+  }, [isOver]);
+  // Whoever opens the list wants the list, also from the text of one of its recordings.
+  const setPanel: typeof lookActions.setPanel = (panel) => {
+    setReading(null);
+    lookActions.setPanel(panel);
+  };
   useChange(call.micRefusals, () => {
     // Otherwise the notice is enough.
     if (triedMicrophone.current) sayRefused();
@@ -171,9 +188,12 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
             role={role}
             access={access}
             recordingStatus={state?.status}
+            open={reading}
+            onOpen={setReading}
           />
         )
       }
+      reading={reading !== null}
       access={mayControl ? accessSetting : undefined}
       guestLink={mayControl ? guestLink : undefined}
       requests={mayControl ? requests : undefined}
@@ -200,6 +220,7 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
         mayList,
         requests: { count: announced, onOpen: () => lookActions.setPanel("people"), onClose: closeAnnouncement },
         problem,
+        told: { text: sentence, closed: toldClosed, onClose: () => setToldClosed(sentence) },
         onCloseConnection: () => setConnectionClosed(true),
         onStartAudio: () => void session.startAudio(),
         onRetryMicrophone: () => setMicrophone(true),
@@ -207,13 +228,14 @@ export function RoomPage({ join, session, cameraAtJoin, joinedAt, onEnded }: Pro
         onRetryCamera: () => void setCamera(true),
         onCloseCamera: () => setCameraProblem(null),
         onCloseProblem: () => setProblem(null),
-        onOpenRecords: () => lookActions.setPanel("records"),
+        onOpenRecords: () => setPanel("records"),
       })}
       leaving={leaving}
       // The list goes with the permission.
       look={look.panel === "records" && !mayList ? { ...look, panel: null } : look}
       actions={{
         ...lookActions,
+        setPanel,
         setMicrophone,
         setCamera: (on) => void setCamera(on),
         setShare: (on) => void run("screen", session.setScreenShare(on)),

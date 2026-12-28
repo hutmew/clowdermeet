@@ -7,6 +7,9 @@ import type {
   AppLoginRequest,
   ChangePasswordRequest,
   CodeRequest,
+  Corrected,
+  Correction,
+  CorrectionRequest,
   CreateRoomRequest,
   EntryAnswer,
   EntryDecision,
@@ -30,6 +33,7 @@ import type {
   LoginList,
   LoginOptions,
   LoginRequest,
+  MakeTranscriptRequest,
   ManagedAccount,
   Meeting,
   MeetingList,
@@ -44,9 +48,11 @@ import type {
   ProofToken,
   RecordingAccess,
   RecordingAccessSetting,
+  RecordingId,
   RecordingList,
   RecordingMode,
   RecordingState,
+  RecordingTexts,
   RegisteringChange,
   RegisteringSettings,
   RegistrationLinkCreated,
@@ -54,9 +60,13 @@ import type {
   RegistrationLinkList,
   RegistrationLinkRequest,
   RegistrationRequest,
+  RejoinRequest,
   RemovalRequest,
   SetPasswordRequest,
   StartRecordingRequest,
+  TextOrder,
+  TextServices,
+  Transcript,
   UpdateAccountRequest,
   UpdateOwnAccountRequest,
 } from "./generated/protocol";
@@ -297,11 +307,17 @@ let serverAheadMs = 0;
 /** The server's time. Recording start times are on its clock, which this computer's may not match. */
 export const serverNow = () => Date.now() + serverAheadMs;
 
-export const joinRoom = (invite: string, body: JoinRequest) => admitted(send(invited(invite, "/join"), post(body)));
+// Whoever joins or comes back with this client is told where the audio and the words may go, see `toldSentence`. The
+// server hears it from the client, and not from the person.
+
+export const joinRoom = (invite: string, body: Omit<JoinRequest, "names_services">) =>
+  admitted(send(invited(invite, "/join"), post({ ...body, names_services: true } satisfies JoinRequest)));
 
 /** Comes back as the participant that the session belongs to, in the role that the login gives now. */
 export const rejoinRoom = (roomId: string, session: string) =>
-  admitted(send(room(roomId, "/rejoin"), { method: "POST", session }));
+  admitted(
+    send(room(roomId, "/rejoin"), { method: "POST", body: { names_services: true } satisfies RejoinRequest, session }),
+  );
 
 async function admitted(answer: Promise<Response>) {
   const response = await answer;
@@ -337,3 +353,56 @@ export const listRecordings = (roomId: string, session?: string) =>
 /** For players and download links as it is. They identify themselves with the cookies that this browser has. */
 export const recordingFileUrl = (recordingId: string, name: string) =>
   `/api/recordings/${enc(recordingId)}/files/${enc(name)}`;
+
+// What was said in a recording, and the summary of it. As with the list, it takes a login if there is no session.
+// `shown` is what stood on the page at the button: the server refuses if its services are others today.
+
+/** Also if there is none yet. */
+export const getTranscript = (roomId: string, recording: RecordingId, session?: string) =>
+  json<Transcript>(room(roomId, `/recordings/${enc(recording)}/transcript`), { session });
+
+export const makeTranscript = (roomId: string, recording: RecordingId, body: MakeTranscriptRequest, session?: string) =>
+  json<RecordingTexts>(room(roomId, `/recordings/${enc(recording)}/transcript`), { method: "POST", body, session });
+
+/** Goes on with what has failed, or with the parts that are missing. */
+export const retryTranscript = (roomId: string, recording: RecordingId, shown: TextServices, session?: string) =>
+  json<RecordingTexts>(room(roomId, `/recordings/${enc(recording)}/transcript/retry`), {
+    method: "POST",
+    body: { shown } satisfies TextOrder,
+    session,
+  });
+
+/** Ends what is being made, or throws away what has failed. One that was there before stays. */
+export const stopTranscript = (roomId: string, recording: RecordingId, session?: string) =>
+  done(room(roomId, `/recordings/${enc(recording)}/transcript/making`), { method: "DELETE", session });
+
+/** With its summary, and with whatever is being made. */
+export const deleteTranscript = (roomId: string, recording: RecordingId, session?: string) =>
+  done(room(roomId, `/recordings/${enc(recording)}/transcript`), { method: "DELETE", session });
+
+/** 200 at a time at most, see `replacements`. */
+export const correctLines = (roomId: string, recording: RecordingId, lines: Correction[], session?: string) =>
+  json<Corrected>(room(roomId, `/recordings/${enc(recording)}/transcript/lines`), {
+    method: "PUT",
+    body: { lines } satisfies CorrectionRequest,
+    session,
+  });
+
+/** Also a new one in place of one that is there, and once more after one has failed. */
+export const makeSummary = (roomId: string, recording: RecordingId, shown: TextServices, session?: string) =>
+  json<RecordingTexts>(room(roomId, `/recordings/${enc(recording)}/summary`), {
+    method: "POST",
+    body: { shown } satisfies TextOrder,
+    session,
+  });
+
+/** The one that is being made, or that has failed. An older one stays. */
+export const stopSummary = (roomId: string, recording: RecordingId, session?: string) =>
+  done(room(roomId, `/recordings/${enc(recording)}/summary/making`), { method: "DELETE", session });
+
+export const deleteSummary = (roomId: string, recording: RecordingId, session?: string) =>
+  done(room(roomId, `/recordings/${enc(recording)}/summary`), { method: "DELETE", session });
+
+/** For a link that saves it, as `recordingFileUrl`. `utcOffset` is that of the same name in `logic/transcript.ts`. */
+export const transcriptTextUrl = (recording: RecordingId, utcOffset: number) =>
+  `/api/recordings/${enc(recording)}/transcript.txt?utc_offset=${utcOffset}`;

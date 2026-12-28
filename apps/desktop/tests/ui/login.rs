@@ -8,6 +8,7 @@ mod settings;
 use clowdermeet_desktop::api::Failure;
 use clowdermeet_desktop::ui::Prefill;
 use clowdermeet_desktop::ui::secret::Secrets;
+use clowdermeet_desktop::ui::words::account::DURING_CALL;
 use clowdermeet_protocol::{ErrorCode, Role};
 use gpui_kit::TestAppContext;
 
@@ -483,6 +484,10 @@ fn only_the_server_knows_who_is_a_stranger(cx: &mut TestAppContext) {
         assert_eq!(
             label(cx, window, "dialog-problem"),
             Some(Failure::Unreachable.to_string())
+        );
+        assert_eq!(
+            label(cx, window, "during-call").as_deref(),
+            Some(DURING_CALL)
         );
         server.answers_again(question);
         click(cx, window, "identify-again");

@@ -80,6 +80,56 @@ pub fn read(mut file: &File, first_sample: u64, count: usize) -> io::Result<Vec<
     Ok(samples.iter().map(|b| i16::from_le_bytes(*b)).collect())
 }
 
+/// One of the audio files of a recording, for reading. Everything in it is counted in samples of the recording, so the
+/// same place is the same number in all files of a recording. There are `RecordingManifest::sample_rate` in a second.
+///
+/// It reads what is really there, also while the recorder still writes, and whatever the header says after a crash.
+#[derive(Debug)]
+pub struct AudioFile {
+    file: File,
+}
+
+impl AudioFile {
+    /// An error if it is not there, or not a file that the recorder has written.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let mut beginning = [0; HEADER_BYTES as usize];
+        file.read_exact_at(&mut beginning, 0)?;
+        // The two lengths in a header are the only things that differ from file to file.
+        let expected = header(0);
+        let is_ours = [0..4, 8..40]
+            .into_iter()
+            .all(|part| beginning[part.clone()] == expected[part]);
+        if !is_ours {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "this is no audio file of the recorder",
+            ));
+        }
+        Ok(Self { file })
+    }
+
+    pub fn samples(&self) -> io::Result<u64> {
+        let bytes = self.file.metadata()?.len().saturating_sub(HEADER_BYTES);
+        Ok(bytes / BYTES_PER_SAMPLE)
+    }
+
+    /// Gives fewer samples at the end of the file, and none behind it. Several threads can read from one `AudioFile` at the
+    /// same time.
+    pub fn read(&self, first: u64, count: usize) -> io::Result<Vec<i16>> {
+        let left = self.samples()?.saturating_sub(first);
+        let count = left.min(count as u64) as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut bytes = vec![0; count * BYTES_PER_SAMPLE as usize];
+        self.file
+            .read_exact_at(&mut bytes, HEADER_BYTES + first * BYTES_PER_SAMPLE)?;
+        let (samples, _) = bytes.as_chunks();
+        Ok(samples.iter().map(|b| i16::from_le_bytes(*b)).collect())
+    }
+}
+
 fn header(samples: u64) -> Vec<u8> {
     // WAV cannot say more than 4 GiB, which is 12 hours. The audio beyond that is still written.
     let size = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX).to_le_bytes();
@@ -122,5 +172,53 @@ mod tests {
             .unwrap();
         assert_eq!(size, [0xFF; 4]);
         assert_eq!(end, [1, 0, 0xFE, 0xFF]);
+
+        let audio = AudioFile::open(&path).unwrap();
+        assert_eq!(audio.samples().unwrap(), thirteen_hours);
+        assert_eq!(audio.read(thirteen_hours - 3, 9).unwrap(), [0, 1, -2]);
+    }
+
+    #[test]
+    fn an_audio_file_gives_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p1.wav");
+        let wav = WavFile::create(&path).unwrap();
+        wav.write(2, &[1, -2, i16::MAX, i16::MIN]).unwrap();
+        // The header still says that there is nothing, as after a crash.
+        let audio = AudioFile::open(&path).unwrap();
+        assert_eq!(audio.samples().unwrap(), 6);
+        assert_eq!(audio.read(0, 4).unwrap(), [0, 0, 1, -2]);
+        assert_eq!(audio.read(4, 100).unwrap(), [i16::MAX, i16::MIN]);
+        assert!(audio.read(6, 1).unwrap().is_empty());
+        assert!(audio.read(u64::MAX, usize::MAX).unwrap().is_empty());
+
+        // Written on, and broken off in the middle of a sample.
+        wav.write(6, &[7]).unwrap();
+        assert_eq!(audio.read(6, 9).unwrap(), [7]);
+        let file = File::options().append(true).open(&path).unwrap();
+        file.set_len(44 + 2 * 7 + 1).unwrap();
+        assert_eq!(audio.samples().unwrap(), 7);
+        assert_eq!(audio.read(5, 9).unwrap(), [i16::MIN, 7]);
+    }
+
+    #[test]
+    fn what_the_recorder_has_not_written_is_no_audio_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p1.wav");
+        assert_eq!(
+            AudioFile::open(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let whole = header(3);
+        // With two channels, and with another number of samples in a second.
+        let (mut stereo, mut slower) = (whole.clone(), whole.clone());
+        stereo[22] = 2;
+        slower[24..28].copy_from_slice(&16_000u32.to_le_bytes());
+        for bytes in [b"RIFF".to_vec(), vec![0; 100], stereo, slower] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(AudioFile::open(&path).is_err());
+        }
+        std::fs::write(&path, whole).unwrap();
+        assert_eq!(AudioFile::open(&path).unwrap().samples().unwrap(), 0);
     }
 }

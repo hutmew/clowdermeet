@@ -20,7 +20,7 @@ use super::account::parts::{BELOW, list_card, row, top, with_account};
 use super::backdrop::Behind;
 use super::button::{Button, Skin};
 use super::choice::helper;
-use super::dialog::{Opened, Question, present_password};
+use super::dialog::{LEAVE, Opened, Question, asks, present_password};
 use super::icon::{self, Icon};
 use super::page::{Page, column};
 use super::parts::{avatar, tag};
@@ -635,7 +635,7 @@ impl Accounts {
             id,
             title: title.into(),
             confirm: (word, "account-confirm"),
-            cancel: "account-cancel",
+            cancel: (LEAVE, "account-cancel"),
             busy: asked.busy,
             problem: asked.problem.clone(),
             password: asked.password.clone(),
@@ -643,7 +643,7 @@ impl Accounts {
         };
         let (confirming, closing) = (cx.entity(), cx.entity());
         let shown = question.render(
-            text,
+            asks(text),
             move |window, cx| confirming.update(cx, |this, cx| this.confirm(window, cx)),
             move |window, cx| closing.update(cx, |this, cx| this.give_up(window, cx)),
             window,

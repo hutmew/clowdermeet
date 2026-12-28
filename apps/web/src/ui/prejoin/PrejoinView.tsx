@@ -37,6 +37,8 @@ type Props = {
   role: Role;
   /** Null as long as the server does not say it, to somebody who has to be let in. */
   recording: boolean | null;
+  /** Where what is recorded may go. Only while something is. */
+  told?: string | null;
   /** Name of the account that is logged in here. */
   loggedInAs: string | null;
   /** Opens the login. */
@@ -65,12 +67,15 @@ type Props = {
   onJoin: () => void;
 };
 
+const isRecorded = "この会議は録画中です。参加すると、あなたの音声と映像も記録されます。";
+
 /** Whether the device settings are open by themselves: only where they push nothing out of the window. */
 export const hasRoomForSettings = () => innerHeight > 960 && innerWidth > 760;
 
 /** Somebody gets ready to join, and sees and hears nobody yet. */
 export function PrejoinView(props: Props) {
-  const { title, role, recording, displayName, preview, microphoneOn, cameraOn, settingsOpen, joining, asking } = props;
+  const { title, role, recording, told, displayName, preview, microphoneOn, cameraOn, settingsOpen, joining, asking } =
+    props;
   const hasAsked = asking?.kind === "waiting" || asking?.kind === "let_in";
   // Whoever lets them in has seen this name.
   const nameStays = hasAsked || asking?.kind === "sending";
@@ -165,7 +170,7 @@ export function PrejoinView(props: Props) {
             </Notice>
           ))}
           {asking && <AskingNotices asking={asking} />}
-          {recording && <Notice problem>この会議は録画中です。参加すると、あなたの音声と映像も記録されます。</Notice>}
+          {recording && <Notice problem>{isRecorded + (told ?? "")}</Notice>}
           <SubmitButton busy={busy}>
             {!joins ? askLabel(asking) : recording ? "録画中の会議に参加" : "参加する"}
           </SubmitButton>

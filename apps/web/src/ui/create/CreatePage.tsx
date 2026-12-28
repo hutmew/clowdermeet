@@ -18,7 +18,7 @@ export function CreatePage({ login }: { login: Login }) {
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { invited } = draft;
-  const mail = useLoginOptions()?.mail ?? null;
+  const options = useLoginOptions();
   const people = usePeople(true, login.toFailure);
   const address = useAddress({ invited, ownEmail: login.account.email, people });
 
@@ -70,7 +70,7 @@ export function CreatePage({ login }: { login: Login }) {
       onChange={setDraft}
       inviting={{
         people,
-        mail,
+        mail: options?.mail ?? null,
         typed: address.typed,
         onTyped: address.onTyped,
         problem: address.problem,
@@ -79,6 +79,7 @@ export function CreatePage({ login }: { login: Login }) {
         onRemove: (id) => setInvited(invited.filter((one) => one.id !== id)),
         onCoHost: (id, co_host) => setInvited(invited.map((one) => (one.id === id ? { ...one, co_host } : one))),
       }}
+      texts={options?.texts ?? false}
       creating={creating}
       error={error}
       onCreate={() => void create()}

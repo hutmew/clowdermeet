@@ -9,7 +9,7 @@ use crate::api::Failure;
 use crate::call::Member;
 use crate::ui::button::{Button, Skin};
 use crate::ui::choice::Tick;
-use crate::ui::dialog::{Opened, Question};
+use crate::ui::dialog::{LEAVE, Opened, Question, asks, paragraph};
 use crate::ui::icon::{self, Icon};
 use crate::ui::theme::{self, Typed as _};
 use crate::ui::words::room::removal as words;
@@ -158,26 +158,25 @@ impl Removal {
                     },
                 ))
                 .child(
-                    div()
+                    paragraph("remove-ask-hint", words::ASK_FROM_NOW_ON_HINT)
                         .typed(theme::HELPER)
-                        .text_color(theme::QUIET)
-                        .child(words::ASK_FROM_NOW_ON_HINT),
+                        .text_color(theme::QUIET),
                 )
         });
         let content = div()
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(words::effect(entry))
+            .child(asks(words::effect(entry)))
             .children(tick)
             .when(self.is_invited, |content| {
-                content.child(words::ALSO_OFF_THE_LIST)
+                content.child(paragraph("remove-invited", words::ALSO_OFF_THE_LIST))
             });
         let question = Question {
             id: "remove-question",
             title: words::question(&self.name).into(),
             confirm: (REMOVE, "remove-confirm"),
-            cancel: "remove-cancel",
+            cancel: (LEAVE, "remove-cancel"),
             busy: self.removing.is_some(),
             problem: self
                 .failed

@@ -7,14 +7,17 @@ import {
   codeText,
   passwordText,
   registeringText,
+  transcriptText,
   whoMayRegister,
   whoMayRegisterHint,
 } from "../../logic/messages";
+import { maxLineLetters } from "../../logic/transcript";
 import { Avatar, Initial } from "./Avatar";
 import { Button } from "./Button";
 import { CodeForm } from "./CodeForm";
 import { Devices } from "./Devices";
 import { Dialog } from "./Dialog";
+import { TextArea, WrappingField } from "./Field";
 import { Landing } from "./Landing";
 import { Menu } from "./Menu";
 import { Orb } from "./Orb";
@@ -161,12 +164,57 @@ function SegmentsPart() {
   );
 }
 
+const terms = [people.A, "田んぼの生き物図鑑", "アマガエル", "トノサマガエル", "用水路", "ファシリテーション"].join("\n");
+const line =
+  "夜になると、田んぼのカエルの声が眠れないほど大きくて、窓を閉めてもまだ聞こえるんです。それで、子どものころに読んだ図鑑をもう一度開いてみたら、鳴き方がカエルの種類ごとに全部書いてありました。";
+
+function LinesPart({ first, problem }: { first: string; problem?: string }) {
+  const [text, setText] = useState(first);
+  const { termsHint, terms: label } = transcriptText.ask;
+  return (
+    <TextArea label={label} hint={termsHint} value={text} onChange={(e) => setText(e.target.value)} problem={problem} />
+  );
+}
+
+function WrappingPart({ first, problem }: { first: string; problem?: string }) {
+  const [kept, setKept] = useState(first);
+  const [text, setText] = useState(first);
+  return (
+    <WrappingField
+      label={transcriptText.lines.correct}
+      hint={transcriptText.lines.emptyHint}
+      value={text}
+      onChange={setText}
+      onSubmit={() => setKept(text)}
+      onCancel={() => setText(kept)}
+      maxLength={maxLineLetters}
+      problem={problem}
+    />
+  );
+}
+
+/** Of several lines, and of one line that wraps: each empty, full and with a problem. */
+const fieldsPart = (
+  <main className="archive">
+    <h1 className="unseen">入力欄</h1>
+    <div className="fields">
+      <LinesPart first="" />
+      <LinesPart first={terms} />
+      <LinesPart first={`${terms}\n<図鑑>`} problem={transcriptText.terms.wrongSign} />
+      <WrappingPart first="" />
+      <WrappingPart first={line} />
+      <WrappingPart first="カエルの声が大きいんです。" problem={transcriptText.lines.late("帰るの声が大きいです。")} />
+    </div>
+  </main>
+);
+
 export const views: GalleryViews = {
   "part-menu": { node: <MenuPart />, addition: true },
   "part-dialog": { node: <DialogPart />, addition: true },
   "part-code": { node: <CodePart />, addition: true },
   "part-question": { node: <QuestionPart />, addition: true },
   "part-segments": { node: <SegmentsPart />, addition: true },
+  "parts-fields": { node: fieldsPart, addition: true },
   "part-faces": {
     node: (
       <main className="flex" style={{ padding: 40 }}>

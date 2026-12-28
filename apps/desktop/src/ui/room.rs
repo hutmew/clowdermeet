@@ -15,12 +15,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use clowdermeet_protocol::{ParticipantId, RecordingAccess, RecordingState, Role};
+use clowdermeet_protocol::{ParticipantId, RecordingAccess, RecordingId, RecordingState, Role};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, KeystrokeEvent,
-    ScrollHandle, SharedString, Subscription, Task, Window, div, point, px,
+    ScrollHandle, SharedString, Subscription, Task, Window, WindowId, div, point, px,
 };
 
 use super::account::LoginEvent;
@@ -55,6 +55,7 @@ use settings::SettingsDialog;
 
 pub struct RoomView {
     shared: Shared,
+    window: WindowId,
     title: SharedString,
     access: RoomAccess,
     server_clock: ServerClock,
@@ -85,10 +86,20 @@ pub struct RoomView {
     /// Who spoke last, apart from us.
     speaker: Option<ParticipantId>,
     closed: Closed,
+    /// Where audio and words may go, as this person has closed it since the recording of now began. With another service
+    /// it is another sentence.
+    told: Option<SharedString>,
     device_menu: Option<DeviceMenu>,
     switching: Option<Switching>,
     /// Only while the panel shows them, so that nothing plays that nobody sees.
     files: Option<(Entity<Files>, Subscription)>,
+    /// What was said in this one stood in the panel of the other layout.
+    reading: Option<RecordingId>,
+    /// Whether this server has texts, for what stands about them at the access to the recordings. False as long as nobody
+    /// knows.
+    has_texts: bool,
+    /// Whether it has them is asked for with the first list.
+    asking_for_texts: Option<Task<()>>,
     /// A recording is played over the whole window.
     plays_large: bool,
     assistant: Option<Assistant>,
@@ -260,6 +271,7 @@ impl RoomView {
         };
         Self {
             shared,
+            window: own_window,
             title: joined.room_title.into(),
             access: joined.access,
             server_clock: joined.clock,
@@ -290,9 +302,13 @@ impl RoomView {
             pinned: None,
             speaker: None,
             closed: Closed::default(),
+            told: None,
             device_menu: None,
             switching: None,
             files: None,
+            reading: None,
+            has_texts: false,
+            asking_for_texts: None,
             plays_large: false,
             assistant,
             question,
@@ -389,17 +405,16 @@ impl RoomView {
         }
         if state.recording != self.state.recording {
             self.asked = None;
-            let was_active = self
-                .state
-                .recording
-                .as_ref()
-                .is_some_and(RecordingState::is_active);
-            if was_active && state.recording == Some(RecordingState::Idle) {
+            if is_recorded(&self.state) && state.recording == Some(RecordingState::Idle) {
                 self.say("録画を停止しました", cx);
             }
             if let Some((files, _)) = &self.files {
-                files.update(cx, |files, cx| files.look_again(cx));
+                files.update(cx, |files, cx| files.look_again(window, cx));
             }
+        }
+        if is_not_recorded(&state) {
+            // Of the next one they have to read it again.
+            self.told = None;
         }
         if state.connection != Connection::Reconnecting {
             self.closed.reconnecting = false;
@@ -634,7 +649,7 @@ impl RoomView {
             }
         }
         if let Some((files, _)) = &self.files {
-            files.update(cx, |files, cx| files.set_right(right, cx));
+            files.update(cx, |files, cx| files.set_right(right, window, cx));
         }
     }
 
@@ -644,16 +659,55 @@ impl RoomView {
         if shows_files == self.files.is_some() {
             return;
         }
+        if shows_files {
+            self.ask_for_texts(cx);
+        }
         self.files = shows_files.then(|| {
             let of = RecordingsOf {
                 room: self.access.room.clone(),
                 session: Some(self.access.session.clone()),
             };
             let (right, shared) = (self.right(), self.shared.clone());
-            let files = cx.new(|cx| Files::new(of, right, FilesPlace::Panel, shared, window, cx));
+            let scroll = self.panel_scroll.clone();
+            let place = FilesPlace::Panel;
+            let files = cx.new(|cx| Files::new(of, right, place, scroll, shared, window, cx));
+            if let Some(recording) = self.reading.take() {
+                files.update(cx, |files, cx| files.read(recording, window, cx));
+            }
             let changes = cx.observe(&files, |_, _, cx| cx.notify());
             (files, changes)
         });
+    }
+
+    /// Nothing else in a call needs to know what this server can do.
+    fn ask_for_texts(&mut self, cx: &mut Context<Self>) {
+        let backend = self.shared.backend.clone();
+        self.asking_for_texts.get_or_insert_with(|| {
+            let answer = backend.login_options();
+            cx.spawn(async move |this, cx| {
+                let answer = answer.await;
+                let _ = this.update(cx, |this, cx| {
+                    match answer {
+                        Ok(offered) => this.has_texts = offered.texts,
+                        // The next list asks again.
+                        Err(_) => this.asking_for_texts = None,
+                    }
+                    cx.notify();
+                });
+            })
+        });
+    }
+
+    /// Whether what was said in a recording stands in the panel, in place of the list.
+    fn is_reading(&self, cx: &App) -> bool {
+        let files = self.files.as_ref();
+        files.is_some_and(|(files, _)| files.read(cx).reads().is_some())
+    }
+
+    /// Whether one of the dialogs about the transcripts is open.
+    fn has_dialog_of_files(&self, cx: &App) -> bool {
+        let files = self.files.as_ref();
+        files.is_some_and(|(files, _)| files.read(cx).has_dialog(cx))
     }
 
     /// A recording that is played over the whole window.
@@ -739,6 +793,10 @@ impl RoomView {
         if self.layout == layout {
             return;
         }
+        // Whoever comes back to this layout goes on where they were.
+        let files = self.files.as_ref();
+        let reading = files.and_then(|(files, _)| files.read(cx).reads().cloned());
+        self.reading = reading.or(self.reading.take());
         self.layout = layout;
         if self.is_narrow {
             self.look_mut().panel = None;
@@ -763,7 +821,12 @@ impl RoomView {
         cx.notify();
     }
 
+    /// With the list of the recordings, also where the panel has what was said in one of them.
     fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.reading = None;
+        if let Some((files, _)) = &self.files {
+            files.update(cx, |files, cx| files.read_no_more(cx));
+        }
         self.look_mut().panel = Some(panel);
         self.scroll_panel();
         self.follow_panel(window, cx);
@@ -801,6 +864,7 @@ impl RoomView {
     }
 
     fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reading = None;
         let Some(panel) = self.look_mut().panel.take() else {
             return;
         };
@@ -889,20 +953,37 @@ impl RoomView {
     }
 
     fn on_key(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let types = self
+        // Every window hears of the keys of the others.
+        if window.window_handle().window_id() != self.window {
+            return;
+        }
+        let asks = self
             .question
             .as_ref()
             .is_some_and(|input| input.focus_handle(cx).is_focused(window));
+        let files = self.files.as_ref().map(|(files, _)| files.clone());
+        let types = asks
+            || files
+                .as_ref()
+                .is_some_and(|files| files.read(cx).types(window, cx));
         // Something else already did what the key is for: Escape closes an open menu first.
         if event.action.is_some()
             || event.keystroke.modifiers.modified()
             || self.over.is_some()
+            || self.has_dialog_of_files(cx)
             || self.plays_large
         {
             return;
         }
         match event.keystroke.key.as_str() {
-            "escape" => self.close_panel(window, cx),
+            "escape" => {
+                // One thing after the other: what is open in a transcript goes before the panel does.
+                let is_done = files
+                    .is_some_and(|files| files.update(cx, |files, cx| files.escape(window, cx)));
+                if !is_done {
+                    self.close_panel(window, cx);
+                }
+            }
             "1" if !types => self.set_layout(Layout::Grid, window, cx),
             "2" if !types => self.set_layout(Layout::Stage, window, cx),
             _ => {}
@@ -950,6 +1031,18 @@ impl RoomView {
     }
 }
 
+/// Also while it begins or ends.
+fn is_recorded(state: &CallState) -> bool {
+    let recording = state.recording.as_ref();
+    recording.is_some_and(RecordingState::is_active)
+}
+
+/// False too if we cannot read what the server says.
+fn is_not_recorded(state: &CallState) -> bool {
+    let recording = state.recording.as_ref();
+    recording.is_some_and(|recording| !recording.is_active())
+}
+
 /// Whoever has none, or is not there, counts as a guest.
 fn role_in(state: &CallState) -> Role {
     let ourselves = state.members.iter().find(|member| member.is_self);
@@ -966,6 +1059,9 @@ impl Render for RoomView {
             let above = self.render_urgent_notices(space, cx);
             player.update(cx, |player, cx| player.render_full(above, window, cx))
         });
+        let files = self.files.as_ref().map(|(files, _)| files.clone());
+        let over_files =
+            files.and_then(|files| files.update(cx, |files, cx| files.render_over(window, cx)));
         let gap = match self.layout {
             _ if space.is_narrow() => px(10.),
             Layout::Grid => space.across(12., 1.2, 24.),
@@ -1008,6 +1104,7 @@ impl Render for RoomView {
             .children(strip)
             .child(self.render_dock(space, cx))
             .children(large_player)
+            .children(over_files)
             .children(self.render_dialog(window, cx))
             .child(self.toast.clone())
     }

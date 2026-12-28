@@ -15,6 +15,7 @@ import {
 import type { InviteInfo, JoinResponse } from "../../generated/protocol";
 import { apiMessage, connectMessage } from "../../logic/messages";
 import { isActive } from "../../logic/recording";
+import { toldSentence } from "../../logic/transcript";
 import { CallSession, connectFailure } from "../../media";
 import {
   claim,
@@ -107,6 +108,8 @@ export function useEntry(invite: string, problem: string | null, joined: Stay | 
   if (step.kind === "let_in") recording = step.recording;
   // That there is none was true when they joined. Nobody who would have to ask is told when one begins.
   if (step.kind === "joined" && info?.entry !== "open") recording = step.recording || null;
+  /** Where what is recorded may go. Null as long as nothing is, or if it goes nowhere. */
+  const told = recording ? toldSentence(info?.text_services ?? null) : null;
   const latest = useRef({ name, choices, recording });
   latest.current = { name, choices, recording };
 
@@ -340,6 +343,7 @@ export function useEntry(invite: string, problem: string | null, joined: Stay | 
     choose: (part: Partial<Choices>) => setChoices((old) => ({ ...old, ...part })),
     asking: asking(),
     recording,
+    told,
     joining,
     problem: current.current.problem,
     ask: () => void ask(),

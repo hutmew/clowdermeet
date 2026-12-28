@@ -13,6 +13,7 @@ use clowdermeet_server::limits::TrustedProxies;
 use clowdermeet_server::mail::{Mail, MailSecurity, MailSettings, Mailer, SendFailure};
 use clowdermeet_server::media::backends::*;
 use clowdermeet_server::media::livekit::LiveKit;
+use clowdermeet_server::transcripts::{Services, TextTiming};
 use clowdermeet_server::{App, Config, Store, Timing, serve};
 use futures_util::future::BoxFuture;
 use reqwest::{Method, StatusCode};
@@ -25,6 +26,7 @@ use tokio::task::JoinHandle;
 use super::database::new_database;
 use super::mail::code_in;
 pub use super::people::*;
+pub use super::texts::*;
 
 pub const KEY: &str = "test-key";
 pub const SECRET: &str = "test-secret-that-is-long-enough-to-sign";
@@ -228,6 +230,44 @@ pub struct AudioLog {
     pub ended: AtomicBool,
     pub start_delay_ms: AtomicUsize,
     pub stop_delay_ms: AtomicUsize,
+    /// Whose voices are in the next recordings, each with a real file of its own. Without any there is one file of
+    /// somebody whom the server does not know, and it is no WAV.
+    pub voices: Mutex<Vec<Voice>>,
+}
+
+#[derive(Clone)]
+pub struct Voice {
+    pub participant_id: ParticipantId,
+    pub display_name: String,
+    /// At 48 kHz, from the beginning of the recording.
+    pub samples: Vec<i16>,
+}
+
+impl Voice {
+    /// Somebody who is loud for so many seconds.
+    pub fn of(person: &InCall, seconds: usize) -> Self {
+        Self {
+            participant_id: person.participant_id.clone(),
+            display_name: "Someone".to_owned(),
+            samples: (0..seconds * 48_000)
+                .map(|n| (n % 96) as i16 * 200)
+                .collect(),
+        }
+    }
+
+    fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut file = hound::WavWriter::create(path, spec)?;
+        for sample in &self.samples {
+            file.write_sample(*sample)?;
+        }
+        Ok(file.finalize()?)
+    }
 }
 
 pub struct FakeAudio(pub Arc<AudioLog>);
@@ -249,25 +289,39 @@ impl AudioRecorder for FakeAudio {
             anyhow::bail!("no recorder");
         }
         self.0.starts.fetch_add(1, SeqCst);
+        // The recorder keeps its files playable while it runs.
+        let dir = &config.output_dir;
+        let track = |participant_id: &ParticipantId, display_name: &str, file: &str| AudioTrack {
+            participant_id: participant_id.clone(),
+            display_name: display_name.to_owned(),
+            file: file.to_owned(),
+            offset_samples: 0,
+            gaps: vec![],
+        };
+        let voices = self.0.voices.lock().unwrap().clone();
+        let mut participants = Vec::new();
+        for (number, voice) in voices.iter().enumerate() {
+            let file = format!("participant-{}.wav", number + 1);
+            voice.save(&dir.join(&file))?;
+            participants.push(track(&voice.participant_id, &voice.display_name, &file));
+        }
+        if voices.is_empty() {
+            std::fs::write(dir.join("p1.wav"), b"RIFF-one")?;
+            participants.push(track(&ParticipantId("p1".into()), "参加者A", "p1.wav"));
+        }
+        // Later than the ones before, also after a restart.
+        let earlier = std::fs::read_dir(dir.parent().unwrap())?.count() as u64 - 1;
+        let longest = voices.iter().map(|voice| voice.samples.len() as u64).max();
         let manifest = RecordingManifest {
             recording_id: config.recording_id,
             room_id: config.room_id,
-            started_at: UnixMillis(1_000),
+            started_at: UnixMillis(1_000 + earlier),
             sample_rate: 48_000,
-            duration_samples: AUDIO_SECONDS * 48_000,
-            participants: vec![AudioTrack {
-                participant_id: ParticipantId("p1".into()),
-                display_name: "参加者A".into(),
-                file: "p1.wav".into(),
-                offset_samples: 0,
-                gaps: vec![],
-            }],
+            duration_samples: longest.unwrap_or(AUDIO_SECONDS * 48_000),
+            participants,
             mixed_file: "mixed.wav".into(),
             videos: vec![],
         };
-        // The recorder keeps its files playable while it runs.
-        let dir = &config.output_dir;
-        std::fs::write(dir.join("p1.wav"), b"RIFF-one")?;
         // Silence behind an empty header.
         std::fs::File::create(dir.join("mixed.wav"))?.set_len(44 + AUDIO_SECONDS * 96_000)?;
         std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
@@ -457,6 +511,9 @@ pub struct Server {
     pub video: Arc<FakeVideo>,
     /// Nothing comes here if `Config::mail` is None.
     pub mail: Arc<FakeMail>,
+    /// The same with `Config::texts`. They are the services that it names, and new ones after each start.
+    pub speech: Arc<FakeSpeech>,
+    pub summarizer: Arc<FakeSummarizer>,
     pub dir: Arc<TempDir>,
     pub web_dir: Arc<TempDir>,
     pub database: String,
@@ -514,6 +571,7 @@ pub async fn start(change: impl FnOnce(&mut Config), database: String) -> Server
             from: "no-reply@example.com".into(),
             from_name: "clowdermeet".into(),
         }),
+        texts: None,
         trusted_proxies: TrustedProxies::default(),
         contact: None,
         timing: Timing {
@@ -526,6 +584,10 @@ pub async fn start(change: impl FnOnce(&mut Config), database: String) -> Server
             file_check: FILE_CHECK,
             roles: ROLES,
             media_patience: Duration::from_millis(500),
+            texts: TextTiming {
+                again: [Duration::from_millis(10); 4],
+                patience: Some(Duration::from_secs(5)),
+            },
             ..Timing::default()
         },
     };
@@ -572,6 +634,14 @@ async fn start_with(
     let store = Store::open(&database).await.unwrap();
     let mail = Arc::new(FakeMail::default());
     let has_mail = config.mail.is_some();
+    let speech = Arc::new(FakeSpeech::instead_of(config.texts.as_ref()));
+    let summarizer = Arc::new(FakeSummarizer::default());
+    let services = Services {
+        speech: (config.texts.as_ref()).map(|_| speech.clone() as _),
+        summarizer: (config.texts.as_ref())
+            .and_then(|texts| texts.summary.as_ref())
+            .map(|_| summarizer.clone() as _),
+    };
     let app = App::new(
         config.clone(),
         store.clone(),
@@ -579,6 +649,7 @@ async fn start_with(
         Arc::new(FakeAudio(audio.clone())),
         video.clone(),
         has_mail.then(|| mail.clone() as Arc<dyn Mailer>),
+        services,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -598,6 +669,8 @@ async fn start_with(
         audio,
         video,
         mail,
+        speech,
+        summarizer,
         dir,
         web_dir,
         pool: PgPool::connect(&database).await.unwrap(),
@@ -610,9 +683,15 @@ async fn start_with(
 
 impl Server {
     /// Ends it and starts another one with the same database and folders.
-    pub async fn restart(mut self) -> Self {
+    pub async fn restart(self) -> Self {
+        self.restart_with(|_| {}).await
+    }
+
+    /// The same after the operator has changed something.
+    pub async fn restart_with(mut self, change: impl FnOnce(&mut Config)) -> Self {
         self.shutdown.notify_one();
         (&mut self.ended).await.unwrap();
+        change(&mut self.config);
         self.next().await
     }
 
@@ -773,7 +852,7 @@ impl Server {
         request: Option<&RequestToken>,
     ) -> (StatusCode, Value) {
         let path = format!("/api/invites/{}/join", invite.0);
-        let body = json!({"display_name": "Someone", "request": request});
+        let body = json!({"display_name": "Someone", "request": request, "names_services": true});
         self.call(Method::POST, &path, who, Some(body)).await
     }
 
@@ -797,7 +876,8 @@ impl Server {
 
     pub async fn rejoin(&self, who: impl Into<Caller>, room: &RoomId) -> (StatusCode, Value) {
         let path = format!("/api/rooms/{room}/rejoin");
-        self.call(Method::POST, &path, who, None).await
+        let body = json!({"names_services": true});
+        self.call(Method::POST, &path, who, Some(body)).await
     }
 
     pub async fn room(&self) -> Room {
@@ -916,6 +996,15 @@ impl Server {
             )
         })
         .await;
+    }
+
+    /// Records these people, one after the other in the list, and returns the recording once it is over.
+    pub async fn record_voices(&self, room: &Room, voices: &[&InCall]) -> RecordingId {
+        let voices = voices.iter().map(|person| Voice::of(person, 2));
+        *self.audio.voices.lock().unwrap() = voices.collect();
+        assert_eq!(self.put(&room.host, "audio").await.0, StatusCode::OK);
+        assert_eq!(self.delete(&room.host).await.0, StatusCode::OK);
+        self.recordings(&room.host).await.pop().unwrap().id
     }
 
     /// The state as somebody who joins now gets it.

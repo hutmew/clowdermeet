@@ -1,12 +1,12 @@
-//! The page with the recordings of a meeting.
+//! The page with the recordings of a meeting, and with what was said in one of them.
 
 use std::rc::Rc;
 
-use clowdermeet_protocol::{ErrorCode, RoomId};
+use clowdermeet_protocol::{ErrorCode, RecordingId, RoomId};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, Role, SharedString, Subscription, Task,
-    TestSupportExt as _, Window, div, px,
+    AnyElement, App, Context, Entity, EventEmitter, KeystrokeEvent, Role, SharedString,
+    Subscription, Task, TestSupportExt as _, Window, WindowId, div, px,
 };
 
 use super::backdrop::Behind;
@@ -20,6 +20,7 @@ use super::text::spaced;
 use super::theme::{self, Type, Typed as _};
 use super::words::RECORDINGS;
 use super::words::records::BACK_TO_END;
+use super::words::transcript::{BACK_TO_LIST, TRANSCRIPT};
 use super::{Ending, Go, page_state};
 use crate::api::Failure;
 use crate::backend::RecordingsOf;
@@ -27,8 +28,12 @@ use crate::backend::RecordingsOf;
 pub struct Records {
     from: RecordsFrom,
     shared: Shared,
+    window: WindowId,
     content: Content,
+    /// It opens in place of the list as soon as there is one.
+    wanted: Option<RecordingId>,
     page: Page,
+    _keys: Subscription,
 }
 
 pub enum RecordsFrom {
@@ -64,11 +69,16 @@ impl Records {
     ) -> Self {
         let page = Page::new(Behind::Glow, &shared, cx);
         page.focus.focus(window, cx);
+        // Not a listener on an element: with nothing focused, keys reach only the root.
+        let keys = cx.observe_keystrokes(Self::on_key);
         let mut this = Self {
             from,
             shared,
+            window: window.window_handle().window_id(),
             content: Content::Forbidden,
+            wanted: None,
             page,
+            _keys: keys,
         };
         this.load(window, cx);
         this
@@ -122,6 +132,33 @@ impl Records {
         cx.notify();
     }
 
+    /// What was said in one of them, in place of the list.
+    pub fn read(&mut self, recording: RecordingId, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.content {
+            Content::Here { files, .. } => {
+                files.update(cx, |files, cx| files.read(recording, window, cx));
+            }
+            _ => self.wanted = Some(recording),
+        }
+    }
+
+    /// On a page Escape closes only what is open on it.
+    fn on_key(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let is_ours = window.window_handle().window_id() == self.window;
+        let is_escape = event.keystroke.key == "escape" && !event.keystroke.modifiers.modified();
+        // Something else already did what the key is for, such as an open menu or a dialog.
+        if !is_ours || !is_escape || event.action.is_some() {
+            return;
+        }
+        if let Content::Here { files, .. } = &self.content {
+            files.update(cx, |files, cx| {
+                if !files.has_dialog(cx) {
+                    files.escape(window, cx);
+                }
+            });
+        }
+    }
+
     fn show(
         &mut self,
         title: SharedString,
@@ -134,8 +171,11 @@ impl Records {
             self.content = Content::Forbidden;
             return;
         }
-        let shared = self.shared.clone();
-        let files = cx.new(|cx| Files::new(of, right, Place::Page, shared, window, cx));
+        let (scroll, shared) = (self.page.scroll().clone(), self.shared.clone());
+        let files = cx.new(|cx| Files::new(of, right, Place::Page, scroll, shared, window, cx));
+        if let Some(recording) = self.wanted.take() {
+            files.update(cx, |files, cx| files.read(recording, window, cx));
+        }
         let changes = cx.observe_in(&files, window, Self::follow_files);
         self.content = Content::Here {
             title,
@@ -177,7 +217,7 @@ impl Render for Records {
                 self.page.way_back(cx),
             ),
         };
-        let mut full = None;
+        let (mut full, mut over) = (None, None);
         let content: AnyElement = match &self.content {
             Content::Loading(_) => page_state::loading(window).into_any_element(),
             Content::Failed(failure) => {
@@ -191,10 +231,21 @@ impl Render for Records {
                 page_state::forbidden(&self.page, window).into_any_element()
             }
             Content::Here { title, files, .. } => {
-                full = files.update(cx, |files, cx| files.render_full(Vec::new(), window, cx));
+                (full, over) = files.update(cx, |files, cx| {
+                    let full = files.render_full(Vec::new(), window, cx);
+                    (full, files.render_over(window, cx))
+                });
+                let list = files.read(cx);
+                let (heading, back) = match list.reads() {
+                    Some(_) => {
+                        let heading = heading(TRANSCRIPT).track_focus(list.heading());
+                        (heading, back_to_list(files))
+                    }
+                    None => (heading(RECORDINGS), back),
+                };
                 column(44., 620., window)
                     .gap(px(22.))
-                    .child(top(title.clone(), back, space, window))
+                    .child(top(title.clone(), heading, back, space, window))
                     .child(files.clone())
                     .into_any_element()
             }
@@ -203,12 +254,18 @@ impl Render for Records {
             .render("records-page", beside, content, window, cx)
             .track_focus(&self.page.focus)
             .children(full)
+            .children(over)
     }
 }
 
 /// The heading, and the way back beside it.
-fn top(title: SharedString, back: Button, space: Space, window: &Window) -> impl IntoElement {
-    let heading = Type::new(26., 700., 1.4);
+fn top(
+    title: SharedString,
+    heading: impl IntoElement,
+    back: Button,
+    space: Space,
+    window: &Window,
+) -> impl IntoElement {
     let words = div()
         .flex_1()
         .min_w_0()
@@ -223,18 +280,7 @@ fn top(title: SharedString, back: Button, space: Space, window: &Window) -> impl
                 .truncate()
                 .child(title),
         )
-        .child(
-            div()
-                .id("title")
-                .role(Role::Heading)
-                .aria_label(RECORDINGS)
-                .test_support()
-                .typed(heading)
-                .child(spaced(
-                    RECORDINGS,
-                    px(heading.size * theme::HEADING_SPACING),
-                )),
-        );
+        .child(heading);
     let back = match space.is_small() {
         true => back.px(px(10.)).text_size(px(12.)),
         false => back,
@@ -251,10 +297,32 @@ fn top(title: SharedString, back: Button, space: Space, window: &Window) -> impl
         .child(back)
 }
 
+fn heading(words: &'static str) -> impl InteractiveElement + IntoElement {
+    let look = Type::new(26., 700., 1.4);
+    div()
+        .id("title")
+        .role(Role::Heading)
+        .aria_label(words)
+        .test_support()
+        .typed(look)
+        .child(spaced(words, px(look.size * theme::HEADING_SPACING)))
+}
+
 fn back_to_end() -> Button {
-    Button::new("back-to-end", BACK_TO_END, Skin::NORMAL)
+    way_back("back-to-end", BACK_TO_END)
+}
+
+fn back_to_list(files: &Entity<Files>) -> Button {
+    let files = files.clone();
+    way_back("back-to-list", BACK_TO_LIST).on_click(move |_, window, cx| {
+        files.update(cx, |files, cx| files.back_to_list(window, cx));
+    })
+}
+
+fn way_back(id: &'static str, words: &'static str) -> Button {
+    Button::new(id, words, Skin::NORMAL)
         .min_h(px(38.))
         .px(px(15.))
         .icon(Icon::Left, icon::SMALL)
-        .child(BACK_TO_END)
+        .child(words)
 }

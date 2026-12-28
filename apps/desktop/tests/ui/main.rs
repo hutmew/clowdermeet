@@ -3,12 +3,16 @@
 
 mod call;
 mod entry;
+mod fake_texts;
+mod fields;
 mod forms;
 mod login;
 mod pages;
+mod player;
 mod records;
 #[path = "../support/mod.rs"]
 mod support;
+mod transcript;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -20,11 +24,12 @@ use clowdermeet_desktop::ui::shared::Shared;
 use clowdermeet_desktop::ui::{AppView, Prefill};
 use clowdermeet_protocol::{GuestEntry, RecordingMode, RecordingState, UnixMillis};
 use futures_util::FutureExt as _;
-use gpui_kit::component::input::InputState;
-use gpui_kit::test::{TestInput, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::base::input::{InputBaseState, InputModeKind};
+use gpui_kit::test::{ElementSnapshot, TestInput, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ElementInputHandler, Entity, Modifiers, Render,
-    Role as Aria, TestAppContext, VisualTestContext, Window, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, ElementInputHandler, Entity, Focusable as _, Modifiers,
+    Render, Role as Aria, TestAppContext, VisualTestContext, WeakEntity, Window, WindowOptions,
+    point, px, size,
 };
 use support::fake::{FakeServer, link};
 use support::mac::Mac;
@@ -190,9 +195,21 @@ pub fn value(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str)
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.find(id).value().unwrap_or_default().to_owned()
+        find(window, id).value().unwrap_or_default().to_owned()
     })
     .unwrap()
+}
+
+/// In a field for longer texts only the frame has the id, and a screen reader hears of what is in it.
+fn find(window: &Window, id: &'static str) -> ElementSnapshot {
+    let found = window.find(id);
+    if found.role().is_some() {
+        return found;
+    }
+    let mut texts = window.elements().into_iter().filter(|element| {
+        element.role() == Some(Aria::MultilineTextInput) && element.path().contains(&id.into())
+    });
+    texts.next().unwrap_or(found)
 }
 
 pub fn is_visible(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> bool {
@@ -205,10 +222,10 @@ pub fn is_visible(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static
 }
 
 /// Speaks to an input the way gpui's macOS window does for the input method.
-pub fn with_ime<R>(
+pub fn with_ime<Kind: InputModeKind, R>(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
-    input: &Entity<InputState>,
+    input: &Entity<InputBaseState<Kind>>,
     act: impl FnOnce(&mut TestInput, &mut App) -> R,
 ) -> R {
     let input = input.clone();
@@ -221,6 +238,67 @@ pub fn with_ime<R>(
         )
     })
     .unwrap()
+}
+
+/// The fields of a page that keeps them to itself, for `with_ime`. It has to be there before they are made.
+pub struct Fields<Kind: InputModeKind>(Rc<RefCell<Vec<WeakEntity<InputBaseState<Kind>>>>>);
+
+impl<Kind: InputModeKind> Fields<Kind> {
+    pub fn watch(cx: &mut TestAppContext) -> Self {
+        let made = Rc::new(RefCell::new(Vec::new()));
+        let fields = Self(made.clone());
+        cx.update(|cx| {
+            cx.observe_new(move |_: &mut InputBaseState<Kind>, _, cx| {
+                made.borrow_mut().push(cx.weak_entity());
+            })
+            .detach();
+        });
+        fields
+    }
+
+    /// The one that has the keyboard.
+    pub fn in_use(
+        &self,
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+    ) -> Entity<InputBaseState<Kind>> {
+        let fields: Vec<_> = self
+            .0
+            .borrow()
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .collect();
+        let found = cx.update_window(window, |_, window, cx| {
+            let mut fields = fields.into_iter();
+            fields.find(|field| field.focus_handle(cx).is_focused(window))
+        });
+        found.unwrap().expect("one of them has the keyboard")
+    }
+}
+
+/// A word that is not finished yet, in place of what is selected.
+pub fn compose<Kind: InputModeKind>(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    input: &Entity<InputBaseState<Kind>>,
+    word: &str,
+) {
+    let end = word.chars().count();
+    with_ime(cx, window, input, |ime, cx| {
+        ime.compose_text(None, word, Some(end..end), cx);
+        assert!(ime.marked_text_range(cx).is_some());
+    });
+    cx.run_until_parked();
+}
+
+pub fn is_composing<Kind: InputModeKind>(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    input: &Entity<InputBaseState<Kind>>,
+) -> bool {
+    with_ime(cx, window, input, |ime, cx| {
+        ime.marked_text_range(cx).is_some()
+    })
 }
 
 pub fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
@@ -279,7 +357,7 @@ pub fn has_focus(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static 
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.find(id).focused() == Some(true)
+        find(window, id).focused() == Some(true)
     })
     .unwrap()
 }
@@ -325,6 +403,9 @@ pub fn recording(mode: RecordingMode, video_started_at: Option<UnixMillis>) -> R
     }
 }
 
-pub fn text(cx: &mut TestAppContext, input: &Entity<InputState>) -> String {
+pub fn text<Kind: InputModeKind>(
+    cx: &mut TestAppContext,
+    input: &Entity<InputBaseState<Kind>>,
+) -> String {
     input.read_with(cx, |input, _| input.value().to_string())
 }

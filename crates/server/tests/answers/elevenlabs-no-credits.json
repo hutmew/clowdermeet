@@ -1,0 +1,10 @@
+{
+  "detail": {
+    "type": "payment_required",
+    "code": "insufficient_credits",
+    "message": "Your account does not have enough credits for this operation.",
+    "status": "insufficient_credits",
+    "request_id": "abc123",
+    "param": null
+  }
+}

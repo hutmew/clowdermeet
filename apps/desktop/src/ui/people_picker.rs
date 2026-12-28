@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use clowdermeet_protocol::{
-    ErrorCode, InvitedId, InvitedPerson, KnownPerson, MAX_CO_HOSTS, MAX_INVITED,
+    ErrorCode, InvitedId, InvitedPerson, KnownPerson, LoginOptions, MAX_CO_HOSTS, MAX_INVITED,
 };
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
@@ -54,8 +54,8 @@ pub struct AddressField {
     typed: String,
     /// Why the last address was not taken.
     problem: Option<SharedString>,
-    /// Whether this server sends mail. None until it has said so.
-    mail: Option<bool>,
+    /// Whether this server sends mail, among others. None until it has said so.
+    offered: Option<LoginOptions>,
     _asking: Task<()>,
     _subscriptions: [Subscription; 2],
 }
@@ -91,7 +91,7 @@ impl AddressField {
                 return;
             };
             let _ = this.update(cx, |this: &mut Self, cx| {
-                this.mail = Some(offered.mail);
+                this.offered = Some(offered);
                 cx.notify();
             });
         });
@@ -100,7 +100,7 @@ impl AddressField {
             field,
             typed: String::new(),
             problem: None,
-            mail: None,
+            offered: None,
             _asking: asking,
             _subscriptions: subscriptions,
         }
@@ -223,7 +223,7 @@ impl Render for AddressField {
             .gap(px(10.))
             .child(div().flex_1().min_w_0().child(self.field.clone()))
             .child(add);
-        let about = self.mail.map(|mail| match mail {
+        let about = self.offered.as_ref().map(|offered| match offered.mail {
             true => words::NO_ACCOUNT_NEEDED,
             false => words::ONLY_ACCOUNTS,
         });
@@ -264,6 +264,12 @@ impl Keep {
             picker: cx.focus_handle(),
             heading: cx.focus_handle(),
         }
+    }
+
+    /// Whether this server has transcripts, see `LoginOptions.texts`. False until it has said so.
+    pub fn has_texts(&self, cx: &App) -> bool {
+        let offered = self.address.read(cx).offered.as_ref();
+        offered.is_some_and(|offered| offered.texts)
     }
 
     /// For the keyboard when what had it goes away: to where people are added. `count` is how many are on the list by

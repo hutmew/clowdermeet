@@ -879,6 +879,7 @@ async fn a_stranger_learns_as_little_as_possible() {
             entry,
             recording_active: recording,
             logged_in_as: None,
+            text_services: None,
         };
         assert_eq!(info, expected);
         for who in [&room.host, &room.co_host, &room.invited] {
@@ -913,7 +914,8 @@ async fn names_are_kept_as_they_were_typed() {
     let (server, room) = asking().await;
     let door = Door::of(&server, &room);
     let long = "あ".repeat(65);
-    for name in ["", "  ", "a\nb", "a\0b", &long] {
+    // The last one has letters, and nobody can see any of them.
+    for name in ["", "  ", "a\nb", "a\0b", &long, "\u{200B}\u{3164} \u{2800}"] {
         assert_eq!(why(&door.try_to_ask((), name).await), INVALID, "{name:?}");
     }
     let body = json!({"name": "参加者E"});

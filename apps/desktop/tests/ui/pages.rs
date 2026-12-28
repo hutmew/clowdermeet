@@ -23,6 +23,7 @@ use gpui_kit::{
     SharedString, TestAppContext, point, px,
 };
 
+use super::support::fake::transcripts::services;
 use super::support::fake::{FakeServer, Question, access, invited, known, link, meeting, token_in};
 use super::support::mac::Mac;
 use super::support::rules::Seat;
@@ -1247,6 +1248,10 @@ fn a_change_that_does_not_work_is_taken_back(cx: &mut TestAppContext) {
     );
     assert!(is_on(cx, window, "guest-entry-ask"));
     click(cx, window, "new-link");
+    assert_eq!(
+        label(cx, window, "question-text").as_deref(),
+        Some(words::meeting::NEW_LINK_TEXT)
+    );
     click(cx, window, "new-link-confirm");
     assert!(is_shown(cx, window, "new-link-question") && is_shown(cx, window, "dialog-problem"));
     server.answers_again(Question::Change);
@@ -1305,6 +1310,40 @@ fn after_a_failure_the_page_finds_out_what_was_saved(cx: &mut TestAppContext) {
     comes_back(cx);
     assert!(is_on(cx, window, "recording-access-everyone"));
     assert!(is_on(cx, window, "guest-entry-open") && is_shown(cx, window, "change-problem"));
+}
+
+/// Before anybody chooses that everybody may see the recordings, they read that the texts go with them.
+#[gpui_kit::test]
+fn the_access_covers_the_texts_where_there_are_some(cx: &mut TestAppContext) {
+    const RECORDINGS: &str =
+        "参加した人は、このミーティングのすべての録画を見たり保存したりできます。";
+    const TEXTS: &str = "発言録と要約があれば、それも読めます。";
+    for has_texts in [false, true] {
+        let server = FakeServer::new(Role::Host);
+        server.set_text_services(has_texts.then(services));
+        let expected = match has_texts {
+            true => format!("{RECORDINGS}{TEXTS}"),
+            false => RECORDINGS.to_owned(),
+        };
+        for page in ["new-meeting", "settings-room"] {
+            let (window, _mac) = open_home(cx, &server);
+            click(cx, window, page);
+            assert!(!is_shown(cx, window, "recording-access-hint"), "{page}");
+            click(cx, window, "recording-access-everyone");
+            let hint = label(cx, window, "recording-access-hint");
+            assert_eq!(hint.as_ref(), Some(&expected), "{page}");
+        }
+    }
+    // A service that is gone leaves what it has made.
+    let server = FakeServer::new(Role::Host);
+    server.set_text_services(Some(services()));
+    server.has_transcript("recording");
+    server.set_text_services(None);
+    let (window, _mac) = open_home(cx, &server);
+    click(cx, window, "new-meeting");
+    click(cx, window, "recording-access-everyone");
+    let hint = label(cx, window, "recording-access-hint").unwrap();
+    assert!(hint.ends_with(TEXTS), "{hint}");
 }
 
 #[gpui_kit::test]

@@ -217,8 +217,11 @@ fn what_the_login_page_knows() {
                 registering,
                 mail: true,
                 contact: Some("help@example.com".into()),
+                texts: true,
             },
-            json!({ "registering": name, "mail": true, "contact": "help@example.com" }),
+            json!({
+                "registering": name, "mail": true, "contact": "help@example.com", "texts": true,
+            }),
         );
     }
     round_trip(
@@ -226,8 +229,9 @@ fn what_the_login_page_knows() {
             registering: RegisteringOffer::Link,
             mail: false,
             contact: None,
+            texts: false,
         },
-        json!({ "registering": "link", "mail": false, "contact": null }),
+        json!({ "registering": "link", "mail": false, "contact": null, "texts": false }),
     );
 }
 
@@ -726,6 +730,7 @@ fn join() {
             entry: GuestEntry::Open,
             recording_active: Some(true),
             logged_in_as: Some("参加者B".into()),
+            text_services: Some(text_services()),
         },
         json!({
             "room_title": "定例ミーティング",
@@ -733,6 +738,7 @@ fn join() {
             "entry": "open",
             "recording_active": true,
             "logged_in_as": "参加者B",
+            "text_services": text_services_json(),
         }),
     );
     round_trip(
@@ -742,6 +748,7 @@ fn join() {
             entry: GuestEntry::Ask,
             recording_active: None,
             logged_in_as: None,
+            text_services: None,
         },
         json!({
             "room_title": "定例ミーティング",
@@ -749,21 +756,24 @@ fn join() {
             "entry": "ask",
             "recording_active": null,
             "logged_in_as": null,
+            "text_services": null,
         }),
     );
     round_trip(
         JoinRequest {
             display_name: "参加者B".into(),
             request: None,
+            names_services: false,
         },
-        json!({ "display_name": "参加者B", "request": null }),
+        json!({ "display_name": "参加者B", "request": null, "names_services": false }),
     );
     round_trip(
         JoinRequest {
             display_name: "参加者C".into(),
             request: Some(RequestToken("q".into())),
+            names_services: true,
         },
-        json!({ "display_name": "参加者C", "request": "q" }),
+        json!({ "display_name": "参加者C", "request": "q", "names_services": true }),
     );
     round_trip(
         JoinResponse {
@@ -887,7 +897,9 @@ fn recording_list() {
                     file("composite.mp4", RecordingFileKind::CompositeVideo),
                     file("manifest.json", RecordingFileKind::Manifest),
                 ],
+                texts: RecordingTexts::default(),
             }],
+            text_services: Some(text_services()),
         },
         json!({
             "recordings": [{
@@ -910,8 +922,318 @@ fn recording_list() {
                     { "name": "composite.mp4", "size_bytes": 7, "kind": { "type": "composite_video" } },
                     { "name": "manifest.json", "size_bytes": 7, "kind": { "type": "manifest" } },
                 ],
+                "texts": {
+                    "told_speech": false,
+                    "told_summary": false,
+                    "transcript": { "status": "none" },
+                    "summary": { "status": "none" },
+                    "version": "",
+                },
             }],
+            "text_services": text_services_json(),
         }),
+    );
+}
+
+fn text_services() -> TextServices {
+    let service = |name: &str, outside| TextService {
+        name: name.into(),
+        outside,
+    };
+    TextServices {
+        speech: service("ElevenLabs", true),
+        summary: Some(service("Anthropic", true)),
+    }
+}
+
+fn text_services_json() -> Value {
+    json!({
+        "speech": { "name": "ElevenLabs", "outside": true },
+        "summary": { "name": "Anthropic", "outside": true },
+    })
+}
+
+#[test]
+fn services_for_texts() {
+    round_trip(text_services(), text_services_json());
+    let speech = TextService {
+        name: "Microsoft Azure".into(),
+        outside: false,
+    };
+    round_trip(
+        TextServices {
+            speech,
+            summary: None,
+        },
+        json!({ "speech": { "name": "Microsoft Azure", "outside": false }, "summary": null }),
+    );
+}
+
+#[test]
+fn texts_of_a_recording() {
+    round_trip(
+        RecordingTexts::default(),
+        json!({
+            "told_speech": false,
+            "told_summary": false,
+            "transcript": { "status": "none" },
+            "summary": { "status": "none" },
+            "version": "",
+        }),
+    );
+    round_trip(
+        RecordingTexts {
+            told_speech: true,
+            told_summary: false,
+            transcript: TranscriptState::Complete {
+                lines: 132,
+                has_holes: true,
+                may_fill: true,
+                making: Some(Making {
+                    whole: false,
+                    state: MakingState::Working { percent: 40 },
+                }),
+            },
+            summary: SummaryState::Complete,
+            version: "t1-3-9000".into(),
+        },
+        json!({
+            "told_speech": true,
+            "told_summary": false,
+            "transcript": {
+                "status": "complete",
+                "lines": 132,
+                "has_holes": true,
+                "may_fill": true,
+                "making": { "whole": false, "state": { "status": "working", "percent": 40 } },
+            },
+            "summary": { "status": "complete" },
+            "version": "t1-3-9000",
+        }),
+    );
+}
+
+#[test]
+fn states_of_texts() {
+    round_trip(TranscriptState::Waiting, json!({ "status": "waiting" }));
+    round_trip(
+        TranscriptState::Working { percent: 7 },
+        json!({ "status": "working", "percent": 7 }),
+    );
+    round_trip(
+        TranscriptState::Complete {
+            lines: 0,
+            has_holes: false,
+            may_fill: false,
+            making: None,
+        },
+        json!({
+            "status": "complete", "lines": 0, "has_holes": false, "may_fill": false, "making": null,
+        }),
+    );
+    let (reason, again_at) = (TextFailure::DailyLimit, Some(UnixMillis(9_000)));
+    let failed = json!({ "status": "failed", "reason": "daily_limit", "again_at": 9000 });
+    round_trip(TranscriptState::Failed { reason, again_at }, failed.clone());
+    round_trip(MakingState::Failed { reason, again_at }, failed.clone());
+    round_trip(SummaryState::Failed { reason, again_at }, failed);
+    round_trip(
+        Making {
+            whole: true,
+            state: MakingState::Waiting,
+        },
+        json!({ "whole": true, "state": { "status": "waiting" } }),
+    );
+    round_trip(SummaryState::Working, json!({ "status": "working" }));
+    for (reason, name) in [
+        (TextFailure::ServiceRefused, "service_refused"),
+        (TextFailure::ServiceLimit, "service_limit"),
+        (TextFailure::ServiceUnavailable, "service_unavailable"),
+        (TextFailure::ServiceChanged, "service_changed"),
+        (TextFailure::NoService, "no_service"),
+        (TextFailure::DailyLimit, "daily_limit"),
+        (TextFailure::FilesMissing, "files_missing"),
+        (TextFailure::TooLong, "too_long"),
+        (TextFailure::Declined, "declined"),
+        (TextFailure::Internal, "internal"),
+    ] {
+        round_trip(reason, json!(name));
+    }
+}
+
+#[test]
+fn transcript() {
+    let (first, second) = (ParticipantId("p1".into()), ParticipantId("p2".into()));
+    round_trip(
+        Transcript {
+            room_title: "定例ミーティング".into(),
+            recording: RecordingSummary {
+                id: RecordingId("rec1".into()),
+                video: RecordedVideo::None,
+                started_at: UnixMillis(1_000),
+                ended_at: UnixMillis(9_000),
+                interrupted: false,
+                files: Vec::new(),
+                texts: RecordingTexts::default(),
+            },
+            text_services: Some(text_services()),
+            terms: vec!["田んぼの生き物図鑑".into()],
+            speakers: vec![Speaker {
+                participant_id: first.clone(),
+                display_name: "参加者A".into(),
+            }],
+            lines: vec![TranscriptLine {
+                id: LineId(7),
+                participant_id: first.clone(),
+                start_ms: 3_000,
+                end_ms: 4_500,
+                text: "こんばんは。".into(),
+                corrected: true,
+            }],
+            holes: vec![Hole {
+                participant_id: second,
+                start_ms: 5_000,
+                end_ms: 6_000,
+            }],
+            summary: Some(Summary {
+                made_at: UnixMillis(20_000),
+                outdated: true,
+                overview: "あいさつをした。".into(),
+                topics: vec![Topic {
+                    title: "あいさつ".into(),
+                    text: "はじめに名乗った。".into(),
+                    start_ms: Some(3_000),
+                }],
+                mentions: vec![Mention {
+                    name: "田んぼの生き物図鑑".into(),
+                    note: "子どものころに読んだ本".into(),
+                    start_ms: None,
+                }],
+                decisions: vec![Decision {
+                    text: "また集まる".into(),
+                    start_ms: Some(4_000),
+                }],
+                actions: vec![NextAction {
+                    text: "写真を送る".into(),
+                    who: Some("参加者A".into()),
+                    start_ms: None,
+                }],
+            }),
+        },
+        json!({
+            "room_title": "定例ミーティング",
+            "recording": {
+                "id": "rec1",
+                "video": "none",
+                "started_at": 1000,
+                "ended_at": 9000,
+                "interrupted": false,
+                "files": [],
+                "texts": {
+                    "told_speech": false,
+                    "told_summary": false,
+                    "transcript": { "status": "none" },
+                    "summary": { "status": "none" },
+                    "version": "",
+                },
+            },
+            "text_services": text_services_json(),
+            "terms": ["田んぼの生き物図鑑"],
+            "speakers": [{ "participant_id": "p1", "display_name": "参加者A" }],
+            "lines": [{
+                "id": 7,
+                "participant_id": "p1",
+                "start_ms": 3000,
+                "end_ms": 4500,
+                "text": "こんばんは。",
+                "corrected": true,
+            }],
+            "holes": [{ "participant_id": "p2", "start_ms": 5000, "end_ms": 6000 }],
+            "summary": {
+                "made_at": 20000,
+                "outdated": true,
+                "overview": "あいさつをした。",
+                "topics": [
+                    { "title": "あいさつ", "text": "はじめに名乗った。", "start_ms": 3000 },
+                ],
+                "mentions": [{
+                    "name": "田んぼの生き物図鑑",
+                    "note": "子どものころに読んだ本",
+                    "start_ms": null,
+                }],
+                "decisions": [{ "text": "また集まる", "start_ms": 4000 }],
+                "actions": [{ "text": "写真を送る", "who": "参加者A", "start_ms": null }],
+            },
+        }),
+    );
+}
+
+#[test]
+fn ordering_and_correcting_texts() {
+    round_trip(
+        MakeTranscriptRequest {
+            terms: vec!["参加者A".into()],
+            summary: true,
+            replace: false,
+            shown: text_services(),
+        },
+        json!({
+            "terms": ["参加者A"],
+            "summary": true,
+            "replace": false,
+            "shown": text_services_json(),
+        }),
+    );
+    round_trip(
+        TextOrder {
+            shown: text_services(),
+        },
+        json!({ "shown": text_services_json() }),
+    );
+    round_trip(
+        CorrectionRequest {
+            lines: vec![Correction {
+                id: LineId(7),
+                text: "こんばんは。".into(),
+                was: "こんばんわ。".into(),
+            }],
+        },
+        json!({ "lines": [{ "id": 7, "text": "こんばんは。", "was": "こんばんわ。" }] }),
+    );
+    round_trip(
+        Corrected {
+            lines: vec![TranscriptLine {
+                id: LineId(7),
+                participant_id: ParticipantId("p1".into()),
+                start_ms: 0,
+                end_ms: 1,
+                text: "こんばんは。".into(),
+                corrected: true,
+            }],
+            late: vec![LineId(8)],
+        },
+        json!({
+            "lines": [{
+                "id": 7, "participant_id": "p1", "start_ms": 0, "end_ms": 1, "text": "こんばんは。",
+                "corrected": true,
+            }],
+            "late": [8],
+        }),
+    );
+}
+
+/// An app from before cannot show to whom something may go, and does not say so either.
+#[test]
+fn whoever_does_not_name_the_services_counts_as_not_naming_them() {
+    let join = json!({ "display_name": "参加者A", "request": null });
+    let join: JoinRequest = serde_json::from_value(join).unwrap();
+    assert!(!join.names_services);
+    let rejoin: RejoinRequest = serde_json::from_value(json!({})).unwrap();
+    assert!(!rejoin.names_services);
+    round_trip(
+        RejoinRequest {
+            names_services: true,
+        },
+        json!({ "names_services": true }),
     );
 }
 
@@ -1033,6 +1355,7 @@ fn room_metadata() {
         recording: RecordingState::Stopping,
         recording_access: RecordingAccess::Everyone,
         guest_entry: GuestEntry::Open,
+        text_services: Some(text_services()),
     };
     assert_eq!(
         RoomMetadata::from_json(&metadata.to_json()).unwrap(),
@@ -1044,12 +1367,14 @@ fn room_metadata() {
             "recording": { "status": "stopping" },
             "recording_access": "everyone",
             "guest_entry": "open",
+            "text_services": text_services_json(),
         }),
     );
     let never_set = RoomMetadata::from_json("").unwrap();
     assert_eq!(never_set.recording, RecordingState::Idle);
     assert_eq!(never_set.recording_access, RecordingAccess::Hosts);
     assert_eq!(never_set.guest_entry, GuestEntry::Ask);
+    assert_eq!(never_set.text_services, None);
     assert!(RoomMetadata::from_json("not json").is_err());
 }
 
@@ -1063,6 +1388,7 @@ fn room_metadata_from_before_guest_entry() {
             recording: RecordingState::Starting,
             recording_access: RecordingAccess::Everyone,
             guest_entry: GuestEntry::Ask,
+            text_services: None,
         },
     );
 }

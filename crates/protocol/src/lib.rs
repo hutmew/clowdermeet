@@ -11,7 +11,7 @@
 //! |---|---|---|---|
 //! | login | a cookie that scripts cannot read | the [`LoginToken`] in the header [`LOGIN_HEADER`] | all rights of the account, but see below |
 //! | room session | the [`SessionToken`] as `Authorization: Bearer` | the same | being this participant, and a guest's rights in this one room |
-//! | file cookie | set by `join` and `rejoin` | not used | the same guest's rights, for the files of recordings only |
+//! | file cookie | set by `join` and `rejoin` | not used | the same guest's rights, for the files of recordings and their transcripts as a file only |
 //! | request to come in | a [`RequestToken`] in the body of three routes | the same | learning its outcome, taking it back, and joining with it once |
 //!
 //! With the header the server does not look at the login cookie, also if the login in the header does not work.
@@ -102,11 +102,21 @@
 //! | `POST /invites/{invite}/requests/check` | who has link and request. A login is optional | [`EntryRequestProof`] | [`EntryAnswer`] | 404 |
 //! | `POST /invites/{invite}/requests/withdraw` | who has link and request | [`EntryRequestProof`] | 204, also if there is no such request | 404 |
 //! | `POST /invites/{invite}/join` | who has the link. A login is optional | [`JoinRequest`] | [`JoinResponse`], sets the file cookie. Always a new participant | 404, 400, 403 `must_ask`, 403 `entry_closed`, 503 |
-//! | `POST /rooms/{room_id}/rejoin` | every room session of the room. A login is optional | | [`JoinResponse`], sets the file cookie | 401 `unauthorized`, 403, for a guest who was away for more than 10 minutes also 403 `must_ask` and 403 `entry_closed`, 503 |
+//! | `POST /rooms/{room_id}/rejoin` | every room session of the room. A login is optional | [`RejoinRequest`], can be missing | [`JoinResponse`], sets the file cookie | 400, 401 `unauthorized`, 403, for a guest who was away for more than 10 minutes also 403 `must_ask` and 403 `entry_closed`, 503 |
 //! | `PUT /rooms/{room_id}/recording` | host, co-hosts | [`StartRecordingRequest`] | [`RecordingState`] | 401 `unauthorized`, 403, 400, 409, 503 |
 //! | `DELETE /rooms/{room_id}/recording` | host, co-hosts | | [`RecordingState`] | 401 `unauthorized`, 403 |
 //! | `GET /rooms/{room_id}/recordings` | host, co-hosts, and everybody else of the room if [`RecordingAccess`] says so | | [`RecordingList`] | 401 `unauthorized`, 403 |
 //! | `GET /recordings/{id}/files/{name}` | the same, see [`RecordingFile`] | | the file, or the part of it that `Range` asks for | 401 `unauthorized`, 403, 404, 416 without a body if the file has no such part |
+//! | `GET /rooms/{room_id}/recordings/{recording_id}/transcript` | host, co-hosts, and everybody else of the room if [`RecordingAccess`] says so | | [`Transcript`], also if there is none yet | 401 `unauthorized`, 403, 404 |
+//! | `POST /rooms/{room_id}/recordings/{recording_id}/transcript` | host, co-hosts | [`MakeTranscriptRequest`] | 202 [`RecordingTexts`] | 401 `unauthorized`, 403, 404, 400, 409 `conflict` if `shown` is not what the server has today, for a summary without a summary service, if one is waiting or being made, new or missing parts, and without `replace` if one is there, also one that has failed. 429 `too_often` |
+//! | `POST /rooms/{room_id}/recordings/{recording_id}/transcript/retry` | host, co-hosts | [`TextOrder`] | 202 [`RecordingTexts`] | 401 `unauthorized`, 403, 404, 400, 409 `conflict` if `shown` is not what the server has today, if nothing has failed and nothing is missing, or if it was begun with another service. 429 `too_often` |
+//! | `DELETE /rooms/{room_id}/recordings/{recording_id}/transcript/making` | host, co-hosts | | 204. Ends what is being made and throws away what has failed. A first one is gone then, a new one goes and the one from before stays, missing parts stay missing. Also if there is nothing of the kind | 401 `unauthorized`, 403, 404 |
+//! | `DELETE /rooms/{room_id}/recordings/{recording_id}/transcript` | host, co-hosts | | 204, with its summary and with whatever is being made. Also if there is none | 401 `unauthorized`, 403, 404 |
+//! | `PUT /rooms/{room_id}/recordings/{recording_id}/transcript/lines` | host, co-hosts | [`CorrectionRequest`] | [`Corrected`]. A line with an empty text is gone from then on. What somebody else has changed in the meantime is left as it is and named | 401 `unauthorized`, 403, 404, 400, 409 `conflict` if there is no transcript to read, or a whole new one waits or is made |
+//! | `POST /rooms/{room_id}/recordings/{recording_id}/summary` | host, co-hosts | [`TextOrder`] | 202 [`RecordingTexts`] | 401 `unauthorized`, 403, 404, 400, 409 `conflict` if `shown` is not what the server has today, without a summary service, without a transcript to read, for one without lines, if one is being made, or a whole new transcript is. 429 `too_often` |
+//! | `DELETE /rooms/{room_id}/recordings/{recording_id}/summary/making` | host, co-hosts | | 204. Ends the one that is being made or throws away that it has failed. The older one stays | 401 `unauthorized`, 403, 404 |
+//! | `DELETE /rooms/{room_id}/recordings/{recording_id}/summary` | host, co-hosts | | 204, also if there is none | 401 `unauthorized`, 403, 404 |
+//! | `GET /recordings/{recording_id}/transcript.txt` | the same as for reading it, also with the file cookie | `?utc_offset=` minutes that the clock of whoever reads it is ahead of UTC, 0 without it, from -840 to 840 | the transcript as `text/plain; charset=utf-8`, with a file name | 401 `unauthorized`, 403, 404 also if there is none to read, 400 |
 //! | `POST /livekit/webhook` | the media server, with its signature | | | 401 `unauthorized` |
 //! | `POST /egress/clock` | the page that Egress records, with its token for the media server | | [`RecordingClock`] | 401 `unauthorized`, 404 if nothing is recorded |
 //!
@@ -123,6 +133,17 @@
 //!   invites somebody whether an address has an account, because nothing else can.
 //! - An address counts as proven once a code from a mail to it was right. Only then a new password can go there by
 //!   mail, and only then the account gets the invitations that wait for this address.
+//! - Everything about a transcript and its summary is asked for with the room in the address. 404 means there that the room
+//!   has no such recording, or that it is not over. The one exception is the file for saving: it stands below
+//!   `/api/recordings`, where the file cookie is sent.
+//! - Whoever orders a text sends along in `shown` which services they were told of. The server sends nothing to a service
+//!   under another name: if they are not those of today, it is 409. After a 409 a client loads the list of the recordings
+//!   again and finds there what has happened.
+//! - An order for a text can be 429 `too_often`: an account has 30 in an hour, all three kinds together. How much is sent
+//!   to the services in a day has a limit of its own, and what reaches it stops with [`TextFailure::DailyLimit`].
+//! - `names_services` in [`JoinRequest`] and [`RejoinRequest`] is the word of a client that it shows people to whom their
+//!   audio and what they say may go. A client from before does not send it, and then a recording with this person in it
+//!   counts as not announced. The body of `rejoin` can be missing for the same reason.
 //! - `too_often` always has `wait_seconds`, and `address_unknown` has `email`.
 //! - The two steps that end with a login have two routes each. `POST /registrations/finish` and
 //!   `POST /password-resets/finish` are for browsers and answer with cookies, those below `/app-logins` are for the
@@ -153,8 +174,9 @@
 //!   are there for whoever has lost an account.
 //! - Neither the invite nor a request to come in is worth anything as `Bearer`.
 //! - Titles have 1 to 200 characters, names 1 to 64, passwords 15 to 128, and addresses at most 254. These are
-//!   code points of Unicode, and white space at the ends of titles, names and addresses does not count. The name
-//!   of an account is 400 too if a character in it changes the direction of the text.
+//!   code points of Unicode, and white space at the ends of titles, names and addresses does not count. A title or a
+//!   name in which nothing can be seen is 400. The name of an account is 400 too if a character in it changes the
+//!   direction of the text.
 //! - An address is the same in every spelling: in capital letters, in full width, with its domain in Japanese letters. The
 //!   answers have it in the one form in which it is stored. Only for the host who has typed it, in [`InvitedPerson`],
 //!   [`KnownPerson`] and with `address_unknown`, a Japanese domain is in its letters. Whoever registers or changes
@@ -177,7 +199,9 @@ mod manifest;
 mod recording;
 mod registering;
 mod room;
+mod transcript;
 pub mod typescript;
+pub mod unseen;
 
 pub use account::{
     Account, AccountList, AppChangePasswordRequest, AppLoginApproval, AppLoginRequest,
@@ -193,9 +217,9 @@ pub use entry::{
 pub use error::{ApiError, ErrorCode};
 pub use ids::{
     AccountId, AppLoginCode, AppLoginVerifier, DeviceMark, EntryRequestId, InviteToken, InvitedId,
-    LivekitToken, LoginId, LoginToken, MailCode, ParticipantId, Password, PasswordLinkToken,
-    ProofToken, RecordingId, RegistrationLinkId, RegistrationLinkToken, RequestToken, RoomId,
-    SessionToken, UnixMillis,
+    LineId, LivekitToken, LoginId, LoginToken, MailCode, ParticipantId, Password,
+    PasswordLinkToken, ProofToken, RecordingId, RegistrationLinkId, RegistrationLinkToken,
+    RequestToken, RoomId, SessionToken, UnixMillis,
 };
 pub use manifest::{AudioTrack, CompositeVideo, Gap, RecordingManifest};
 pub use recording::{
@@ -214,5 +238,12 @@ pub use room::{
     CreateRoomRequest, GuestEntry, GuestEntrySetting, InviteInfo, InvitedAddress, InvitedPerson,
     InvitedSetting, JoinRequest, JoinResponse, LinkReplaced, MAX_CO_HOSTS, MAX_INVITED, Meeting,
     MeetingControl, MeetingList, ParticipantAttributes, RecordingAccess, RecordingAccessSetting,
-    RemovalRequest, Role, RoomMetadata,
+    RejoinRequest, RemovalRequest, Role, RoomMetadata,
+};
+pub use transcript::{
+    Corrected, Correction, CorrectionRequest, Decision, Hole, MAX_CORRECTIONS, MAX_LINE_LENGTH,
+    MAX_TERM_LENGTH, MAX_TERM_WORDS, MAX_TERMS, MakeTranscriptRequest, Making, MakingState,
+    Mention, NextAction, RecordingTexts, Speaker, Summary, SummaryState, TermsProblem, TextFailure,
+    TextOrder, TextService, TextServices, Topic, Transcript, TranscriptLine, TranscriptState,
+    clean_terms,
 };

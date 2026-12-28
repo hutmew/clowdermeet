@@ -1,5 +1,7 @@
 //! The real program on a real media stack, killed and started again. Takes about eight minutes:
 //! `scripts/with-stack.sh cargo test -p clowdermeet-server --test restart -- --ignored --nocapture`
+//!
+//! Transcripts need no media stack, because their recording is there already. They run with all other tests.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -9,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use clowdermeet_protocol::*;
 use livekit::prelude::ConnectionState;
+use reqwest::{Method, StatusCode};
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 
@@ -16,7 +20,9 @@ mod support;
 use support::clicks::{fits, sound};
 use support::live::sound::{random, read_wav};
 use support::live::{Api, Client, InCall, account, running_egress, var, video_running};
-use support::program::program_in;
+use support::program::{InItsPlace, program_in};
+use support::services::{Misbehaviour, PretendServices, VOICES, Wanted};
+use support::{fakes, texts};
 
 /// The stack has one address for the server.
 static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -638,4 +644,154 @@ async fn a_second_server_leaves_a_running_recording_alone() {
     assert!(!recording.interrupted);
     assert!(check(&recording) > 18.0);
     meeting.leave().await;
+}
+
+/// Nobody asks for anything after the server was killed, and nobody who reads sees that it was.
+#[tokio::test]
+async fn transcripts_go_on_where_the_server_was_killed() {
+    const PEOPLE: usize = 10;
+    /// As many parcels as the service takes at the same moment.
+    const AT_ONCE: usize = 4;
+    const WRITTEN: usize = 3;
+
+    let services = PretendServices::start().await;
+    let of_today = Some(texts::text_settings("elevenlabs", true));
+    let mut server = fakes::server_with(|config| config.texts = of_today).await;
+    let room = server.room().await;
+    let voices = (0..PEOPLE).map(|number| fakes::Voice {
+        participant_id: ParticipantId(format!("p{number}")),
+        display_name: "参加者A".into(),
+        // One after the other, each for a second.
+        samples: VOICES[number % VOICES.len()]
+            .speaks(12., &[(number as f64 + 1., number as f64 + 2.)]),
+    });
+    *server.audio.voices.lock().unwrap() = voices.collect();
+    server.put(&room.host, "audio").await;
+    server.delete(&room.host).await;
+    let id = server.recordings(&room.host).await.pop().unwrap().id;
+    let shown: RecordingList =
+        (server.ask(Method::GET, &room.path("recordings"), &room.host, None)).await;
+    let path = |rest: &str| room.path(&format!("recordings/{id}/{rest}"));
+
+    let sent = |wanted| {
+        let asked = services.asked();
+        for one in &asked {
+            assert_eq!(one.complaint, None);
+        }
+        asked.iter().filter(|one| one.wanted == wanted).count()
+    };
+    let is_line_of_its_speaker = |line: &TranscriptLine| {
+        let number: usize = line.participant_id.0[1..].parse().unwrap();
+        let begins = (number as u64 + 1) * 1_000;
+        assert_eq!(line.text, VOICES[number % VOICES.len()].sentence(1));
+        assert!(
+            (begins - 500..begins + 500).contains(&line.start_ms),
+            "{line:?}"
+        );
+        number
+    };
+
+    let mut running = InItsPlace::of(&mut server, &services, &[]).await;
+    let mut before: Option<(Vec<TranscriptLine>, Option<Summary>)> = None;
+    for round in 1..=2 {
+        let first = (0..WRITTEN).map(|_| Misbehaviour::Late(Duration::ZERO));
+        let then = (0..AT_ONCE).map(|_| Misbehaviour::Silence);
+        services.misbehave_at(Wanted::Transcript, first.chain(then));
+        services.misbehave_at(Wanted::Summary, [Misbehaviour::Silence]);
+        let order = json!({
+            "terms": [], "summary": true, "replace": round == 2, "shown": shown.text_services,
+        });
+        let address = path("transcript");
+        let ordered = server.call(Method::POST, &address, &room.host, Some(order));
+        let ordered = ordered.await;
+        assert_eq!(ordered.0, StatusCode::ACCEPTED, "{}", ordered.1);
+        let parcels = async |state: &str| {
+            let of_new =
+                "transcript_id = (select id from transcripts order by asked_at desc limit 1)";
+            let count = format!(
+                "select count(*) from transcript_parcels where state = '{state}' and {of_new}"
+            );
+            server.count(&count).await as usize
+        };
+        let sent_before = (round - 1) * (PEOPLE + AT_ONCE);
+        let is_in_the_middle = async || {
+            parcels("written").await == WRITTEN
+                && sent(Wanted::Transcript) == sent_before + WRITTEN + AT_ONCE
+        };
+        server.until("it is in the middle", is_in_the_middle).await;
+        running.kill().await;
+
+        // Late enough that the old one can be read in the meantime.
+        let rest = (0..PEOPLE - WRITTEN).map(|_| Misbehaviour::Late(Duration::from_millis(300)));
+        services.misbehave_at(Wanted::Transcript, rest);
+        running = InItsPlace::of(&mut server, &services, &[]).await;
+        if let Some(before) = &before {
+            let read: Transcript = server
+                .ask(Method::GET, &path("transcript"), &room.host, None)
+                .await;
+            assert_eq!((&read.lines, &read.summary), (&before.0, &before.1));
+            let TranscriptState::Complete { making, .. } = read.recording.texts.transcript else {
+                panic!("{:?}", read.recording.texts);
+            };
+            let Some(Making {
+                whole: true,
+                state: MakingState::Working { percent },
+            }) = making
+            else {
+                panic!("{making:?}");
+            };
+            assert!(percent >= 30, "{percent}");
+        }
+        let parcels = "select count(*) from transcript_parcels where state <> 'written'";
+        server
+            .until("all are written", async || server.count(parcels).await == 0)
+            .await;
+        // Those that were under way are paid twice, and no other one.
+        assert_eq!(sent(Wanted::Transcript), sent_before + PEOPLE + AT_ONCE);
+
+        // The same in the middle of its summary.
+        server
+            .until("the summary is under way", async || {
+                sent(Wanted::Summary) == 2 * round - 1
+            })
+            .await;
+        running.kill().await;
+        running = InItsPlace::of(&mut server, &services, &[]).await;
+        let summaries = "select count(*) from summaries where state = 'done' and tries = 2";
+        server
+            .until("there is a summary", async || {
+                server.count(summaries).await == 1
+            })
+            .await;
+        assert_eq!(sent(Wanted::Summary), 2 * round);
+
+        let read: Transcript = server
+            .ask(Method::GET, &path("transcript"), &room.host, None)
+            .await;
+        let lines: Vec<usize> = read.lines.iter().map(is_line_of_its_speaker).collect();
+        assert_eq!(
+            lines,
+            (0..PEOPLE).collect::<Vec<_>>(),
+            "each once, and in order"
+        );
+        assert!(!read.lines.iter().any(|line| line.corrected));
+        assert_eq!(server.count("select count(*) from transcripts").await, 1);
+        let line = &read.lines[0];
+        let line = json!({"lines": [{"id": line.id, "was": line.text, "text": "直した"}]});
+        let path = path("transcript/lines");
+        let corrected = server
+            .call(Method::PUT, &path, &room.host, Some(line))
+            .await;
+        assert_eq!(corrected.0, StatusCode::OK, "{}", corrected.1);
+        let path = room.path(&format!("recordings/{id}/transcript"));
+        let read: Transcript = server.ask(Method::GET, &path, &room.host, None).await;
+        assert_eq!(read.lines[0].text, "直した");
+        before = Some((read.lines, read.summary));
+    }
+    server
+        .until("the service keeps nothing", async || {
+            services.kept().is_empty()
+        })
+        .await;
+    running.kill().await;
 }

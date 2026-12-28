@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { isComposing } from "../hooks";
 import { firstLook, narrowWindow, withLayout, withPin, type Look } from "./look";
 import type { RoomActions } from "./room";
 
@@ -35,9 +36,11 @@ export function useLook(): LookActions & { look: Look; isNarrow: () => boolean }
   }, [actions]);
 
   useEffect(() => {
-    const press = ({ key, metaKey, ctrlKey, altKey, isComposing, target }: KeyboardEvent) => {
-      if (isComposing || document.querySelector("dialog[open], [role=menu]")) return;
-      if (key === "Escape") return actions.setPanel(null);
+    const press = (event: KeyboardEvent) => {
+      if (isComposing(event) || document.querySelector("dialog[open], [role=menu]")) return;
+      const { key, metaKey, ctrlKey, altKey, target, defaultPrevented } = event;
+      // A field in the panel may have used it to give something up.
+      if (key === "Escape") return defaultPrevented ? undefined : actions.setPanel(null);
       if (metaKey || ctrlKey || altKey) return;
       if (target instanceof Element && target.matches("input, select, textarea")) return;
       if (key === "1") actions.setLayout("grid");

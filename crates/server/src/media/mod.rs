@@ -9,4 +9,6 @@ mod routes;
 mod rules;
 
 pub use control::{Control, Timing};
-pub(crate) use routes::{file_cookie, routes};
+pub(crate) use routes::{
+    file_cookie, require_control, require_file_of, require_recordings, routes,
+};

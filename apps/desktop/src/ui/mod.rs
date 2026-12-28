@@ -9,11 +9,11 @@ pub mod captions;
 pub mod choice;
 mod clause;
 pub mod create;
-mod dates;
+pub mod dates;
 pub mod devices;
 pub mod dialog;
 pub mod ended;
-mod field;
+pub mod field;
 pub mod files;
 pub mod forgot;
 mod frame;
@@ -48,6 +48,7 @@ mod space;
 mod text;
 pub mod theme;
 mod toast;
+pub mod transcript;
 mod video;
 pub mod words;
 
@@ -205,6 +206,16 @@ impl AppView {
                 self.say_no_more(cx);
                 let from = RecordsFrom::Call(ending);
                 let records = cx.new(|cx| Records::new(from, shared, window, cx));
+                self.show(records, window, cx);
+            }
+            Go::Transcript { ending, recording } => {
+                self.say_no_more(cx);
+                let from = RecordsFrom::Call(ending);
+                let records = cx.new(|cx| {
+                    let mut records = Records::new(from, shared, window, cx);
+                    records.read(recording, window, cx);
+                    records
+                });
                 self.show(records, window, cx);
             }
             Go::Settings => self.open_gate(Wanted::Settings, window, cx),

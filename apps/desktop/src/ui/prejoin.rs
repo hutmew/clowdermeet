@@ -29,6 +29,7 @@ use super::parts::{eyebrow, tag};
 use super::shared::Shared;
 use super::space::Space;
 use super::theme::{self, Type, Typed as _};
+use super::words::transcript::told_sentence;
 use super::words::{GO_HOME, account as login_words, entry as words, role_name};
 use super::{Entered, Go, Pace, Prefill};
 use crate::api::Failure;
@@ -528,6 +529,12 @@ impl Prejoin {
         self.recording() == Some(true)
     }
 
+    /// Where audio and words may go. It stands on the page only together with the recording.
+    fn told(&self) -> Option<String> {
+        let info = self.info().filter(|_| self.is_recorded())?;
+        told_sentence(info.text_services.as_ref())
+    }
+
     fn shown(&self) -> Shown {
         match &self.invite {
             Invite::Asking => Shown::Checking,
@@ -773,7 +780,7 @@ impl Prejoin {
         }
         parts.extend(self.render_request());
         if self.is_recorded() {
-            let text = Failure::Recorded.to_string();
+            let text = Failure::Recorded.to_string() + &self.told().unwrap_or_default();
             parts.push(problem("recording-warning", text).into_any_element());
         }
         if self.is_elsewhere(cx) {

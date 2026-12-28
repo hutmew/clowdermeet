@@ -24,6 +24,7 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use crate::recording::Recording;
 pub use crate::recording::{read_manifest, recover, write_manifest};
 pub use crate::video::{finish_video, finished_name, pieces_of, rescued_name};
+pub use crate::wav::AudioFile;
 
 #[derive(Clone, Debug)]
 pub struct RecorderConfig {

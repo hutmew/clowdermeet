@@ -37,6 +37,23 @@ test("it starts without the side panel, and shows nothing that the app cannot do
   await expect(host.getByRole("menuitem").last()).toHaveText("ソースコード");
 });
 
+test("Escape leaves the side panel open if something in it has used the key already", async ({ person }) => {
+  const host = await person("A");
+  await join(host, await createRoom(host), "司会");
+  await openPeople(host);
+  const button = panel(host).getByRole("button", { name: "招待リンクをコピー" });
+  // As a field does that gives up what was typed.
+  await button.evaluate((element) =>
+    element.addEventListener("keydown", (event) => event.preventDefault(), { once: true }),
+  );
+  await button.press("Escape");
+  // It would be gone by the next picture.
+  await host.evaluate(() => new Promise((next) => requestAnimationFrame(next)));
+  await expect(panel(host)).toBeVisible();
+  await button.press("Escape");
+  await expect(panel(host)).toHaveCount(0);
+});
+
 test("the keyboard goes into the side panel that it has opened, and never behind it", async ({ person }) => {
   const host = await person("A");
   const guest = await person();
@@ -112,7 +129,9 @@ test("the running time goes on after a reload", async ({ person }) => {
     return minutes! * 60 + rest!;
   };
   expect(await seconds()).toBeLessThan(5);
-  await expect.poll(seconds).toBeGreaterThan(5);
+  // The server tells its time in whole seconds. The page asks for it anew after a reload, and what it then shows can be
+  // up to a second behind what it has shown before.
+  await expect.poll(seconds).toBeGreaterThan(6);
   await host.reload();
   await expect(host.getByRole("button", { name: "退出" })).toBeVisible();
   expect(await seconds()).toBeGreaterThan(5);

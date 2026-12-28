@@ -2191,7 +2191,8 @@ async fn a_server_without_mail() {
         // The last two are from the time when there was mail.
         let_register(&server, who, "{example.com}").await;
         let options: Value = server.ask(Method::GET, "/api/login", (), None).await;
-        let expected = json!({"registering": "link", "mail": false, "contact": null});
+        let expected =
+            json!({"registering": "link", "mail": false, "contact": null, "texts": false});
         assert_eq!(options, expected);
         let setting: Value = server.ask(Method::GET, SETTING, &admin, None).await;
         let expected = json!({"who": who, "domains": ["example.com"], "mail": false});

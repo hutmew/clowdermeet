@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MailServer } from "./mail.ts";
+import { keys, PretendServices, type SpeechService } from "./services.ts";
 
 export const root = fileURLToPath(new URL("../..", import.meta.url));
 export const run = promisify(execFile);
@@ -99,9 +100,12 @@ export class Stack {
   readonly folder: string;
   readonly recordings: string;
   server: ChildProcess | null = null;
-  /** Our server knows it if it was started with `start`, and until `withoutMail`. */
+  /** Our server knows it if it was started with `start`, and until `withoutMailAndTexts`. */
   readonly mail = new MailServer();
   sendsMail = false;
+  /** The same for these, or if it was started after `useServices`. */
+  readonly services = new PretendServices();
+  private speech: SpeechService | null = null;
   private port: number;
   private claim: Server | null = null;
   private readonly project: string;
@@ -149,6 +153,7 @@ export class Stack {
       RECORDINGS_DIR: this.recordings,
       EGRESS_RECORDINGS_DIR: "/recordings",
       ...this.mailSettings,
+      ...this.textSettings,
       TRUSTED_PROXIES: "",
       NO_COLOR: "1",
     };
@@ -166,6 +171,21 @@ export class Stack {
       MAIL_FROM: "meet@example.com",
       MAIL_FROM_NAME: "",
       CONTACT: "",
+    };
+  }
+
+  /** The same for transcripts and summaries: without this a run could ask a real service, with the key of whoever runs it. */
+  private get textSettings() {
+    const url = this.speech ? this.services.url : "";
+    return {
+      SPEECH_SERVICE: this.speech ?? "",
+      SPEECH_KEY: this.speech ? keys[this.speech] : "",
+      SPEECH_URL: url,
+      SPEECH_HOURS_PER_DAY: "",
+      SUMMARY_KEY: this.speech ? keys.anthropic : "",
+      SUMMARY_MODEL: "",
+      SUMMARY_URL: url,
+      SUMMARY_TOKENS_PER_DAY: "",
     };
   }
 
@@ -187,11 +207,17 @@ export class Stack {
     return compose;
   }
 
-  /** With a server that sends mail to `mail`. */
-  async start() {
-    await Promise.all([this.startMedia(), this.mail.start()]);
+  /** With a server that sends mail to `mail`, and has transcripts and summaries made by `services`. */
+  async start(speech?: SpeechService) {
+    await Promise.all([this.startMedia(), this.mail.start(), this.useServices(speech)]);
     this.sendsMail = true;
     await this.startServer();
+  }
+
+  /** Our server knows them from its next start on. */
+  async useServices(speech: SpeechService = "elevenlabs") {
+    await this.services.start();
+    this.speech = speech;
   }
 
   /** Everything but the server. */
@@ -214,10 +240,11 @@ export class Stack {
     await this.answers(this.server, `${this.api}/api/invites/none`);
   }
 
-  /** Another start, after which it sends no mail any more. */
-  async withoutMail() {
+  /** Another start, after which it sends no mail any more and makes no transcripts. */
+  async withoutMailAndTexts() {
     await this.endServer("SIGTERM");
     this.sendsMail = false;
+    this.speech = null;
     await this.startServer();
   }
 
@@ -334,12 +361,16 @@ export class Stack {
       participants: ["joined_at", "seen_at"],
       sessions: ["expires_at"],
       entry_requests: ["asked_at", "seen_at", "decided_at"],
+      transcripts: ["asked_at", "again_at"],
+      summaries: ["made_at", "again_at"],
+      service_leftovers: ["since"],
     };
     const older = Object.entries(dates).map(([table, columns]) => {
       const changes = columns.map((column) => `${column} = ${column} - interval '1 day'`);
       return `update ${table} set ${changes.join(", ")}`;
     });
     older.push("update recordings set started_at = started_at - 86400000, ended_at = ended_at - 86400000");
+    older.push("update service_use set day = day - 1");
     const psql = ["psql", "--username", "clowdermeet", "--set", "ON_ERROR_STOP=1", "--command", older.join("; ")];
     await run("docker", ["exec", await this.container("postgres"), ...psql]);
     // Redis keeps nothing, so the media server forgets the rooms.
@@ -357,6 +388,7 @@ export class Stack {
   private stopNow() {
     process.off("exit", this.atExit);
     void this.mail.stop();
+    void this.services.stop();
     for (const child of this.children) child.kill("SIGKILL");
     try {
       if (this.claim && process.env.KEEP) for (const service of ["livekit", "egress"] as const) this.keepLogs(service);

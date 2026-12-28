@@ -1,10 +1,12 @@
 import { nothing, type GalleryViews } from "../../gallery/gallery";
 import { now, samples } from "../../gallery/samples";
 import type { EntryRequest, GuestEntry } from "../../generated/protocol";
+import { toldSentence } from "../../logic/transcript";
 import type { Person } from "../../media";
 import { LoginDialog } from "../login/LoginView";
 import { actions as settingsActions, control, invited, longName, meeting } from "../meeting/sample";
-import { sampleFiles } from "../records/sample";
+import { sampleFiles, sampleServices } from "../records/sample";
+import { sampleTranscript } from "../transcript/sample";
 import type { RoomViewProps } from "./room";
 import { roomNotices } from "./roomNotices";
 import { ai, me, others, person, room, seenBy } from "./sample";
@@ -32,29 +34,38 @@ const asks = (i: number, display_name: string, account_name: string | null = nul
 const three = [asks(0, people.E), asks(1, "企画の者です", people.F), asks(2, `${longName}と、その同僚の${longName}`)];
 const twenty = Array.from({ length: 20 }, (_, i) => asks(i, `参加者${i + 1}`, i % 5 === 2 ? `参加者${i + 1}` : null));
 
+/** What the room says when this is all there is to know. */
+const notices = (known: Partial<Parameters<typeof roomNotices>[0]>) =>
+  roomNotices({
+    call: { status: { kind: "connected" }, audioBlocked: false, micProblem: null },
+    cameraProblem: null,
+    connectionClosed: false,
+    recording: { status: "idle" },
+    mayList: true,
+    problem: null,
+    onCloseConnection: nothing,
+    onStartAudio: nothing,
+    onRetryMicrophone: nothing,
+    onOnlyListen: nothing,
+    onRetryCamera: nothing,
+    onCloseCamera: nothing,
+    onCloseProblem: nothing,
+    onOpenRecords: nothing,
+    ...known,
+  });
+const requestsOf = (list: EntryRequest[]) => ({ count: list.length, onOpen: nothing, onClose: nothing });
+
 /** With these waiting, and what the room says about them. */
 const asked = (list: EntryRequest[], closed = false): Partial<RoomViewProps> => ({
   requests: { list, problem: null, onAnswer: nothing },
-  notices: closed
-    ? []
-    : roomNotices({
-        call: { status: { kind: "connected" }, audioBlocked: false, micProblem: null },
-        cameraProblem: null,
-        connectionClosed: false,
-        recording: { status: "idle" },
-        mayList: true,
-        requests: { count: list.length, onOpen: nothing, onClose: nothing },
-        problem: null,
-        onCloseConnection: nothing,
-        onStartAudio: nothing,
-        onRetryMicrophone: nothing,
-        onOnlyListen: nothing,
-        onRetryCamera: nothing,
-        onCloseCamera: nothing,
-        onCloseProblem: nothing,
-        onOpenRecords: nothing,
-      }),
+  notices: closed ? [] : notices({ requests: requestsOf(list) }),
 });
+
+/** A recording has just begun, and what is said may go to both services. */
+const told = {
+  recording: { status: "starting" },
+  told: { text: toldSentence(sampleServices), closed: null, onClose: nothing },
+} as const;
 
 const settings = (role: "host" | "co_host") => ({
   onOpen: nothing,
@@ -64,6 +75,7 @@ const settings = (role: "host" | "co_host") => ({
       kind: "settings" as const,
       meeting: meeting({ role }),
       control: control({ invited: [invited(people.B, true), invited(people.G)] }),
+      texts: false,
       actions: settingsActions,
       problem: null,
       newLink: null,
@@ -123,6 +135,31 @@ export const views: GalleryViews = {
   "room-requests-full-add": {
     addition: true,
     node: room({ ...today, ...asked(twenty, true), look: { panel: "people" } }),
+  },
+  "room-told": {
+    addition: true,
+    node: room({ ...today, recording: told.recording, notices: notices(told), look: { panel: null } }),
+  },
+  "room-told-three": {
+    addition: true,
+    node: room({
+      ...today,
+      ...asked(three),
+      recording: told.recording,
+      cameraOn: false,
+      me: { ...me, camera: null },
+      notices: notices({ ...told, cameraProblem: "denied", requests: requestsOf(three) }),
+      look: { panel: null },
+    }),
+  },
+  "room-reading": {
+    addition: true,
+    node: room({
+      ...today,
+      records: sampleTranscript({ place: { kind: "panel" } }),
+      reading: true,
+      look: { panel: "records" },
+    }),
   },
   "room-settings-add": { addition: true, node: room({ ...today, settings: settings("host"), look: { panel: null } }) },
   "room-settings-co-add": {

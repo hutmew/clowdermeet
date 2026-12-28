@@ -180,6 +180,11 @@ impl MailCode {
     }
 }
 
+/// Names a line of a transcript, and nothing in another one. A number in JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[ts(export_to = "protocol.ts")]
+pub struct LineId(pub u32);
+
 /// Milliseconds since 1970-01-01 UTC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]

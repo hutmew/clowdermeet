@@ -39,7 +39,13 @@ export const accessName: Record<RecordingAccess, string> = {
   everyone: "参加者全員",
 };
 
-export const accessHint = "参加した人は、このミーティングのすべての録画を見たり保存したりできます。";
+/** What "everyone" means. `texts` is what it means on a server that has some, see `LoginOptions.texts`. */
+const accessHints = {
+  recordings: "参加した人は、このミーティングのすべての録画を見たり保存したりできます。",
+  texts: "発言録と要約があれば、それも読めます。",
+};
+
+export const accessHint = (texts: boolean) => accessHints.recordings + (texts ? accessHints.texts : "");
 
 export const loggedInAs = (name: string) => `${name}さんでログイン中`;
 
@@ -442,6 +448,223 @@ export const failureMessage: Record<FailureReason, { text: string; inList: strin
     text: "映像の一部または全部が保存できませんでした。音声はすべて保存されています。今は録画されていません。",
     inList: "録画一覧から確認できます。",
   },
+};
+
+/**
+ * What may leave this server when something is recorded, by which of the two services belong to somebody else. For
+ * everybody, before they come into a recording and when one begins. `toldSentence` chooses.
+ */
+export const toldText = {
+  both: (speech: string, summary: string) =>
+    `録画した音声、発言の文章、参加者の名前、ミーティングの名前は、発言録と要約を作るために、外部のサービス（${speech}、${summary}）へ送られることがあります。`,
+  onlySpeech: (speech: string) =>
+    `録画した音声、参加者の名前、ミーティングの名前は、発言録を作るために、外部のサービス（${speech}）へ送られることがあります。`,
+  onlySummary: (summary: string) =>
+    `発言の文章、参加者の名前、ミーティングの名前は、要約を作るために、外部のサービス（${summary}）へ送られることがあります。`,
+};
+
+/** What was said in a recording, as text. `summaryText` has the words for its summary. */
+export const transcriptText = {
+  title: "発言録",
+  back: "録画一覧に戻る",
+  open: "開く",
+  /** For screen readers, as `make`, `saveThis` and the like: the word on the button alone does not say of what. */
+  openThis: "発言録を開く",
+  save: "保存",
+  saveThis: "発言録を保存",
+  stop: "やめる",
+  cancel: "キャンセル",
+  close: "閉じる",
+  tryAgain: "もう一度試す",
+  more: "その他の操作",
+  /** The button in the list. */
+  makeIt: "作る",
+  /** The title of the dialog too. */
+  make: "発言録を作る",
+  /** The same dialog for a new one in place of one that is there. */
+  makeAgain: "発言録を作り直す",
+  /** On its button, and in the question about a new summary. */
+  makeAgainIt: "作り直す",
+
+  /** The row in the list of recordings, in short. `rowText` chooses. */
+  row: {
+    notMade: "まだ作っていません",
+    waiting: "順番を待っています",
+    working: (percent: number) => `作っています… ${percent}%`,
+    lines: (count: number) => `${count}件の発言`,
+    linesAndSummary: (count: number) => `要約と${count}件の発言`,
+    silent: "話している声が見つかりませんでした",
+    /** There is no line at all, and not because nobody has spoken. */
+    nothingWritten: "一部を文章にできませんでした",
+    failed: "作れませんでした",
+    againWaiting: "作り直す順番を待っています",
+    againWorking: (percent: number) => `作り直しています… ${percent}%`,
+    againFailed: "作り直せませんでした",
+    partsWorking: (percent: number) => `抜けている部分を作っています… ${percent}%`,
+  },
+
+  /** In place of the lines, and above them. */
+  loading: "発言録を読み込んでいます…",
+  loadFailed: "発言録を読み込めませんでした。",
+  reload: "再読み込み",
+  none: "この録画の発言録はまだありません。",
+  waiting: "順番を待っています。",
+  working: (percent: number) => `発言録を作っています… ${percent}%`,
+  /** Below both, and in the dialog. */
+  goesOn: "この画面を閉じても、サーバーで続きます。",
+  silent: "話している声が見つかりませんでした。",
+  /** `holesText` puts them together. */
+  holes: (which: string) => `次の部分は文章にできませんでした：${which}`,
+  hole: (name: string, from: string, to: string) => `${name} ${from}〜${to}`,
+  byAi: "発言録と要約は AI が作ったもので、間違いがあることがあります。大事なところは録画で確認してください。",
+
+  /** A whole new one beside the one that is there. */
+  again: {
+    waiting: "発言録を作り直す順番を待っています。",
+    working: (percent: number) => `発言録を作り直しています… ${percent}%`,
+    /** Below both. */
+    keeps: "できるまでは今のものが残ります。",
+    failed: "発言録を作り直せませんでした。",
+    /** Takes away what has failed. */
+    keep: "今のものを残す",
+  },
+  /** Missing parts of the one that is there. */
+  parts: {
+    waiting: "抜けている部分を作る順番を待っています。",
+    working: (percent: number) => `抜けている部分を作っています… ${percent}%`,
+    failed: "抜けている部分を作れませんでした。",
+  },
+
+  /** The lines, searching in them and correcting them. */
+  lines: {
+    title: "発言",
+    /** With the time as `describeDuration` writes it. */
+    playFrom: (time: string) => `${time}から再生`,
+    corrected: "修正済み",
+    search: "発言を検索",
+    found: (count: number) => `${count}件`,
+    notFound: "見つかりませんでした。",
+    /** Brings a line that was found into view among the others. */
+    around: "前後を見る",
+    correct: "この発言を直す",
+    save: "変更する",
+    emptyHint: "空にして変更すると、この発言は消えます。",
+    /** Somebody else was quicker, with what it is now. */
+    late: (text: string) => `ほかの人が先にこの発言を直しました。今の内容：「${text}」`,
+  },
+  /** One word for another, wherever it was found. */
+  replace: {
+    open: "まとめて直す",
+    field: "直したあとの言葉",
+    hint: "印の付いたところを、すべてこの言葉に置き換えます。",
+    confirm: (count: number) => `${count}件を直す`,
+    done: (count: number) => `${count}件の発言を直しました。`,
+    /** After `done`. */
+    notDone: (count: number) => `${count}件は直せませんでした。`,
+  },
+
+  /** The dialog before something is sent. */
+  ask: {
+    about: "それぞれの参加者の音声から、話した内容を文章にします。",
+    /** `speechUse` chooses. */
+    sends: (speech: string) =>
+      `話している部分の音声と、参加者の名前、ミーティングの名前、下の欄に書いた名前や用語を、${speech}へ送ります。`,
+    staysHere: "このサーバーの中で文章にします。",
+    untold:
+      "この録画を始めたとき、音声を外部のサービスへ送ることが、参加者全員の画面には出ていませんでした。先に本人たちに確認してください。",
+    /** Only for a new one in place of one that is there. */
+    replaces: "今の発言録と要約は、新しいものができると、直したところも含めて消えます。",
+    terms: "名前や用語（任意）",
+    termsHint:
+      "番組名、人の名前、専門用語など、聞き間違えられやすい言葉を、1行に1つ書いてください。参加者の名前とミーティングの名前は、書かなくても使われます。",
+    summaryToo: "要約も作る",
+    /** Somebody else has pressed the same button. */
+    others: "ほかの人が先に始めました。",
+    /** The dialog has the names of the services of today by then. */
+    otherServices: "送り先のサービスが変わりました。内容をもう一度確かめてください。",
+  },
+  /** What is wrong with the terms. `termsProblem` chooses. */
+  terms: {
+    tooMany: "名前や用語は80個までです。",
+    tooLong: "1つの言葉は50文字までです。",
+    tooManyWords: "1つの行に書ける単語は5つまでです。長いものは、行を分けてください。",
+    wrongSign: "名前や用語には < > { } [ ] \\ を使えません。",
+  },
+
+  /** Before a first one that is being made is stopped, and before a new one is. */
+  stopFirst: {
+    question: "発言録を作るのをやめますか？",
+    text: "ここまでに作った分は消えます。",
+    confirm: "作るのをやめる",
+  },
+  stopAgain: {
+    question: "発言録を作り直すのをやめますか？",
+    /** After `stopFirst.text`. */
+    text: "今の発言録はそのまま残ります。",
+    confirm: "作り直すのをやめる",
+  },
+  delete: {
+    open: "発言録と要約を削除",
+    question: "発言録と要約を削除しますか？",
+    text: "直した内容も消え、元に戻せません。録画は残ります。",
+    /** Not on a server that makes none. */
+    canMakeAgain: "発言録は、あとからもう一度作れます。",
+    confirm: "削除する",
+    done: "発言録を削除しました。",
+  },
+};
+
+/** The summary of a transcript. */
+export const summaryText = {
+  title: "要約",
+  /** With the time as `dateAndTime` writes it. */
+  made: (when: string) => `${when}に作成`,
+  topics: "話したこと",
+  mentions: "話に出てきたもの",
+  decisions: "決定事項",
+  actions: "次のアクション",
+  outdated: "この要約は、今の発言録より前のものです。",
+  working: "要約を作っています…",
+  none: "要約はまだありません。",
+  make: "要約を作る",
+  /** Below the button, below the tick in the dialog of the transcript, and in the question. `summaryUse` chooses. */
+  sends: (summary: string) =>
+    `発言の文章と、参加者の名前、ミーティングの名前、名前や用語を、${summary}へ送ります。`,
+  staysHere: "このサーバーの中で作ります。",
+  untold:
+    "この録画を始めたとき、発言の文章を外部のサービスへ送ることが、参加者全員の画面には出ていませんでした。先に本人たちに確認してください。",
+  failed: "要約を作れませんでした。",
+  makeAgain: "要約を作り直す",
+  again: {
+    question: "要約を作り直しますか？",
+    /** After `sends`. */
+    replaces: "今の要約は、新しいものができると消えます。",
+  },
+  delete: {
+    open: "要約を削除",
+    question: "要約を削除しますか？",
+    text: "元に戻せません。発言録は残ります。",
+  },
+};
+
+/** Why a transcript or a summary was not made. `reasonText` chooses, and `wayOn` has the button. */
+export const textFailureMessage = {
+  service_refused: (service: string) =>
+    `${service}が、このサーバーの設定を受け付けませんでした。サーバーの管理者に連絡してください。`,
+  service_limit: (service: string) =>
+    `${service}の残高か利用枠が足りません。サーバーの管理者に連絡してください。`,
+  service_unavailable: (service: string) =>
+    `${service}を利用できませんでした。しばらく待ってから、もう一度お試しください。`,
+  service_changed: "このサーバーが使うサービスが変わったため、続きを作れません。新しく作ることはできます。",
+  no_speech_service: "このサーバーでは、今は発言録を作れません。",
+  no_summary_service: "このサーバーでは、今は要約を作れません。",
+  daily_limit: (when: string) =>
+    `このサーバーで1日に作れる量に達しました。${when}を過ぎてから、もう一度お試しください。`,
+  daily_limit_over: "このサーバーで1日に作れる量に達したため、途中で止まりました。もう一度お試しください。",
+  files_missing: "この録画の音声ファイルが見つかりません。",
+  too_long: "発言録が長すぎるため、要約を作れません。",
+  declined: (service: string) => `${service}が、この内容の要約を断りました。`,
+  internal: "サーバーで問題が起きました。もう一度お試しください。",
 };
 
 const unreachable = "サーバーに接続できません。サーバーが起動しているか確認して、もう一度お試しください。";

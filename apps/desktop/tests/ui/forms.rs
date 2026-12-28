@@ -7,7 +7,7 @@ use clowdermeet_desktop::ui::accounts::{
     links::link_uses,
     registering::{WaysFocus, who_may_register},
 };
-use clowdermeet_desktop::ui::dialog::{Opened, Question as Asked, present_password};
+use clowdermeet_desktop::ui::dialog::{LEAVE, Opened, Question as Asked, present_password};
 use clowdermeet_desktop::ui::secret::{PasswordField, Secrets};
 use clowdermeet_desktop::ui::words::account::own::CURRENT_PASSWORD;
 use clowdermeet_desktop::ui::words::registering::code as words;
@@ -256,7 +256,7 @@ impl Render for Asking {
             id: "asked",
             title: "管理者にする".into(),
             confirm: ("管理者にする", "asked-confirm"),
-            cancel: "asked-cancel",
+            cancel: (LEAVE, "asked-cancel"),
             busy: false,
             problem: Some("現在のパスワードが違います。".into()),
             password: self.password.clone(),

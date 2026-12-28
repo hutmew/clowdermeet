@@ -2580,8 +2580,19 @@ async fn the_database_has_no_secret() {
         let text = format!("select coalesce(string_agg(t::text, ''), '') from {table} t");
         let text = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(text));
         let text = text.fetch_one(&server.pool).await.unwrap();
-        // Nobody records here.
-        let is_empty = ["recordings", "video_jobs"].contains(&table);
+        // Nobody records here, so there is nothing to write down either.
+        let is_empty = [
+            "recordings",
+            "video_jobs",
+            "transcripts",
+            "transcript_speakers",
+            "transcript_parcels",
+            "transcript_lines",
+            "summaries",
+            "service_leftovers",
+            "service_use",
+        ]
+        .contains(&table);
         assert_eq!(text.is_empty(), is_empty, "{table}");
         everything += &text;
     }

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Context;
 use clowdermeet_protocol::{
     CompositeVideo, FailureReason, GuestEntry, RecordedVideo, RecordingAccess, RecordingClock,
-    RecordingId, RecordingManifest, RecordingMode, RecordingState, RecordingSummary, RoomId,
-    RoomMetadata, UnixMillis,
+    RecordingId, RecordingManifest, RecordingMode, RecordingState, RecordingSummary,
+    RecordingTexts, RoomId, RoomMetadata, TextServices, UnixMillis,
 };
 use clowdermeet_recorder::{
     RecorderConfig, RecorderError, finish_video, finished_name, read_manifest, recover,
@@ -33,6 +33,7 @@ use super::rules::{Absence, Video, VideoJob, VideoStep, video_step};
 use crate::Config;
 use crate::mail::MailTiming;
 use crate::store::{Store, Unfinished, new_id};
+use crate::transcripts::{Services, TextTiming, Today};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -65,6 +66,7 @@ pub struct Timing {
     /// How long somebody waits for a place to have a password hashed.
     pub password_patience: Duration,
     pub mail: MailTiming,
+    pub texts: TextTiming,
 }
 
 impl Default for Timing {
@@ -83,6 +85,7 @@ impl Default for Timing {
             media_patience: Duration::from_secs(5),
             password_patience: Duration::from_secs(5),
             mail: MailTiming::default(),
+            texts: TextTiming::default(),
         }
     }
 }
@@ -203,6 +206,10 @@ pub struct Control {
     audio: Arc<dyn AudioRecorder>,
     video: Arc<dyn VideoRecorder>,
     store: Store,
+    /// Everybody in a room is told to whom their voice may go. The services do not change while this program runs.
+    text_services: Option<TextServices>,
+    /// The same ones, for the row of a recording.
+    services: Today,
     livekit_url: String,
     recordings_dir: PathBuf,
     timing: Timing,
@@ -216,15 +223,17 @@ impl Control {
     pub(crate) fn new(
         config: &Config,
         media: Arc<dyn MediaServer>,
-        audio: Arc<dyn AudioRecorder>,
-        video: Arc<dyn VideoRecorder>,
+        (audio, video): (Arc<dyn AudioRecorder>, Arc<dyn VideoRecorder>),
         store: Store,
+        services: &Services,
     ) -> Arc<Self> {
         Arc::new(Self {
             media,
             audio,
             video,
             store,
+            text_services: services.offered(),
+            services: services.today(),
             livekit_url: config.livekit_url.clone(),
             recordings_dir: config.recordings_dir.clone(),
             timing: config.timing,
@@ -477,6 +486,7 @@ impl Control {
             recording: room.state(),
             recording_access,
             guest_entry,
+            text_services: self.text_services.clone(),
         };
         self.media.set_metadata(&room.id, &metadata.to_json()).await
     }
@@ -615,7 +625,8 @@ impl Control {
             .await
             .context("the recorder took too long")??;
         // A crash would leave a recording that the database does not know out of the list for ever.
-        let known = self.store.begin_recording(room, id, audio.started_at());
+        let began = audio.started_at();
+        let known = (self.store).begin_recording(room, id, began, self.services);
         if let Err(error) = known.await {
             let _ = audio.stop().await;
             return Err(error.into());
@@ -1180,6 +1191,7 @@ impl Control {
             ended_at: ended.ended_at,
             interrupted: ended.interrupted,
             files: files_to_serve(&directory, ended.manifest.as_ref(), videos).await,
+            texts: RecordingTexts::default(),
         };
         if let Err(error) = self.store.save_recording(room, &summary).await {
             error!(id = %summary.id, %error, "the recording is on the disk, but not in the list yet");

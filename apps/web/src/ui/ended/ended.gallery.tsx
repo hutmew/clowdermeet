@@ -26,7 +26,7 @@ export const views: GalleryViews = {
   "ended-removed": { node: <EndedView title={samples.title} reason="removed" onRejoin={nothing} files={null} /> },
   "ended-duplicate": { node: ended("duplicate") },
   "ended-closed": { node: ended("room_closed") },
-  "ended-empty": { node: ended("left", sampleFiles({ titled: true, listing: { kind: "list", recordings: [] } })) },
+  "ended-empty": { node: ended("left", sampleFiles({ titled: true, listing: { kind: "list", recordings: [], services: null } })) },
   "ended-home": { node: ended("left", undefined, true), addition: true },
   "ended-guest": {
     node: <EndedView title={samples.title} reason="left" onRejoin={nothing} files={null} />,

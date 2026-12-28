@@ -8,7 +8,7 @@ import { CreateView, firstDraft } from "./CreateView";
 const { people } = samples;
 
 type Changes = Partial<Parameters<typeof CreateView>[0]["draft"]> &
-  Partial<Pick<Parameters<typeof CreateView>[0], "creating" | "error">> &
+  Partial<Pick<Parameters<typeof CreateView>[0], "texts" | "creating" | "error">> &
   Partial<Pick<InvitedChanges, "people" | "typed" | "mail">> & {
     /** What stands at the field for an address. */
     wrong?: string;
@@ -19,6 +19,7 @@ const create = ({
   typed = "",
   mail = true,
   wrong,
+  texts = false,
   creating = false,
   error = null,
   ...draft
@@ -28,6 +29,7 @@ const create = ({
     draft={{ ...firstDraft(people.A), ...draft }}
     onChange={nothing}
     inviting={{ ...inviting, people: others, typed, mail, problem: wrong ? { text: wrong } : null }}
+    texts={texts}
     creating={creating}
     error={error}
     onCreate={nothing}
@@ -43,7 +45,7 @@ export const views: GalleryViews = {
   // As it opens: the title has the focus and is selected.
   create: { node: create(), after: () => document.querySelector<HTMLInputElement>(".fields input")?.select() },
   "create-empty": { node: create({ title: "" }) },
-  "create-added": { node: create({ invited: picked, guestEntry: "open", access: "everyone" }) },
+  "create-added": { node: create({ invited: picked, guestEntry: "open", access: "everyone", texts: true }) },
   "create-full": { node: create({ invited: hundred }) },
   "create-full-scrolled": {
     node: create({ invited: hundred }),

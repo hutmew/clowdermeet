@@ -15,9 +15,11 @@ import {
   openPeople,
   openRecords,
   recordingMark,
+  recordOnce,
   setGuestEntry,
   test,
 } from "./fixtures";
+import { services } from "./mock-texts";
 
 const shots = process.env.SCREENSHOT_DIR;
 
@@ -338,4 +340,43 @@ test("nor on the screens before a call that is recorded, for coming back, for gu
   await guest.goto("/?link");
   await guest.getByLabel("招待リンク").fill("https://meet.example/");
   await check(guest, "14-link");
+});
+
+test("nor where people are told of services, and in the list and the panel with a transcript", async ({ person, mock }) => {
+  const [host, late] = [await person("A"), await person()];
+  const press = (page: Page, name: string) => page.getByRole("button", { name, exact: true }).click();
+  await mock.useServices(services);
+  const link = await createRoom(host);
+  const room = mock.lastRoomId;
+  await recordOnce(host, room);
+  await host.goto(`/meetings/${room}/recordings`);
+  await expect(host.getByText("まだ作っていません")).toBeVisible();
+  await check(host, "73-texts-none");
+  await press(host, "発言録を作る");
+  await expect(host.getByRole("dialog")).toBeVisible();
+  await check(host, "74-texts-ask");
+  await host.getByRole("dialog").getByRole("button", { name: "作る", exact: true }).click();
+  await press(host, "やめる");
+  await expect(host.getByRole("dialog", { name: "発言録を作るのをやめますか？" })).toBeVisible();
+  await check(host, "75-texts-stop");
+  await host.keyboard.press("Escape");
+  mock.texts.finish();
+
+  await join(host, link, "司会");
+  await chooseRecording(host, "音声のみ");
+  await expect(host.getByTestId("told-notice")).toBeVisible();
+  await check(host, "76-told");
+  await late.goto(link);
+  await expect(late.getByText(/送られることがあります。$/)).toBeVisible();
+  await check(late, "77-prejoin-told");
+  await openRecords(host);
+  await expect(host.getByRole("button", { name: "発言録を開く" })).toBeVisible();
+  await check(host, "78-panel-texts");
+  await press(host, "発言録を開く");
+  await expect(host.getByRole("region", { name: "発言録" })).toBeVisible();
+  await check(host, "79-panel-transcript");
+  await host.setViewportSize({ width: 390, height: 800 });
+  await openRecords(host);
+  await press(host, "発言録を開く");
+  await check(host, "80-panel-transcript-narrow");
 });

@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use super::backdrop::Behind;
 use super::button::{Button, Skin};
-use super::files::{Files, Place, Right};
+use super::files::{Files, Opens, Place, Right};
 use super::icon::{self, Icon};
 use super::page::{Page, column, sentences};
 use super::shared::Shared;
@@ -25,7 +25,7 @@ use crate::call::EndReason;
 pub struct Ended {
     ending: Rc<Ending>,
     shared: Shared,
-    files: Option<(Entity<Files>, Subscription)>,
+    files: Option<(Entity<Files>, [Subscription; 2])>,
     page: Page,
     _focus_lost: Subscription,
 }
@@ -50,11 +50,21 @@ impl Ended {
                 role: ending.role,
                 access: ending.recording_access,
             };
+            let (scroll, shared) = (page.scroll().clone(), shared.clone());
             let files =
-                cx.new(|cx| Files::new(of, right, Place::Titled, shared.clone(), window, cx));
-            // The server may say no after all.
-            let changes = cx.observe(&files, |_, _, cx| cx.notify());
-            (files, changes)
+                cx.new(|cx| Files::new(of, right, Place::Titled, scroll, shared, window, cx));
+            let subscriptions = [
+                // The server may say no after all.
+                cx.observe(&files, |_, _, cx| cx.notify()),
+                // The way back from there leads to the page 録画一覧.
+                cx.subscribe(&files, |this, _, Opens(recording), cx| {
+                    cx.emit(Go::Transcript {
+                        ending: this.ending.clone(),
+                        recording: recording.clone(),
+                    });
+                }),
+            ];
+            (files, subscriptions)
         });
         // Then the list goes, and with it whatever in it had the keyboard.
         let lost = cx.on_focus_lost(window, |this, window, cx| this.page.focus.focus(window, cx));
@@ -215,12 +225,17 @@ impl Render for Ended {
             true => div().into_any_element(),
             false => self.page.way_back(cx),
         };
-        let full = files.and_then(|files| {
-            files.update(cx, |files, cx| files.render_full(Vec::new(), window, cx))
+        let over = files.map(|files| {
+            files.update(cx, |files, cx| {
+                [
+                    files.render_full(Vec::new(), window, cx),
+                    files.render_over(window, cx),
+                ]
+            })
         });
         self.page
             .render("ended-page", way_back, content, window, cx)
             .track_focus(&self.page.focus)
-            .children(full)
+            .children(over.into_iter().flatten().flatten())
     }
 }

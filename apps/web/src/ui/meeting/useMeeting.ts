@@ -37,6 +37,7 @@ export type MeetingState =
       kind: "settings";
       meeting: Meeting;
       control: MeetingControl;
+      texts: boolean;
       actions: SettingsActions;
       problem: SettingsProblem | null;
       newLink: NewLink | null;
@@ -65,7 +66,7 @@ export function useMeeting(roomId: RoomId, { toFailure = toApiFailure, news }: O
   const isHost = meeting?.role === "host";
   const people = usePeople(isHost, toFailure);
   const ownEmail = useOwnEmail(isHost);
-  const mail = useLoginOptions()?.mail ?? null;
+  const options = useLoginOptions();
   const address = useAddress({ invited: meeting?.control?.invited ?? [], ownEmail, people });
   const inTurn = useInTurn();
   /** The id of whoever was added here is their address until the server has given them one. Null: it has not. */
@@ -166,6 +167,7 @@ export function useMeeting(roomId: RoomId, { toFailure = toApiFailure, news }: O
     kind: "settings",
     meeting,
     control,
+    texts: options?.texts ?? false,
     problem,
     newLink: newLink && { ...newLink, onConfirm: () => void makeNewLink(), onCancel: () => setNewLink(null) },
     actions: {
@@ -180,7 +182,7 @@ export function useMeeting(roomId: RoomId, { toFailure = toApiFailure, news }: O
         void change("access", (shown) => ({ ...shown, recording_access }), () => setRecordingAccess(roomId, recording_access)),
       invited: {
         people,
-        mail,
+        mail: options?.mail ?? null,
         typed: address.typed,
         onTyped: address.onTyped,
         problem: address.problem,

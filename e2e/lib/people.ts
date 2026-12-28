@@ -87,6 +87,7 @@ export class WebPerson implements Signal {
   /** The last answer to joining, with what a dishonest person could take out of their browser. */
   joined: JoinResponse | null = null;
   readonly said: Signal["said"] = [];
+  readonly cut: Signal["cut"] = [];
   readonly drawn: number[] = [];
   private readonly stack: Stack;
 
@@ -108,8 +109,9 @@ export class WebPerson implements Signal {
       .map(([name, body]) => `globalThis.${name} = ${body};`)
       .join("\n");
     await context.addInitScript({ content: `${shared}\n(${pretendDevices})(${JSON.stringify(look)});` });
-    await context.exposeFunction("tell", ({ said, drawn }: Signal) => {
+    await context.exposeFunction("tell", ({ said, cut, drawn }: Signal) => {
       person.said.push(...said);
+      person.cut.push(...cut);
       person.drawn.push(...drawn);
     });
     person.use(await context.newPage());
@@ -131,7 +133,7 @@ export class WebPerson implements Signal {
   }
 
   toJSON() {
-    return { name: this.name, ...this.look, said: this.said, drawn: this.drawn };
+    return { name: this.name, ...this.look, said: this.said, cut: this.cut, drawn: this.drawn };
   }
 
   /** Goes on in a tab that `opened` makes, or else in a new one, which knows nothing of the old one. */
@@ -269,6 +271,11 @@ export class WebPerson implements Signal {
       const mark = room.querySelector('[data-testid="recording-notice"]')!.textContent!;
       return [mark, wordsOf(room.querySelector('[data-testid="recording-problem-notice"]'))].filter(Boolean).join(" / ");
     });
+  }
+
+  /** Where audio and words of a recorded call may go. Empty if they stay on our server. */
+  noticeOfTexts(): Promise<string> {
+    return this.page.locator("main.room").evaluate((room) => wordsOf(room.querySelector('[data-testid="told-notice"]')));
   }
 
   /** The mark in the top bar. For hosts and co-hosts it is a button, whose menu starts and stops the recording. */
@@ -659,6 +666,11 @@ export class DesktopPerson {
     return [await this.label("recording-notice"), await this.label("video-lost")].filter(Boolean).join(" / ");
   }
 
+  /** Where audio and words of a recorded call may go. Empty if they stay on our server. */
+  async noticeOfTexts(): Promise<string> {
+    return (await this.label("told-notice")) ?? "";
+  }
+
   /** What there is to see of the recording without pointing at it. */
   async seesOfRecording(): Promise<string> {
     return (await this.text("recording-notice")).join(" ");
@@ -761,6 +773,8 @@ export class DesktopPerson {
 
   /** The clocks of everybody whom the video shows that the player has now. */
   async seesInPlayer(): Promise<Seen[]> {
+    // The list can end in the middle of the picture. Its controls stand below it, so they are there with all of it.
+    await this.inSight("player-toggle");
     return this.clocksIn((await this.inSight("player-picture")).bounds);
   }
 
@@ -939,9 +953,14 @@ export class DesktopPerson {
   }
 
   /** The file is in `saved` then. Returns where. */
-  async save(recording: string, file: string, seconds = 60): Promise<string> {
+  save(recording: string, file: string, seconds?: number): Promise<string> {
+    return this.saveWith(`save-${recording}-${file}`, seconds);
+  }
+
+  /** The same for the button with this id. */
+  async saveWith(id: string, seconds = 60): Promise<string> {
     const mark = this.mark();
-    await this.press(`save-${recording}-${file}`);
+    await this.press(id);
     return this.told("saved", mark, seconds);
   }
 

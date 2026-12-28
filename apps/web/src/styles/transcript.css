@@ -1,0 +1,338 @@
+/* What was said in a recording, and its summary: on a page, and in the side panel of a call. */
+
+.transcript > h2 {
+  margin: 14px 0 0;
+}
+
+.transcript .file-head {
+  align-items: flex-start;
+}
+
+.transcript .file-head p {
+  padding-top: 8px;
+}
+
+.transcript .file-head small {
+  white-space: nowrap;
+}
+
+.transcript .file-head .row {
+  flex: none;
+}
+
+.transcript .files > * + :is(.notice, .playing, .empty, section) {
+  margin-top: 18px;
+}
+
+/* Below some words what can be done about them */
+.transcript .notice .flex,
+.transcript .correction .flex,
+.transcript .replace .flex {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.transcript .notice .flex {
+  margin: 9px 0 3px;
+}
+
+.transcript .notice .btn {
+  min-height: 32px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.transcript .empty {
+  text-align: center;
+}
+
+.transcript .empty .btn {
+  color: var(--text);
+}
+
+/* The player. Lines pass below it, so nothing may shine through. */
+.playing {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  margin: 0 calc(-1 * var(--edge));
+  padding: 10px var(--edge) 8px;
+  background: var(--paper);
+}
+
+/* Not below the space at the top of the panel, where lines would show again. */
+.panel .playing {
+  top: calc(-1 * var(--pad));
+}
+
+.playing .player {
+  margin: 5px 0 0;
+}
+
+.transcript .files {
+  --edge: 8px;
+}
+
+/* Whatever gets the focus does not hide below the player. */
+.transcript .files:has(.playing) :is(a, button, input, textarea, article) {
+  scroll-margin-top: 120px;
+}
+
+/* The summary */
+.summary .row,
+.summary h3 {
+  flex-wrap: wrap;
+}
+
+/* A long word without a place to break, such as an address, makes nothing wider. */
+.transcript .notice p,
+.summary p,
+.summary li > span:not(.when) {
+  overflow-wrap: anywhere;
+}
+
+.summary p + p,
+.summary .helper {
+  margin-top: 8px;
+}
+
+.summary .helper {
+  color: var(--quiet);
+}
+
+.summary .btn {
+  margin-top: 10px;
+}
+
+.summary .notice {
+  margin: 10px 0;
+}
+
+.summary .notice p {
+  color: inherit;
+}
+
+.summary .notice .btn {
+  margin: 0;
+}
+
+/* A name goes to the next line as a whole, if it fits into one. */
+.summary li small {
+  display: inline-block;
+  max-width: 100%;
+}
+
+.summary .topics b {
+  display: block;
+}
+
+.summary .topics {
+  gap: 11px;
+}
+
+.summary .topics li::before {
+  display: none;
+}
+
+.summary .topics .when {
+  flex: none;
+  width: 32px;
+}
+
+.summary .working .btn {
+  margin: 0 0 0 auto;
+}
+
+.summary .working + p {
+  margin-top: 10px;
+}
+
+/* Something is on its way */
+.turning {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--over);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: turn 1s linear infinite;
+}
+
+@keyframes turn {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+/* The lines */
+.said-lines {
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.said-lines > .notice,
+.said-lines > .search {
+  margin-top: 12px;
+}
+
+.search {
+  display: flex;
+  position: relative;
+  align-items: center;
+}
+
+.search > svg {
+  position: absolute;
+  left: 13px;
+  color: var(--quiet);
+  pointer-events: none;
+}
+
+.field.search input {
+  padding-left: 38px;
+}
+
+.found {
+  min-height: 14px;
+  font-size: 13px;
+}
+
+.found:has(:not(:empty)) {
+  min-height: 54px;
+}
+
+.replace {
+  display: grid;
+  gap: 14px;
+  margin-bottom: 16px;
+  padding: 14px;
+  border-radius: var(--small);
+  background: var(--tint);
+}
+
+/* There can be thousands, so those that are out of sight are not drawn. Each keeps the space around it inside, or the
+   rings around what has the focus would be cut off. */
+.lines {
+  gap: 0;
+  margin: 0 calc(-1 * var(--edge));
+}
+
+.lines .message {
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  padding: 9px var(--edge);
+  border-radius: var(--small);
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 62px;
+}
+
+.lines .goes-on {
+  padding-top: 3px;
+}
+
+.lines .message p {
+  overflow-wrap: anywhere;
+}
+
+.lines .message .helper {
+  color: var(--quiet);
+}
+
+.lines .goes-on p {
+  margin-top: 0;
+}
+
+.message .corrected {
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* It is there because somebody has looked for it. */
+.lines .message:focus {
+  outline: none;
+  background: var(--tint);
+}
+
+/* What can be pressed about a line does not make it higher. The rings stay inside it. */
+.lines .pen {
+  width: 28px;
+  height: 28px;
+  margin: -3px -4px -3px 2px;
+}
+
+.lines .pen:focus-visible,
+.lines .around:focus-visible {
+  outline-offset: -3px;
+}
+
+.lines .around {
+  min-height: 28px;
+  margin: -4px -6px -4px auto;
+  padding: 0 6px;
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.moment {
+  position: relative;
+  margin: -5px -6px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  font-weight: inherit;
+}
+
+.moment:focus-visible {
+  outline-offset: -2px;
+}
+
+.moment time {
+  margin: 0;
+  color: var(--quiet);
+  font-size: 11px;
+}
+
+.message .row .moment {
+  margin-left: -1px;
+}
+
+/* The one that is being played */
+[data-played] .moment time {
+  color: var(--accent);
+}
+
+.when {
+  position: relative;
+}
+
+/* Below the time, where it moves nothing. */
+.when .sound {
+  position: absolute;
+  top: 21px;
+  left: 0;
+  height: 12px;
+}
+
+.correction {
+  display: grid;
+  gap: 12px;
+  margin: 5px 0;
+}
+
+/* From one hour on the times are longer than a picture is wide. */
+.hours .message {
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  gap: 0 8px;
+}
+
+.hours .goes-on time {
+  font-size: 10px;
+  letter-spacing: 0;
+}
+
+/* The dialog before a transcript is made */
+.summary-too {
+  display: grid;
+}
+
+.summary-too .notice {
+  margin-top: 10px;
+}

@@ -13,6 +13,7 @@ import {
   voiceOf,
 } from "./fixtures";
 import type { MockServer } from "./mock-server";
+import { services } from "./mock-texts";
 
 type Held = { answerPrompt: () => void; opened: MediaStreamTrack[] };
 
@@ -339,4 +340,62 @@ test("whoever makes an account during a call has it there, and never leaves the 
     await expect(guest.getByRole("button", { name: "退出" })).toHaveCount(1);
     expect(await guest.evaluate(() => (window as unknown as { same?: true }).same)).toBe(true);
   }
+});
+
+test("whoever joins a recorded call reads first where it may go, and once more in the call until they close it", async ({ person, mock }) => {
+  const host = await person("A");
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  const sentence = (page: Page) => page.getByText(/外部のサービス（ElevenLabs、Anthropic）へ送られることがあります。/);
+  const isRecorded = (page: Page) => expect(page.getByTestId("recording-notice")).toContainText("録音中");
+
+  // Nothing goes anywhere as long as nothing is recorded.
+  await mock.useServices(services);
+  const early = await person();
+  await early.goto(link);
+  await expect(early.getByRole("button", { name: "参加する", exact: true })).toBeVisible();
+  await expect(sentence(early)).toHaveCount(0);
+
+  // Nobody is told of services that are not there.
+  await mock.useServices(null);
+  await host.getByRole("button", { name: "録画を開始" }).click();
+  await host.getByRole("menuitem", { name: "音声のみ" }).click();
+  await isRecorded(host);
+  const recorded = "この会議は録画中です。参加すると、あなたの音声と映像も記録されます。";
+  await expect(early.locator(".notice").filter({ hasText: "録画中" })).toHaveText(recorded);
+
+  await mock.useServices(services);
+  await expect(sentence(early)).toHaveText(new RegExp(`^${recorded}録画した音声、`));
+  await expect(sentence(host)).toBeVisible();
+  await early.getByLabel("表示名").fill("参加者E");
+  await early.getByRole("button", { name: "録画中の会議に参加" }).click();
+  await isRecorded(early);
+  await openPeople(early);
+  await expect(voiceOf(early, "（あなた）")).toBeVisible();
+  const again = early.getByTestId("told-notice");
+  await expect(again).toContainText(/^録画した音声、.*へ送られることがあります。/);
+  await again.getByRole("button", { name: "閉じる" }).click();
+  await expect(sentence(early)).toHaveCount(0);
+});
+
+test("whoever joins by the keyboard, with the words about the services out of sight, reads them in the call", async ({ person, mock }) => {
+  const host = await person("A");
+  await mock.useServices(services);
+  const link = await createRoom(host);
+  await join(host, link, "司会");
+  await host.getByRole("button", { name: "録画を開始" }).click();
+  await host.getByRole("menuitem", { name: "音声のみ" }).click();
+  await expect(host.getByTestId("recording-notice")).toContainText("録音中");
+
+  // A small phone. The words stand below the field for the name, and Return in it does not wait for them.
+  const guest = await person();
+  await guest.setViewportSize({ width: 320, height: 568 });
+  await guest.goto(link);
+  const before = guest.locator(".notice").filter({ hasText: "録画中" });
+  await expect(before).toContainText("へ送られることがあります。");
+  await guest.getByLabel("表示名").fill("参加者E");
+  await expect(before).not.toBeInViewport();
+  await guest.getByLabel("表示名").press("Enter");
+  await expect(guest.getByTestId("told-notice")).toContainText("へ送られることがあります。");
+  await expect(guest.getByTestId("told-notice")).toBeInViewport({ ratio: 1 });
 });

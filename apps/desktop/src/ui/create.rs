@@ -277,6 +277,7 @@ impl Render for Create {
         };
         let access = recording_access(
             self.recording_access,
+            self.keep.has_texts(cx),
             Rc::new(move |access, _, cx| {
                 create.update(cx, |this, cx| {
                     this.recording_access = access;

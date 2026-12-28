@@ -521,16 +521,21 @@ impl Store {
     }
 
     /// Lets somebody in as a new participant, if they may come in at this moment. Uses their request up. If it
-    /// was let in, its name counts, because the host has decided by it.
+    /// was let in, its name counts, because the host has decided by it. `names_services` is whether their client says
+    /// to whom their voice may go.
     pub async fn add_participant(
         &self,
         invite: &InviteToken,
         display_name: &str,
         login: Option<&LoginToken>,
         request: Option<&RequestToken>,
+        names_services: bool,
         ttl: Duration,
     ) -> sqlx::Result<Result<Arrival, Refusal>> {
-        again(|| self.try_to_add_participant(invite, display_name, login, request, ttl)).await
+        let add = || {
+            self.try_to_add_participant(invite, display_name, login, request, names_services, ttl)
+        };
+        again(add).await
     }
 
     async fn try_to_add_participant(
@@ -539,6 +544,7 @@ impl Store {
         display_name: &str,
         login: Option<&LoginToken>,
         request: Option<&RequestToken>,
+        names_services: bool,
         ttl: Duration,
     ) -> sqlx::Result<Result<Arrival, Refusal>> {
         let mut change = self.0.begin().await?;
@@ -564,13 +570,14 @@ impl Store {
 
         let (id, session) = (new_id(), new_token());
         sqlx::query(
-            "insert into participants (id, room_id, display_name, login)
-             values ($1, $2, $3, (select token_hash from working_logins where token_hash = $4))",
+            "insert into participants (id, room_id, display_name, login, names_services)
+             values ($1, $2, $3, (select token_hash from working_logins where token_hash = $4), $5)",
         )
         .bind(&id)
         .bind(&room.id.0)
         .bind(&display_name)
         .bind(login.map(|login| hash(&login.0)))
+        .bind(names_services)
         .execute(&mut *change)
         .await?;
         sqlx::query(
@@ -626,19 +633,21 @@ impl Store {
 
     /// Somebody comes back as the same participant, from now on under the login that came along. Whoever is a
     /// guest and was away for more than 10 minutes needs guest entry like somebody new. A refusal changes
-    /// nothing.
+    /// nothing. `names_services` as in `add_participant`, for the client that they have now.
     pub async fn come_back(
         &self,
         member: &Member,
         login: Option<&LoginToken>,
+        names_services: bool,
     ) -> sqlx::Result<Result<Arrival, Refusal>> {
-        again(|| self.try_to_come_back(member, login)).await
+        again(|| self.try_to_come_back(member, login, names_services)).await
     }
 
     async fn try_to_come_back(
         &self,
         member: &Member,
         login: Option<&LoginToken>,
+        names_services: bool,
     ) -> sqlx::Result<Result<Arrival, Refusal>> {
         let mut change = self.0.begin().await?;
         lock_room(&mut change, &member.room.id).await?;
@@ -664,12 +673,26 @@ impl Store {
             return Ok(Err(refusal));
         }
         has_come(&mut change, &room.id, login).await?;
+        if names_services {
+            // Their client did not say it until now, and a recording that is running may have their voice from before.
+            sqlx::query(
+                "update recordings set told_speech = null, told_summary = null
+                 where room_id = $1 and ended_at is null
+                     and exists (select from participants where id = $2 and not names_services)",
+            )
+            .bind(&room.id.0)
+            .bind(&member.participant_id.0)
+            .execute(&mut *change)
+            .await?;
+        }
         sqlx::query(
             "update participants
-             set login = (select token_hash from working_logins where token_hash = $2) where id = $1",
+             set login = (select token_hash from working_logins where token_hash = $2), names_services = $3
+             where id = $1",
         )
         .bind(&member.participant_id.0)
         .bind(login.map(|login| hash(&login.0)))
+        .bind(names_services)
         .execute(&mut *change)
         .await?;
         change.commit().await?;

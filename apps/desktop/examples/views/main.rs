@@ -3,8 +3,9 @@
 //!     cargo run -p clowdermeet-desktop --example views -- DIRECTORY [--size WIDTHxHEIGHT] [--part PART] [NAME...]
 //!
 //! Each view gives `NAME.png` and `NAME.json` with the boxes that were painted, in points. Without names all of them are
-//! drawn, or those of one part: `pages`, `register`, `account`, `entry`, `records` or `call`. Each part has a file, and for a new
-//! view that gets a line in its list. The names are those of the web client where it has the same view.
+//! drawn, or those of one part: `parts`, `pages`, `register`, `account`, `entry`, `records`, `transcript` or `call`. Each part has a
+//! file, and for a new view that gets a line in its list. The names are those of the web client where it has the same
+//! view.
 //!
 //! This file has what all parts share: what a view begins with, and what can happen in it before the picture is taken.
 
@@ -12,8 +13,10 @@ mod account;
 mod call;
 mod entry;
 mod pages;
+mod parts;
 mod records;
 mod register;
+mod transcript;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -39,8 +42,8 @@ use clowdermeet_protocol::{
 use gpui_kit::prelude::*;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, Bounds, MouseButton, Pixels, Point, Size, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, WindowingRequest, point, px, size,
+    AnyView, AnyWindowHandle, App, AsyncApp, Bounds, MouseButton, Pixels, Point, Size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, WindowingRequest, point, px, size,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -60,6 +63,8 @@ struct View {
     prefill: Prefill,
     /// In place of that, for the windows that begin with the way to an account.
     first: Option<First>,
+    /// In place of the app, for what stands on no page by itself.
+    alone: Option<fn(&mut Window, &mut App) -> AnyView>,
     /// 参加者A is logged in and the host of one meeting.
     server: Rc<FakeServer>,
     /// The one to which the link leads.
@@ -109,13 +114,15 @@ struct Part {
     views: Vec<(&'static str, Change)>,
 }
 
-fn parts() -> [(&'static str, Part); 7] {
+fn parts() -> [(&'static str, Part); 9] {
     [
+        ("parts", parts::part()),
         ("pages", pages::part()),
         ("register", register::part()),
         ("account", account::part()),
         ("entry", entry::part()),
         ("records", records::part()),
+        ("transcript", transcript::part()),
         ("call", call::part()),
         ("call", call::designed()),
     ]
@@ -129,6 +136,7 @@ impl View {
             name: "",
             prefill,
             first: None,
+            alone: None,
             server,
             call: call(),
             devices: FakeDevices::new(),
@@ -264,6 +272,7 @@ fn call() -> CallState {
         recording: Some(recording(RecordingMode::Video, true)),
         guest_entry: GuestEntry::Open,
         recording_access: RecordingAccess::Hosts,
+        text_services: None,
         camera: Camera::Off,
         sharing: false,
         signal: 4,
@@ -373,6 +382,7 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
         name,
         prefill,
         first,
+        alone,
         server,
         call,
         devices,
@@ -384,6 +394,7 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
     } = view;
     let first = first.unwrap_or_else(|| prefill.into());
     let (guest_entry, access) = (call.guest_entry, call.recording_access);
+    server.set_text_services(call.text_services.clone());
     server.call.send_replace(call);
     // The meeting and its link follow the call, so that a view has to set it in one place only.
     server.set_guest_entry(guest_entry);
@@ -406,10 +417,9 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
         let written = cx.update(|cx| outside.logins.write(&kept, cx));
         written.await.expect("it is only kept in memory");
     }
-    let opening = cx.update(|cx| {
-        let shared = Shared::new(server, outside, cx);
+    let hidden = cx.update(|cx| {
         let bounds = Bounds::centered(None, page, cx);
-        let hidden = WindowOptions {
+        WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // Leaves the whole window to the page.
             titlebar: Some(TitlebarOptions {
@@ -419,12 +429,29 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
             show: false,
             focus: false,
             ..WindowOptions::default()
-        };
-        gpui_kit::open_window(hidden, cx, |window, cx| {
-            cx.new(|cx| AppView::new(shared, first, window, cx))
-        })
+        }
     });
-    let (window, _view) = opening.await.expect("the window opens");
+    let window = match alone {
+        Some(part) => {
+            let opening = cx.update(|cx| {
+                gpui_kit::open_window(hidden, cx, move |window, cx| {
+                    let part = part(window, cx);
+                    cx.new(|_| parts::Alone(part))
+                })
+            });
+            opening.await.map(|(window, _view)| window)
+        }
+        None => {
+            let opening = cx.update(|cx| {
+                let shared = Shared::new(server, outside, cx);
+                gpui_kit::open_window(hidden, cx, |window, cx| {
+                    cx.new(|cx| AppView::new(shared, first, window, cx))
+                })
+            });
+            opening.await.map(|(window, _view)| window)
+        }
+    };
+    let window = window.expect("the window opens");
     window
         // AppKit gives a new window a point more than it was asked for.
         .update(cx, |_, window, _| window.resize(page))
@@ -435,6 +462,8 @@ async fn draw(view: View, page: Size<Pixels>, directory: &Path, cx: &mut AsyncAp
         .update(cx, |_, window, cx| {
             // The design shows nothing with the keyboard in it.
             window.blur(cx);
+            // Nor under the pointer. Without this it is where that of the Mac happens to be.
+            window.pointer_move(point(px(1.), px(1.)), None, cx);
             window.render_frame(cx);
         })
         .expect("the window is still open");

@@ -6,8 +6,8 @@ use std::rc::Rc;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FocusHandle, Pixels, Role,
-    ScrollHandle, SharedString, TestSupportExt as _, Window, div, px,
+    AnyElement, App, Bounds, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Pixels,
+    Role, ScrollHandle, SharedString, TestSupportExt as _, Window, div, px,
 };
 
 use super::account::Who;
@@ -65,15 +65,15 @@ impl Page {
         self.toast.update(cx, |toast, cx| toast.say(text, cx));
     }
 
+    /// For whoever has to know where the page stands, or moves it.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
     /// Scrolls no further than it takes to see this part of the last picture. Tab does so by itself, and an input that
     /// gets the keyboard in another way does not.
     pub fn bring_into_view(&self, part: Bounds<Pixels>) {
-        const BESIDE: Pixels = px(12.);
-        let (seen, mut offset) = (self.scroll.bounds(), self.scroll.offset());
-        let below = (part.bottom() + BESIDE - seen.bottom()).max(px(0.));
-        let above = (seen.top() - (part.top() - BESIDE - below)).max(px(0.));
-        offset.y += above - below;
-        self.scroll.set_offset(offset);
+        bring_into_view(&self.scroll, part);
     }
 
     /// Who is logged in, for the right end of the bar on a page that needs a login.
@@ -341,7 +341,7 @@ pub fn sentences(text: &str) -> Div {
         .children(text.split_inclusive('。').map(clauses))
 }
 
-pub fn problem(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
+pub fn problem(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
     let text = text.into();
     notice(text.clone(), Tone::Problem)
         .id(id)
@@ -358,6 +358,16 @@ pub fn hint(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement
         .role(Role::Status)
         .aria_label(text)
         .test_support()
+}
+
+/// `part` is of the last picture of what `scroll` moves.
+pub fn bring_into_view(scroll: &ScrollHandle, part: Bounds<Pixels>) {
+    const BESIDE: Pixels = px(12.);
+    let (seen, mut offset) = (scroll.bounds(), scroll.offset());
+    let below = (part.bottom() + BESIDE - seen.bottom()).max(px(0.));
+    let above = (seen.top() - (part.top() - BESIDE - below)).max(px(0.));
+    offset.y += above - below;
+    scroll.set_offset(offset);
 }
 
 /// The way back to the dashboard.

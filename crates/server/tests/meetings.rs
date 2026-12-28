@@ -281,6 +281,106 @@ const TABLE: &[Row] = &[
         "everyone",
         RECORDING_OPEN,
     ),
+    (
+        "GET /rooms/{room_id}/recordings/{recording_id}/transcript",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "GET /rooms/{room_id}/recordings/{recording_id}/transcript",
+        "everyone",
+        RECORDING_OPEN,
+    ),
+    (
+        "POST /rooms/{room_id}/recordings/{recording_id}/transcript",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "POST /rooms/{room_id}/recordings/{recording_id}/transcript",
+        "everyone",
+        RECORDING,
+    ),
+    (
+        "POST /rooms/{room_id}/recordings/{recording_id}/transcript/retry",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "POST /rooms/{room_id}/recordings/{recording_id}/transcript/retry",
+        "everyone",
+        RECORDING,
+    ),
+    (
+        "DELETE /rooms/{room_id}/recordings/{recording_id}/transcript/making",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "DELETE /rooms/{room_id}/recordings/{recording_id}/transcript/making",
+        "everyone",
+        RECORDING,
+    ),
+    (
+        "DELETE /rooms/{room_id}/recordings/{recording_id}/transcript",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "DELETE /rooms/{room_id}/recordings/{recording_id}/transcript",
+        "everyone",
+        RECORDING,
+    ),
+    (
+        "PUT /rooms/{room_id}/recordings/{recording_id}/transcript/lines",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "PUT /rooms/{room_id}/recordings/{recording_id}/transcript/lines",
+        "everyone",
+        RECORDING,
+    ),
+    (
+        "POST /rooms/{room_id}/recordings/{recording_id}/summary",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "POST /rooms/{room_id}/recordings/{recording_id}/summary",
+        "everyone",
+        RECORDING,
+    ),
+    (
+        "DELETE /rooms/{room_id}/recordings/{recording_id}/summary/making",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "DELETE /rooms/{room_id}/recordings/{recording_id}/summary/making",
+        "everyone",
+        RECORDING,
+    ),
+    (
+        "DELETE /rooms/{room_id}/recordings/{recording_id}/summary",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "DELETE /rooms/{room_id}/recordings/{recording_id}/summary",
+        "everyone",
+        RECORDING,
+    ),
+    (
+        "GET /recordings/{recording_id}/transcript.txt",
+        "hosts",
+        RECORDING,
+    ),
+    (
+        "GET /recordings/{recording_id}/transcript.txt",
+        "everyone",
+        RECORDING_OPEN,
+    ),
     ("GET /invites/{invite}", "", EVERYBODY),
     ("POST /invites/{invite}/join", "open", EVERYBODY),
     (
@@ -377,8 +477,12 @@ impl Stage {
         // Each request says that it comes from somewhere else, so that not all of them count together.
         let server = server_with(|config| {
             config.trusted_proxies = TrustedProxies::read("127.0.0.1").unwrap();
+            config.texts = Some(text_settings("elevenlabs", true));
         });
         let server = server.await;
+        // What somebody orders stays as it is until the next row.
+        server.speech.gate.hold();
+        server.summarizer.gate.hold();
         let room = server.room().await;
         server.put(&room.host, "audio").await;
         server.delete(&room.host).await;
@@ -531,6 +635,34 @@ impl Stage {
         server.join(&room.invite, spare).await.participant_id
     }
 
+    /// What there is of the recording as text before a row that asks for it.
+    async fn write_transcript(&self, route: &str) {
+        let Self {
+            server, recording, ..
+        } = self;
+        let of_recording = format!("where recording_id = '{recording}'");
+        server
+            .sql(&format!("delete from transcripts {of_recording}"))
+            .await;
+        // Only what is not there can be ordered, and only what has failed can be tried again.
+        let state = match route.rsplit_once("/{recording_id}/") {
+            Some((_, "transcript")) if route.starts_with("POST") => return,
+            Some((_, "transcript/retry")) => "'failed', 'service_unavailable', false",
+            _ => "'done', null, true",
+        };
+        let add = format!(
+            "with made as (
+                 insert into transcripts (id, recording_id, state, failure, readable, speech, terms, lines, next_line)
+                 values ('t1', '{recording}', {state}, 'elevenlabs', '[]', 1, 2) returning id),
+             speaker as (
+                 insert into transcript_speakers (transcript_id, participant_id, display_name, file)
+                 select id, 'p1', '参加者A', 'p1.wav' from made returning transcript_id)
+             insert into transcript_lines (transcript_id, id, participant_id, start_ms, end_ms, text)
+             select transcript_id, 1, 'p1', 0, 1000, 'こんばんは。' from speaker"
+        );
+        server.sql(&add).await;
+    }
+
     /// Sends one request of the table.
     async fn send(&self, (route, case, _): &Row, who: &Who) -> (StatusCode, Value) {
         static REQUESTS: AtomicUsize = AtomicUsize::new(0);
@@ -561,7 +693,11 @@ impl Stage {
             .replace("{account_id}", &account.id().0)
             .replace("{invited_id}", "somebody")
             .replace("{id}", &self.recording.0)
+            .replace("{recording_id}", &self.recording.0)
             .replace("{name}", "mixed.wav");
+        if route.contains("/{recording_id}/") {
+            self.write_transcript(route).await;
+        }
         // Nobody has registered with it, or asked for a new password.
         let email = format!("new{n}@example.com");
         let password = "correct horse battery staple";
@@ -656,6 +792,16 @@ impl Stage {
             "POST /password-links/read" => Some(json!({"token": "made up"})),
             "POST /password-links/use" => Some(json!({"token": "made up", "password": password})),
             "POST /app-logins/token" => Some(json!({"code": "made up", "verifier": "abc"})),
+            "POST /rooms/{room_id}/recordings/{recording_id}/transcript" => {
+                Some(json!({"terms": [], "summary": true, "replace": false, "shown": shown()}))
+            }
+            "POST /rooms/{room_id}/recordings/{recording_id}/transcript/retry"
+            | "POST /rooms/{room_id}/recordings/{recording_id}/summary" => {
+                Some(json!({ "shown": shown() }))
+            }
+            "PUT /rooms/{room_id}/recordings/{recording_id}/transcript/lines" => Some(json!({
+                "lines": [{"id": 1, "text": "こんにちは。", "was": "こんばんは。"}],
+            })),
             _ => None,
         };
         let method: Method = method.parse().unwrap();
@@ -663,6 +809,14 @@ impl Stage {
             .call(method, &format!("/api{path}"), caller, body)
             .await
     }
+}
+
+/// The services of the stage.
+fn shown() -> Value {
+    json!({
+        "speech": {"name": "ElevenLabs", "outside": true},
+        "summary": {"name": "Anthropic", "outside": true},
+    })
 }
 
 /// What the answer says about the caller, beyond that it is one.
@@ -718,11 +872,11 @@ async fn every_route_for_every_caller() {
         }
         let only_for_others = if in_browser { IN_THE_APP } else { IN_A_BROWSER };
         for row in TABLE {
-            let (route, case, expected) = row;
+            let (route, case, answers) = row;
             let is_wrong = only_for_others.contains(route);
             for who in &callers {
                 let answer = stage.send(row, who).await;
-                let expected = match expected[who.kind as usize] {
+                let expected = match answers[who.kind as usize] {
                     _ if is_wrong && who.caller.login.is_some() => LOGIN,
                     expected => expected,
                 };
@@ -844,6 +998,7 @@ async fn creating_a_meeting() {
         (" ", json!([]), "ask"),
         (&long, json!([]), "ask"),
         ("a\nb", json!([]), "ask"),
+        ("\u{200B}\u{3164}", json!([]), "ask"),
         ("T", json!([]), "sometimes"),
     ] {
         let answer = create(title, invited, guest_entry).await;
@@ -884,6 +1039,7 @@ async fn bad_requests_are_answered_with_an_api_error() {
         ("/api/rooms".to_owned(), json!({"title": "T"})),
         (join.clone(), json!({"display_name": long})),
         (join.clone(), json!({"display_name": "\0"})),
+        (join.clone(), json!({"display_name": "\u{202E}\u{200B}"})),
         (join, json!({})),
         (
             room.path("removals"),
@@ -1695,8 +1851,8 @@ async fn in_a_room_without_an_owner_nobody_gets_more_than_elsewhere() {
     let kinds = [Kind::Stranger, Kind::Admin, Kind::Guest, Kind::Nobody];
     let mut asked = BTreeSet::new();
     for row in TABLE {
-        let (route, case, expected) = row;
-        let is_about_the_room = ["{room_id}", "{invite}", "{id}"]
+        let (route, case, answers) = row;
+        let is_about_the_room = ["{room_id}", "{invite}", "{id}", "{recording_id}"]
             .iter()
             .any(|part| route.contains(part));
         if !is_about_the_room {
@@ -1704,7 +1860,7 @@ async fn in_a_room_without_an_owner_nobody_gets_more_than_elsewhere() {
         }
         for who in callers.iter().filter(|who| kinds.contains(&who.kind)) {
             let answer = stage.send(row, who).await;
-            let expected = expected[who.kind as usize];
+            let expected = answers[who.kind as usize];
             let what = format!("{route} ({case}) by {}", who.name);
             assert_eq!(said(&answer), expected, "{what}: {}", answer.1);
             if expected == OK {
@@ -3223,6 +3379,7 @@ async fn serves_the_web_client() {
         "/new",
         "/meetings/0123",
         "/meetings/0123/recordings",
+        "/meetings/0123/recordings/4567",
         "/settings",
         "/accounts",
         "/password",

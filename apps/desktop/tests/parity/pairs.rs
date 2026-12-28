@@ -21,6 +21,7 @@ pub mod call;
 pub mod entry;
 pub mod records;
 pub mod registering;
+pub mod transcript;
 
 pub struct Pair {
     pub name: &'static str,
@@ -49,6 +50,7 @@ pub fn pairs() -> &'static [Pair] {
             entry::pairs(),
             records::pairs(),
             call::pairs(),
+            transcript::pairs(),
         ];
         let lines = parts.into_iter().flatten();
         lines.map(|(name, app)| pair(name, app)).collect()
@@ -92,7 +94,6 @@ fn general() -> Vec<Line> {
             "accessName.everyone",
             access_name(RecordingAccess::Everyone),
         ),
-        ("accessHint", ACCESS_HINT),
         ("pageText.loading", page::LOADING),
         ("pageText.failed", page::FAILED),
         ("pageText.forbidden.title", page::FORBIDDEN),
@@ -100,7 +101,12 @@ fn general() -> Vec<Line> {
         ("linkCopied", LINK_COPIED),
         ("linkUnusable", NO_LINK),
     ];
+    // On the web the second has a name of its own, and comes behind the first.
+    let of_recordings = access_hint(false);
+    let of_texts = access_hint(true).replace(&of_recordings, "");
     let filled_in = [
+        ("accessHints.recordings", of_recordings),
+        ("accessHints.texts", of_texts),
         (
             "roleChanged",
             role_changed(Role::Guest).replace("ゲスト", "${roleName[role]}"),

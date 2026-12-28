@@ -101,7 +101,12 @@ impl Player for Held {
 
     fn go_to(&self, second: f64) {
         self.0.places.borrow_mut().push(second);
-        self.0.playback.send_modify(|playback| playback.at = second);
+        self.0.playback.send_modify(|playback| {
+            playback.at = second;
+            if playback.state == PlayState::Ended {
+                playback.state = PlayState::Paused;
+            }
+        });
     }
 
     fn picture(&self) -> Option<PixelBuffer> {

@@ -1,4 +1,5 @@
-//! Saving the files of recordings. It belongs to the app and not to a screen, so it goes on when somebody leaves the list.
+//! Saving the files of recordings, and what was said in them as a text. It belongs to the app and not to a screen, so it
+//! goes on when somebody leaves the list.
 //!
 //! A file grows in a folder that macOS keeps for this, on the disk where the file will be, and gets to its place only when
 //! all of it is there. So a broken one never has the right name, and one that was there before stays until then. What
@@ -18,7 +19,7 @@ use gpui_kit::{App, AsyncApp, Context, EventEmitter, Subscription, Task, WeakEnt
 use objc2_foundation::{NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL};
 use tokio::sync::watch;
 
-use crate::backend::{Backend, FileOf, FileStream};
+use crate::backend::{Backend, FileOf, FileStream, TextFile, TextsOf};
 use crate::ui::outside::{ChooseFile, Outside};
 
 /// Everything that is being saved, and what has become of it. All windows share the one.
@@ -30,19 +31,36 @@ pub struct Savings {
     at_the_end_of_the_app: Option<Subscription>,
 }
 
+/// What somebody wants to have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    File(FileOf),
+    /// The transcript of a recording with its summary.
+    Texts(TextsOf),
+}
+
 struct Entry {
     which: Which,
-    /// None while somebody chooses the place.
+    /// None while somebody chooses the place for a file.
     saving: Option<Saving>,
     unfinished: Unfinished,
     _work: Task<()>,
 }
 
-/// The same file, whoever asks for it.
-type Which = (RecordingId, String);
+/// The same thing, whoever asks for it. The texts of a recording have no name here.
+type Which = (RecordingId, Option<String>);
 
-fn which(of: &FileOf) -> Which {
-    (of.recording.clone(), of.name.clone())
+impl Item {
+    fn which(&self) -> Which {
+        match self {
+            Self::File(of) => file(of),
+            Self::Texts(of) => (of.recording.clone(), None),
+        }
+    }
+}
+
+fn file(of: &FileOf) -> Which {
+    (of.recording.clone(), Some(of.name.clone()))
 }
 
 /// Stands in the place of the size of the file.
@@ -57,8 +75,8 @@ pub enum Saving {
 /// For whoever says it in a few words, wherever they are by then.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SavingEvent {
-    Saved(FileOf),
-    Failed(FileOf),
+    Saved(Item),
+    Failed(Item),
 }
 
 impl EventEmitter<SavingEvent> for Savings {}
@@ -81,53 +99,115 @@ impl Savings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let which = which(&of);
-        let known = self.files.iter().find(|entry| entry.which == which);
-        if known.is_some_and(|entry| matches!(entry.saving, None | Some(Saving::Writing(_)))) {
+        let item = Item::File(of.clone());
+        if self.is_on_its_way(&item) {
             return;
         }
+        let place = (self.outside.choose_file)(&file.name, window, cx);
+        let size = file.size_bytes;
+        let unfinished = Unfinished::default();
+        let work = {
+            let (item, unfinished) = (item.clone(), unfinished.clone());
+            cx.spawn(async move |this, cx| {
+                let fetched = async {
+                    let Some(place) = place.await? else {
+                        return Ok(None);
+                    };
+                    let bytes = this.update(cx, |this, cx| {
+                        this.set(&item, Saving::Writing(0), cx);
+                        this.backend.file(of, 0..size)
+                    })?;
+                    let bytes = bytes.await?;
+                    Self::put(&this, &item, bytes, size, place, unfinished, cx).await
+                };
+                let saved = fetched.await;
+                let _ = this.update(cx, |this, cx| this.end(item, saved, cx));
+            })
+        };
+        self.begin(&item, None, unfinished, work, cx);
+    }
+
+    /// What was said in a recording as one text, with the summary. The server says what the file is called, so somebody is
+    /// asked where to only after its answer. `utc_offset` is for the times in it. Nothing happens if this one is on its way
+    /// already.
+    pub fn save_texts(
+        &mut self,
+        of: TextsOf,
+        utc_offset: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item = Item::Texts(of.clone());
+        if self.is_on_its_way(&item) {
+            return;
+        }
+        let answer = self.backend.transcript_file(of, utc_offset);
+        let choose = self.outside.choose_file.clone();
+        let unfinished = Unfinished::default();
+        let work = {
+            let (item, unfinished) = (item.clone(), unfinished.clone());
+            cx.spawn_in(window, async move |this, cx| {
+                let fetched = async {
+                    let TextFile { name, bytes } = answer.await?;
+                    let place = cx.update(|window, cx| choose(&name, window, cx))?;
+                    let Some(place) = place.await? else {
+                        return Ok(None);
+                    };
+                    let size = bytes.len() as u64;
+                    let (whole, pieces) = FileStream::new(size);
+                    whole.try_send(Ok(bytes))?;
+                    Self::put(&this, &item, pieces, size, place, unfinished, cx).await
+                };
+                let saved = fetched.await;
+                let _ = this.update(cx, |this, cx| this.end(item, saved, cx));
+            })
+        };
+        // It is too short for anybody to read how much of it is there.
+        self.begin(&item, Some(Saving::Writing(0)), unfinished, work, cx);
+    }
+
+    /// Also while somebody chooses the place.
+    fn is_on_its_way(&self, item: &Item) -> bool {
+        let which = item.which();
+        let known = self.files.iter().find(|entry| entry.which == which);
+        known.is_some_and(|entry| matches!(entry.saving, None | Some(Saving::Writing(_))))
+    }
+
+    fn begin(
+        &mut self,
+        item: &Item,
+        saving: Option<Saving>,
+        unfinished: Unfinished,
+        work: Task<()>,
+        cx: &mut Context<Self>,
+    ) {
         self.at_the_end_of_the_app.get_or_insert_with(|| {
             cx.on_app_quit(|this, _| {
                 this.files.clear();
                 async {}
             })
         });
-        self.forget(&of);
-        let place = (self.outside.choose_file)(&file.name, window, cx);
-        let unfinished = Unfinished::default();
-        let work = {
-            let (size, unfinished) = (file.size_bytes, unfinished.clone());
-            cx.spawn(async move |this, cx| {
-                let saved = Self::fetch(&this, &of, size, place, unfinished, cx).await;
-                let _ = this.update(cx, |this, cx| this.end(of, saved, cx));
-            })
-        };
+        let which = item.which();
+        self.forget(&which);
         self.files.push(Entry {
             which,
-            saving: None,
+            saving,
             unfinished,
             _work: work,
         });
         cx.notify();
     }
 
-    /// None if nobody wants it after all.
-    async fn fetch(
+    /// Writes it, and says how far that is.
+    async fn put(
         this: &WeakEntity<Self>,
-        of: &FileOf,
+        item: &Item,
+        bytes: FileStream,
         size: u64,
-        place: Task<anyhow::Result<Option<Place>>>,
+        place: Place,
         unfinished: Unfinished,
         cx: &mut AsyncApp,
     ) -> anyhow::Result<Option<PathBuf>> {
-        let Some(place) = place.await? else {
-            return Ok(None);
-        };
-        let bytes = this.update(cx, |this, cx| {
-            this.set(of, Saving::Writing(0), cx);
-            this.backend.file(of.clone(), 0..size)
-        })?;
-        let bytes = bytes.await?;
         let (percent, mut progress) = watch::channel(0);
         let writing = write(bytes, size, place, unfinished, percent);
         let mut writing = cx.background_executor().spawn(writing);
@@ -137,32 +217,37 @@ impl Savings {
                 written = &mut writing => return written.map(Some),
                 Ok(()) = progress.changed() => {
                     let percent = *progress.borrow_and_update();
-                    this.update(cx, |this, cx| this.set(of, Saving::Writing(percent), cx))?;
+                    this.update(cx, |this, cx| this.set(item, Saving::Writing(percent), cx))?;
                 }
             }
         }
     }
 
-    fn end(&mut self, of: FileOf, saved: anyhow::Result<Option<PathBuf>>, cx: &mut Context<Self>) {
+    /// `saved` is None if nobody wants it after all.
+    fn end(&mut self, item: Item, saved: anyhow::Result<Option<PathBuf>>, cx: &mut Context<Self>) {
         match saved {
-            Ok(None) => self.stop(&of, cx),
+            Ok(None) => {
+                self.forget(&item.which());
+                cx.notify();
+            }
             Ok(Some(place)) => {
                 if !self.outside.in_sight {
                     eprintln!("saved: {}", place.display());
                 }
-                self.set(&of, Saving::Saved, cx);
-                cx.emit(SavingEvent::Saved(of));
+                self.set(&item, Saving::Saved, cx);
+                cx.emit(SavingEvent::Saved(item));
             }
             Err(error) => {
-                tracing::warn!(%error, file = of.name, "not saved");
-                self.set(&of, Saving::Failed, cx);
-                cx.emit(SavingEvent::Failed(of));
+                let (_, file) = item.which();
+                tracing::warn!(%error, file, "not saved");
+                self.set(&item, Saving::Failed, cx);
+                cx.emit(SavingEvent::Failed(item));
             }
         }
     }
 
-    fn set(&mut self, of: &FileOf, saving: Saving, cx: &mut Context<Self>) {
-        let which = which(of);
+    fn set(&mut self, item: &Item, saving: Saving, cx: &mut Context<Self>) {
+        let which = item.which();
         let entry = self.files.iter_mut().find(|entry| entry.which == which);
         if let Some(entry) = entry {
             entry.saving = Some(saving);
@@ -172,24 +257,29 @@ impl Savings {
 
     /// Takes the unfinished file away.
     pub fn stop(&mut self, of: &FileOf, cx: &mut Context<Self>) {
-        self.forget(of);
+        self.forget(&file(of));
         cx.notify();
     }
 
-    fn forget(&mut self, of: &FileOf) {
-        let which = which(of);
-        self.files.retain(|entry| entry.which != which);
+    fn forget(&mut self, which: &Which) {
+        self.files.retain(|entry| entry.which != *which);
     }
 
     /// None if nobody has saved it since the app was started, or has stopped it.
     pub fn of(&self, of: &FileOf) -> Option<Saving> {
-        let which = which(of);
+        let which = file(of);
+        self.files.iter().find(|entry| entry.which == which)?.saving
+    }
+
+    /// The same for its texts. Their `Writing` begins with the question to the server, and its number says nothing.
+    pub fn of_texts(&self, recording: &RecordingId) -> Option<Saving> {
+        let which = (recording.clone(), None);
         self.files.iter().find(|entry| entry.which == which)?.saving
     }
 
     /// Where the file grows until it is whole. For our tests: macOS lets nobody list the folders that it keeps for this.
     pub fn grows_at(&self, of: &FileOf) -> Option<PathBuf> {
-        let which = which(of);
+        let which = file(of);
         let entry = self.files.iter().find(|entry| entry.which == which)?;
         match &*entry.unfinished.stage() {
             Stage::At(file) => Some(file.clone()),

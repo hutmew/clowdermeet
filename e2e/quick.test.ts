@@ -2,7 +2,13 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import type { EntryRequestList, MeetingList, RecordedVideo } from "../apps/web/src/generated/protocol.ts";
+import type {
+  EntryRequestList,
+  MeetingList,
+  RecordedVideo,
+  RecordingSummary,
+  Transcript,
+} from "../apps/web/src/generated/protocol.ts";
 import type { Cable } from "./lib/cable.ts";
 import { round, say, talkIsRight, videoIsRight } from "./lib/finished.ts";
 import {
@@ -26,6 +32,7 @@ import { roleNames, showsName } from "./lib/reading.ts";
 import { chordHertz, type Colour } from "./lib/signal.ts";
 import { stepMs, type Sound } from "./lib/sound.ts";
 import { sleep, Stack, until } from "./lib/stack.ts";
+import { hasWords, isMade, linesIn, linesShown, makeTranscript, talkOf, toldOf, transcriptOf } from "./lib/transcript.ts";
 
 const stack = new Stack("quick", 17880);
 after(() => stack.stop());
@@ -47,6 +54,11 @@ let invited: WebPerson;
 let stranger: WebPerson;
 let desktop: DesktopPerson;
 let cable: Cable;
+
+/** All that has gone to the services for transcripts when the only one was made. */
+let allSent: string[];
+/** When the desktop was muted in the second recording, in ms of the clock. */
+const hushed = { from: 0, to: 0 };
 
 /** When things happened in a recording, in ms of the clock. */
 type Times = { joined: number; videoAsked: number; videoTold: number; left: number };
@@ -133,11 +145,11 @@ describe("a meeting with the real clients", () => {
     await allAreTold([host, coHost, desktop], notices.audio);
     for (const person of [host, coHost, desktop]) {
       await until(`${person.name} to see it`, async () => /録音中/.test(await person.seesOfRecording()));
+      await until(`${person.name} to be told who gets it`, async () => (await person.noticeOfTexts()) === toldOf("ElevenLabs"));
     }
-    await until("a warning for who has not joined yet", async () =>
-      (await late.warning()).startsWith("この会議は録画中です。"),
-    );
-    await until("the same warning in the desktop client", () => outside.shows("recording-warning"));
+    const warning = `この会議は録画中です。参加すると、あなたの音声と映像も記録されます。${toldOf("ElevenLabs")}`;
+    await until("a warning for who has not joined yet", async () => (await late.warning()) === warning);
+    await outside.waitForWords("recording-warning", warning);
     await outside.quit();
     const elapsed = async () => Number((await host.recordingMark.getByRole("timer").innerText()).replace("0:", ""));
     const before = await elapsed();
@@ -146,6 +158,8 @@ describe("a meeting with the real clients", () => {
     first.joined = Date.now();
     await late.enter();
     await allAreTold([late], notices.audio);
+    // Once more in the call, because nobody has to read the page before it to come in.
+    await until("the latecomer to be told who gets it", async () => (await late.noticeOfTexts()) === toldOf("ElevenLabs"));
   });
 
   it("a guest has no recording button", async () => {
@@ -202,9 +216,10 @@ describe("a meeting with the real clients", () => {
     await sleep(6000);
     await host.perform("music");
     await sleep(8000);
-    await Promise.all([...everybody.map((person) => person.perform("silence")), desktop.press("mute")]);
+    const [muted] = await Promise.all([desktop.press("mute"), ...everybody.map((person) => person.perform("silence"))]);
     await sleep(6000);
-    await Promise.all([...everybody.map((person) => person.perform("talk")), desktop.press("unmute")]);
+    const [unmuted] = await Promise.all([desktop.press("unmute"), ...everybody.map((person) => person.perform("talk"))]);
+    Object.assign(hushed, { from: muted, to: unmuted });
     await sleep(6000);
     await host.stopRecording();
     await allAreTold([...everybody, desktop], "");
@@ -577,9 +592,14 @@ describe("who comes in, and who may do what, during a recording", () => {
   });
 });
 
-describe("a meeting that somebody makes in the app", () => {
-  let ownLink: string;
-  let ownRoom: string;
+describe("what was said in a recording, after the call", () => {
+  const { services } = stack;
+  let files: Files;
+  let recording: RecordingSummary;
+  let transcript: Transcript;
+  /** Of the second recording, on the page after the call. The newest is on top. */
+  const rowOf = ({ page }: WebPerson) =>
+    page.getByRole("region", { name: "録画一覧" }).locator("li:has(h3)").nth(-2);
 
   before(async () => {
     await invited.page.context().close();
@@ -587,7 +607,82 @@ describe("a meeting that somebody makes in the app", () => {
     await desktop.press("leave");
     // The page after the call.
     await desktop.press("home");
+    files = await filesOf(1);
+    recording = (await recordings(host))[1]!;
   });
+
+  it("nothing has gone to a service so far, and the host has a transcript and a summary made", async () => {
+    assert.deepEqual(services.asked, []);
+    await makeTranscript(rowOf(host), "ElevenLabs", "通し稽古");
+    await isMade(rowOf(host));
+    assert.deepEqual(services.complaints, []);
+    await until("the speech service to have nothing left", () => services.kept.size === 0);
+  });
+
+  it("the services get the sound of everybody without the silence, and the names and terms", () => {
+    const sent = services.of("transcript");
+    assert.equal(sent.length, 3, "one request for each person");
+    for (const { audioMs, terms } of sent) {
+      say(`${audioMs! / 1000} s of ${files.mixed.end} s went to the speech service`);
+      assert.ok(audioMs! / 1000 < files.mixed.end - 4, "six seconds were silent");
+      assert.deepEqual(terms!.toSorted(), ["司会", "相方", "机上", "通し確認", "通し稽古"].toSorted());
+    }
+    assert.equal(services.of("summary").length, 1);
+    assert.deepEqual(new Set(services.asked.map(({ service }) => service)), new Set(["elevenlabs", "anthropic"]));
+    allSent = services.sent;
+  });
+
+  it("every word stands below the name of whoever has said it, at its time, also where all talk at once", async () => {
+    transcript = await transcriptOf(host, recording);
+    for (const person of [host, coHost]) hasWords(transcript, talkOf(person, files));
+    const [from, to] = [files.at(hushed.from), files.at(hushed.to)];
+    // It never pauses by itself.
+    hasWords(transcript, { name: "机上", hertz: desktopHertz, stretches: [[0, from], [to, files.mixed.end]], within: 0.5 });
+  });
+
+  it("the host reads it, with the summary above it", async () => {
+    await rowOf(host).getByRole("button", { name: "発言録を開く" }).click();
+    const { page } = host;
+    await page.getByRole("heading", { name: "発言録", exact: true }).waitFor();
+    await page.locator("[data-line]").first().waitFor();
+    assert.deepEqual(await linesShown(page), linesIn(transcript));
+    const summary = page.locator(".summary");
+    const text = await summary.innerText();
+    assert.ok(text.includes(`3人が${transcript.lines.length}行を話しました。`), text);
+    for (const name of ["司会", "相方", "机上"]) assert.ok(text.includes(`${name}の話`), text);
+    assert.deepEqual(
+      services.of("summary")[0]!.lines,
+      linesIn(transcript).map(({ name, text }) => ({ name, text })),
+    );
+  });
+
+  it("a guest reads it as soon as the host lets them, and not before", async () => {
+    const room = host.joined!.room_id;
+    const answers = async () => {
+      const text = await late.page.request.get(`/api/recordings/${recording.id}/transcript.txt?utc_offset=540`);
+      const lines = await askServer(late, "GET", `recordings/${recording.id}/transcript`, undefined, room);
+      return [lines.status(), text.status()];
+    };
+    assert.deepEqual(await answers(), [403, 403]);
+    assert.equal(await late.page.getByRole("region", { name: "録画一覧" }).count(), 0);
+    const settings = await host.page.context().newPage();
+    await settings.goto(`/meetings/${room}`);
+    await settings.getByRole("radio", { name: "参加者全員" }).check();
+    await rowOf(late).waitFor({ timeout: 30_000 });
+    assert.deepEqual(await answers(), [200, 200]);
+    // Reading is all that they can do with it.
+    assert.equal(await late.page.getByRole("button", { name: "発言録を作る" }).count(), 0);
+    await rowOf(late).getByRole("button", { name: "発言録を開く" }).click();
+    await late.page.locator("[data-line]").first().waitFor();
+    assert.deepEqual(await linesShown(late.page), linesIn(transcript));
+    assert.equal(await late.page.getByRole("button", { name: "この発言を直す" }).count(), 0);
+    await settings.close();
+  });
+});
+
+describe("a meeting that somebody makes in the app", () => {
+  let ownLink: string;
+  let ownRoom: string;
 
   it("the app shows the dashboard, makes the meeting and copies its link", async () => {
     // They have logged in during the call.
@@ -708,6 +803,10 @@ describe("somebody uses it for the first time", () => {
       talkIsRight(person.name, files.only(person.name).sound, files.manifest.started_at, person, 0.5, files.mixed.end - 0.5);
     }
     await videoIsRight(files, 0, [{ person: first }, { person: second }]);
+  });
+
+  it("all this time nothing more has gone to the services for transcripts", () => {
+    assert.deepEqual(stack.services.sent, allSent);
   });
 });
 

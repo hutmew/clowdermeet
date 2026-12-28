@@ -154,9 +154,43 @@ export type CompositeVideo = { file: string,
 started_at: UnixMillis, };
 
 /**
+ * The answer to a [`CorrectionRequest`].
+ */
+export type Corrected = {
+/**
+ * Those of the request as they are now. One that is gone is not there.
+ */
+lines: Array<TranscriptLine>,
+/**
+ * Those that were left as they are, because their text was not `was` any more.
+ */
+late: Array<LineId>, };
+
+export type Correction = { id: LineId,
+/**
+ * Up to [`MAX_LINE_LENGTH`] letters. With an empty one the line is gone from then on.
+ */
+text: string,
+/**
+ * The text that the person has seen.
+ */
+was: string, };
+
+/**
+ * `PUT /api/rooms/{room_id}/recordings/{recording_id}/transcript/lines`
+ */
+export type CorrectionRequest = {
+/**
+ * 1 to [`MAX_CORRECTIONS`], each line once. A client with more sends them in turns.
+ */
+lines: Array<Correction>, };
+
+/**
  * `POST /api/rooms`. The answer is the `Meeting`.
  */
 export type CreateRoomRequest = { title: string, invited: Array<InvitedAddress>, guest_entry: GuestEntry, recording_access: RecordingAccess, };
+
+export type Decision = { text: string, start_ms: number | null, };
 
 /**
  * By this the server knows that an account has logged in on this computer before, so that wrong passwords
@@ -269,6 +303,11 @@ export type GuestEntry = "open" | "ask" | "closed";
 export type GuestEntrySetting = { guest_entry: GuestEntry, };
 
 /**
+ * From when to when somebody's voice could not be made into text.
+ */
+export type Hole = { participant_id: ParticipantId, start_ms: number, end_ms: number, };
+
+/**
  * `GET /api/invites/{invite}`
  */
 export type InviteInfo = { room_title: string,
@@ -288,7 +327,11 @@ recording_active: boolean | null,
 /**
  * Name of the account, if a login that works was sent along.
  */
-logged_in_as: string | null, };
+logged_in_as: string | null,
+/**
+ * As in `RoomMetadata`, for whoever is about to come in while something is recorded.
+ */
+text_services: TextServices | null, };
 
 /**
  * Whoever has this address, or will prove it later. Also the body of `POST /api/rooms/{room_id}/invited`, which
@@ -329,7 +372,12 @@ export type JoinRequest = { display_name: string,
 /**
  * Of somebody who was let in. Then the name of the request counts and not the one here.
  */
-request: RequestToken | null, };
+request: RequestToken | null,
+/**
+ * Whether this client shows people to whom their audio and what they say may go, before joining and in the call.
+ * One from before does not, and does not say it.
+ */
+names_services: boolean, };
 
 /**
  * Also the answer to `POST /api/rooms/{room_id}/rejoin`, with which somebody comes back as the same
@@ -368,6 +416,11 @@ email: string,
  * before, null until they come again.
  */
 display_name: string | null, };
+
+/**
+ * Names a line of a transcript, and nothing in another one. A number in JSON.
+ */
+export type LineId = number;
 
 /**
  * Who replaced the link last, and when. Whoever has sent the old one around has to know.
@@ -420,7 +473,11 @@ mail: boolean,
 /**
  * One line that whoever runs the server has set for people who need help.
  */
-contact: string | null, };
+contact: string | null,
+/**
+ * Whether this server makes transcripts, or has some from before.
+ */
+texts: boolean, };
 
 /**
  * `POST /api/login`
@@ -437,6 +494,34 @@ export type LoginToken = string;
  * The code from a mail, as it was typed. Spaces, hyphens and full-width digits do not matter.
  */
 export type MailCode = string;
+
+/**
+ * `POST /api/rooms/{room_id}/recordings/{recording_id}/transcript`
+ */
+export type MakeTranscriptRequest = {
+/**
+ * Names and special words, in the form of [`clean_terms`] or not yet. The meeting keeps them.
+ */
+terms: Array<string>, summary: boolean,
+/**
+ * In place of one that is there. That one stays until this one is complete.
+ */
+replace: boolean,
+/**
+ * What the dialog named. If `summary` is false, its summary service does not count.
+ */
+shown: TextServices, };
+
+/**
+ * Something that is being made beside a transcript that can be read already.
+ */
+export type Making = {
+/**
+ * True: a whole new one, which takes the place of this one when it is complete. False: the parts that are missing.
+ */
+whole: boolean, state: MakingState, };
+
+export type MakingState = { "status": "waiting" } | { "status": "working", percent: number, } | { "status": "failed", reason: TextFailure, again_at: UnixMillis | null, };
 
 /**
  * An account as the administrator sees it. Also the answer to `PUT /api/accounts/{account_id}`.
@@ -500,6 +585,15 @@ export type MeetingList = { meetings: Array<Meeting>,
 more: boolean, };
 
 /**
+ * Something that came up and that somebody may want to look up: a work, a person, a place, a product.
+ */
+export type Mention = { name: string,
+/**
+ * How it came up.
+ */
+note: string, start_ms: number | null, };
+
+/**
  * `POST /api/account/email`
  */
 export type NewEmailRequest = { email: string,
@@ -520,6 +614,15 @@ export type NewRegistrationLink = {
  * How many people can register with it: 1, 10 or 100.
  */
 max_uses: number, };
+
+/**
+ * What somebody has said they will do.
+ */
+export type NextAction = { text: string,
+/**
+ * The name of a speaker.
+ */
+who: string | null, start_ms: number | null, };
 
 /**
  * The attributes of a participant in the media room, where every client reads them. Only the server
@@ -642,7 +745,11 @@ export type RecordingId = string;
  * `GET /api/rooms/{room_id}/recordings`: those that have been stopped. The video of the last ones may
  * still be on its way.
  */
-export type RecordingList = { recordings: Array<RecordingSummary>, };
+export type RecordingList = { recordings: Array<RecordingSummary>,
+/**
+ * Null on a server that makes no transcripts. Some from before can be there all the same.
+ */
+text_services: TextServices | null, };
 
 /**
  * Content of `manifest.json` in a recording folder.
@@ -692,7 +799,30 @@ interrupted: boolean,
 /**
  * Those that are finished. A video is added when it is.
  */
-files: Array<RecordingFile>, };
+files: Array<RecordingFile>,
+/**
+ * What there is of it as text, for whoever asks.
+ */
+texts: RecordingTexts, };
+
+/**
+ * Part of `RecordingSummary`.
+ */
+export type RecordingTexts = {
+/**
+ * Whether everybody whose voice is in it had it on their screen that the audio may go to the speech service of
+ * today. True also if that one is not outside, and false without one.
+ */
+told_speech: boolean,
+/**
+ * The same for the lines and the summary service of today.
+ */
+told_summary: boolean, transcript: TranscriptState, summary: SummaryState,
+/**
+ * Another one whenever there are other lines or another summary. A client then asks for the transcript again. Empty
+ * if there is nothing to read.
+ */
+version: string, };
 
 /**
  * `PUT /api/registering`
@@ -762,6 +892,15 @@ export type RegistrationLinkToken = string;
 export type RegistrationRequest = { email: string, link: RegistrationLinkToken | null, };
 
 /**
+ * `POST /api/rooms/{room_id}/rejoin`. The body can be missing, and counts as `false` then.
+ */
+export type RejoinRequest = {
+/**
+ * As in `JoinRequest`.
+ */
+names_services: boolean, };
+
+/**
  * `POST /api/rooms/{room_id}/removals`: takes somebody out of the call. An invited person also leaves the
  * list, with all their devices.
  */
@@ -791,7 +930,12 @@ export type RoomMetadata = { recording: RecordingState, recording_access: Record
 /**
  * Can be missing in a room that is older than this field. It counts as `ask` then.
  */
-guest_entry: GuestEntry, };
+guest_entry: GuestEntry,
+/**
+ * Where the audio and what is said may go once something is recorded. Clients tell everybody, from the state
+ * `starting` on. Null on a server that makes no transcripts, and missing in a room that is older than this field.
+ */
+text_services: TextServices | null, };
 
 /**
  * What joining gives. It says which participant somebody is, and gives a guest's rights in this one room
@@ -804,10 +948,132 @@ export type SessionToken = string;
  */
 export type SetPasswordRequest = { token: PasswordLinkToken, password: Password, };
 
+export type Speaker = { participant_id: ParticipantId,
+/**
+ * As it was during the recording.
+ */
+display_name: string, };
+
 /**
  * `PUT /api/rooms/{room_id}/recording`. The answer to PUT and DELETE is the new `RecordingState`.
  */
 export type StartRecordingRequest = { mode: RecordingMode, };
+
+/**
+ * Every `start_ms` in it is the beginning of a line, and null if the model has named one that is not there.
+ */
+export type Summary = { made_at: UnixMillis,
+/**
+ * The lines are not those any more that it was made of.
+ */
+outdated: boolean, overview: string, topics: Array<Topic>, mentions: Array<Mention>, decisions: Array<Decision>, actions: Array<NextAction>, };
+
+export type SummaryState = { "status": "none" } | { "status": "working" } | { "status": "complete" } | { "status": "failed", reason: TextFailure, again_at: UnixMillis | null, };
+
+/**
+ * Why something was not made, as it is today. Without a service it is `no_service` and with another one
+ * `service_changed`, whatever has stopped it before.
+ */
+export type TextFailure = "service_refused" | "service_limit" | "service_unavailable" | "service_changed" | "no_service" | "daily_limit" | "files_missing" | "too_long" | "declined" | "internal";
+
+/**
+ * To go on with a transcript, or to have a summary made: `POST …/transcript/retry` and `POST …/summary`.
+ */
+export type TextOrder = {
+/**
+ * What the sentence at the button named.
+ */
+shown: TextServices, };
+
+export type TextService = {
+/**
+ * By which people know it.
+ */
+name: string,
+/**
+ * Whether it belongs to somebody else, so that something leaves this server. Only then is anybody told.
+ */
+outside: boolean, };
+
+/**
+ * What makes texts on this server.
+ */
+export type TextServices = {
+/**
+ * Gets the audio of those who speak, the names of the people and of the meeting, and the terms.
+ */
+speech: TextService,
+/**
+ * Gets the lines with the names, the title and the terms. Null: this server makes no summaries.
+ */
+summary: TextService | null, };
+
+/**
+ * What people talked about for a while.
+ */
+export type Topic = { title: string, text: string, start_ms: number | null, };
+
+/**
+ * `GET /api/rooms/{room_id}/recordings/{recording_id}/transcript`, also if there is none yet.
+ */
+export type Transcript = { room_title: string,
+/**
+ * With its `texts`. Its files have the mix that the lines are played from.
+ */
+recording: RecordingSummary,
+/**
+ * Null on a server that makes no transcripts.
+ */
+text_services: TextServices | null,
+/**
+ * What the field for names and terms begins with. Empty for whoever cannot make a transcript.
+ */
+terms: Array<string>,
+/**
+ * Everybody with audio. The same name can be there twice, for somebody who came in anew.
+ */
+speakers: Array<Speaker>,
+/**
+ * In the order in which they began. Empty until there is one to read.
+ */
+lines: Array<TranscriptLine>,
+/**
+ * What could not be made into text.
+ */
+holes: Array<Hole>, summary: Summary | null, };
+
+export type TranscriptLine = {
+/**
+ * The same line has the same id for as long as the transcript is there. It says nothing about the order.
+ */
+id: LineId, participant_id: ParticipantId,
+/**
+ * Milliseconds since the recording began, as in all its audio files.
+ */
+start_ms: number, end_ms: number, text: string,
+/**
+ * Somebody has changed what the service heard.
+ */
+corrected: boolean, };
+
+export type TranscriptState = { "status": "none" } | { "status": "waiting" } | { "status": "working", percent: number, } | { "status": "complete",
+/**
+ * 0 if nobody has spoken, or all of it is missing.
+ */
+lines: number,
+/**
+ * Something could not be made into text.
+ */
+has_holes: boolean,
+/**
+ * Whether the missing parts can be tried again: only by the service that has written the rest. False for
+ * everybody but the host and the co-hosts.
+ */
+may_fill: boolean,
+/**
+ * What is being made beside it. Only for the host and the co-hosts.
+ */
+making: Making | null, } | { "status": "failed", reason: TextFailure, again_at: UnixMillis | null, };
 
 /**
  * Milliseconds since 1970-01-01 UTC.

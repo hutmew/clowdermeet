@@ -74,6 +74,7 @@ impl FakeServer {
             },
             mail,
             contact: self.contact.borrow().clone(),
+            texts: self.has_texts(),
         }
     }
 

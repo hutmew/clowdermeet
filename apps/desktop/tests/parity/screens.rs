@@ -216,8 +216,47 @@ pub const SCREENS: &[Screen] = &[
     Screen {
         name: "the recordings",
         web: &["ui/meeting/RecordingsPage.tsx", "ui/records/"],
-        app: &["ui/files.rs", "ui/player.rs", "ui/records.rs"],
-        ..NOTHING
+        app: &["ui/files.rs", "ui/files/", "ui/player.rs", "ui/records.rs"],
+        only_web: &[
+            // The question before the work on a transcript is stopped. It is made in `ui/transcript/questions.rs`,
+            // because the transcript asks it too.
+            "ここまでに作った分は消えます。",
+            "キャンセル",
+            "今の発言録はそのまま残ります。",
+            "作り直すのをやめる",
+            "作るのをやめる",
+            "発言録を作り直すのをやめますか？",
+            "発言録を作るのをやめますか？",
+        ],
+        only_app: &[
+            // On the web a transcript is a page of its own. Here it stands on this one, in place of the list.
+            "発言録を読み込んでいます…",
+            "録画一覧に戻る",
+        ],
+    },
+    Screen {
+        name: "a transcript",
+        web: &["ui/meeting/TranscriptPage.tsx", "ui/transcript/"],
+        app: &["ui/transcript.rs", "ui/transcript/"],
+        only_web: &[
+            // The function that names several files alike has it. There is one with everybody's voice.
+            "{}その{}",
+            // `words::transcript::refused` takes them from the words about registering.
+            "短い間に続いたため、今は受け付けていません。1分ほど待ってから、もう一度お試しください。",
+            "短い間に続いたため、今は受け付けていません。1時間ほど待ってから、もう一度お試しください。",
+            "短い間に続いたため、今は受け付けていません。明日、もう一度お試しください。",
+        ],
+        only_app: &[
+            // On the web both are parts of the list of recordings: the question before the work is stopped, and what
+            // stands in place of a player.
+            "ここまでに作った分は消えます。",
+            "今の発言録はそのまま残ります。",
+            "作り直すのをやめる",
+            "作るのをやめる",
+            "発言録を作り直すのをやめますか？",
+            "発言録を作るのをやめますか？",
+            "ファイルを開けませんでした。もう一度再生してください。",
+        ],
     },
     Screen {
         name: "the call: its controls",

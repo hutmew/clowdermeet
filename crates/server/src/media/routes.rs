@@ -20,7 +20,7 @@ use tower_http::services::ServeFile;
 
 use super::control::ControlError;
 use crate::http::{Credentials, Failure, Path, bearer, body, cookie, require};
-use crate::store::Member;
+use crate::store::{Member, Recorded, TextView};
 use crate::{App, Config};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -46,16 +46,24 @@ impl From<ControlError> for Failure {
 }
 
 /// The host or a co-host.
-async fn require_control(app: &App, who: &Credentials, room: &RoomId) -> Result<(), Failure> {
+pub async fn require_control(app: &App, who: &Credentials, room: &RoomId) -> Result<(), Failure> {
     let may = |role: Role, _| role.can_control_recording();
     require(app, who, room, may, "only for the host and co-hosts").await?;
     Ok(())
 }
 
-async fn require_recordings(app: &App, who: &Credentials, room: &RoomId) -> Result<(), Failure> {
+/// What whoever sees the recordings of the room may hear about their texts.
+pub async fn require_recordings(
+    app: &App,
+    who: &Credentials,
+    room: &RoomId,
+) -> Result<TextView, Failure> {
     let otherwise = "the host has not opened the recordings to guests";
-    require(app, who, room, Role::can_see_recordings, otherwise).await?;
-    Ok(())
+    let role = require(app, who, room, Role::can_see_recordings, otherwise).await?;
+    Ok(TextView {
+        today: app.services.today(),
+        controls: role.can_control_recording(),
+    })
 }
 
 async fn start_recording(
@@ -106,9 +114,12 @@ async fn list_recordings(
     Path(room_id): Path<String>,
 ) -> Result<Json<RecordingList>, Failure> {
     let room_id = RoomId(room_id);
-    require_recordings(&app, &who, &room_id).await?;
-    let recordings = app.store.recordings_of(&room_id).await?;
-    Ok(Json(RecordingList { recordings }))
+    let view = require_recordings(&app, &who, &room_id).await?;
+    let recordings = app.store.recordings_of(&room_id, view).await?;
+    Ok(Json(RecordingList {
+        recordings,
+        text_services: app.services.offered(),
+    }))
 }
 
 /// Leaves the session with the browser, for the requests that its players and downloads make on their own. A
@@ -128,6 +139,30 @@ fn file_cookie_name(room: &RoomId) -> String {
     format!("clowdermeet-files-{room}")
 }
 
+/// For whatever is saved from a recording: its room, once whoever asks may see it. Their session can come with the
+/// cookie for files.
+pub async fn require_file_of(
+    app: &App,
+    who: &mut Credentials,
+    headers: &HeaderMap,
+    recording: &RecordingId,
+    missing: &'static str,
+) -> Result<(Recorded, TextView), Failure> {
+    let missing = || Failure::new(ErrorCode::NotFound, missing);
+    // Nothing of its texts is told before it is known who asks.
+    let nobody = TextView {
+        today: app.services.today(),
+        controls: false,
+    };
+    let recording = app.store.recording(recording, nobody).await?;
+    let recording = recording.ok_or_else(missing)?;
+    let session = who.session.take();
+    let in_cookie = || cookie(headers, &file_cookie_name(&recording.room_id)).map(SessionToken);
+    who.session = session.or_else(in_cookie);
+    let view = require_recordings(app, who, &recording.room_id).await?;
+    Ok((recording, view))
+}
+
 /// Serves only names that are in the recording's own list, so no path comes from the request.
 async fn recording_file(
     State(app): State<Arc<App>>,
@@ -135,21 +170,18 @@ async fn recording_file(
     Path((id, name)): Path<(String, String)>,
     request: Request,
 ) -> Result<Response, Failure> {
-    let missing = || Failure::new(ErrorCode::NotFound, "no such file");
-    let recording = app.store.recording(&RecordingId(id)).await?;
-    let recording = recording.ok_or_else(missing)?;
-    let room = recording.room_id;
-    who.session = who
-        .session
-        .or_else(|| cookie(request.headers(), &file_cookie_name(&room)).map(SessionToken));
-    require_recordings(&app, &who, &room).await?;
-
-    let summary = recording.summary;
-    let file = summary
-        .files
-        .iter()
-        .find(|file| file.name == name)
-        .ok_or_else(missing)?;
+    const MISSING: &str = "no such file";
+    let id = RecordingId(id);
+    let found = require_file_of(&app, &mut who, request.headers(), &id, MISSING).await?;
+    let (
+        Recorded {
+            room_id: room,
+            summary,
+        },
+        _,
+    ) = found;
+    let file = summary.files.iter().find(|file| file.name == name);
+    let file = file.ok_or_else(|| Failure::new(ErrorCode::NotFound, MISSING))?;
     let path = app
         .config
         .recordings_dir

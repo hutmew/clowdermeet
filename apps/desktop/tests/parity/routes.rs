@@ -83,11 +83,11 @@ fn nothing_else_on_the_web_asks_the_server() {
 pub fn of_the_app() -> Routes {
     let functions = APP.split("\n    }\n");
     let reaching = functions.filter(|function| {
-        let is_part = ["fn request(", "fn url("]
+        let is_part = ["fn request(", "fn url(", "fn texts("]
             .iter()
             .any(|part| function.contains(part));
         !is_part
-            && ["self.request(", "self.url("]
+            && ["self.request(", "self.url(", "self.texts("]
                 .iter()
                 .any(|call| function.contains(call))
     });
@@ -133,7 +133,8 @@ fn web_call(function: &str) -> String {
     named(method.unwrap_or("GET"), &path)
 }
 
-/// `self.request(Method::POST, &["rooms", &room.0, "invite"])` is the same.
+/// `self.request(Method::POST, &["rooms", &room.0, "invite"])` is the same. `self.texts(Method::POST, of, &["summary"])`
+/// begins at the recording.
 fn app_call(function: &str) -> String {
     let method = ["POST", "PUT", "DELETE"].into_iter().find(|method| {
         let own = format!("self.http.{}(", method.to_lowercase());
@@ -145,13 +146,17 @@ fn app_call(function: &str) -> String {
         .find(|list| list.starts_with('"'))
         .expect(function);
     let parts = list.split(']').next().unwrap().split(',');
-    let path: String = parts
+    let rest: String = parts
         .map(|part| match part.trim().strip_prefix('"') {
             Some(word) => format!("/{}", word.trim_end_matches('"')),
             None => "/{}".to_owned(),
         })
         .collect();
-    named(method.unwrap_or("GET"), &path)
+    let of_a_recording = match function.contains("self.texts(") {
+        true => "/rooms/{}/recordings/{}",
+        false => "",
+    };
+    named(method.unwrap_or("GET"), &format!("{of_a_recording}{rest}"))
 }
 
 /// Finds it in the table, whatever is filled in. So nothing that was read wrongly goes on from here.

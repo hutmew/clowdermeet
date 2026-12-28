@@ -96,6 +96,11 @@ pub enum Tone {
 
 /// A message that stays where it is. Whoever places it says how urgent it is with a role.
 pub fn notice(text: impl Into<SharedString>, tone: Tone) -> Div {
+    notice_with(text.into(), tone)
+}
+
+/// The same with something to press below its words, for instance.
+pub fn notice_with(content: impl IntoElement, tone: Tone) -> Div {
     let (face, ink) = match tone {
         Tone::Calm => (theme::SOFT, theme::ACCENT),
         Tone::Problem => (theme::RED_BG, theme::RED),
@@ -111,7 +116,7 @@ pub fn notice(text: impl Into<SharedString>, tone: Tone) -> Div {
         .typed(theme::NOTICE)
         .text_color(ink)
         .child(Icon::Info.view(icon::SMALL, ink).mt(px(1.)))
-        .child(div().min_w_0().child(text.into()))
+        .child(div().min_w_0().child(content))
 }
 
 /// A line between groups of things that stand next to each other.

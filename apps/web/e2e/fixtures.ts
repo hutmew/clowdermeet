@@ -1,5 +1,12 @@
 import { test as base, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
-import type { CreateRoomRequest, GuestEntry, Meeting, RecordingAccess } from "../src/generated/protocol";
+import type {
+  CreateRoomRequest,
+  GuestEntry,
+  Meeting,
+  RecordingAccess,
+  RecordingId,
+  RecordingList,
+} from "../src/generated/protocol";
 import { MockServer } from "./mock-server";
 import { WEB_ORIGIN } from "./ports";
 
@@ -148,6 +155,15 @@ export async function answerRequest(page: Page, name: string, answer: "許可" |
 export async function setGuestEntry(page: Page, roomId: string, guest_entry: GuestEntry) {
   const answer = await page.request.put(`/api/rooms/${roomId}/guest-entry`, { data: { guest_entry } });
   expect(answer.status()).toBe(200);
+}
+
+/** A recording of this meeting that is over, without a call for it. The host of the meeting is logged in on this page. */
+export async function recordOnce(host: Page, roomId: string): Promise<RecordingId> {
+  const recording = `/api/rooms/${roomId}/recording`;
+  expect((await host.request.put(recording, { data: { mode: "audio" } })).status()).toBe(200);
+  expect((await host.request.delete(recording)).status()).toBe(200);
+  const { recordings } = (await (await host.request.get(`${recording}s`)).json()) as RecordingList;
+  return recordings.at(-1)!.id;
 }
 
 /** What the page takes for the time from now on, and after every reload. */

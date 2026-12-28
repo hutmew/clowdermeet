@@ -12,8 +12,11 @@ export const phraseMs = 2000;
 
 export type Syllable = { from: number; to: number; gain: number };
 
-/** What was said, and when pictures were made. On a busy Mac both can be later than planned. */
-export type Signal = { said: Syllable[]; drawn: number[] };
+/**
+ * What was said, and when pictures were made. On a busy Mac both can be later than planned. `cut` is what was heard of
+ * the syllables in which a silence began or ended, which are not in `said`.
+ */
+export type Signal = { said: Syllable[]; cut: Syllable[]; drawn: number[] };
 
 /** The lowest note of the chord under the music. */
 export const chordHertz = 220;
@@ -43,11 +46,12 @@ export function phrase(hertz: number, number: number): Syllable[] {
 
 /** Replaces the devices of a page before the app starts. Every picture carries the time it was made. */
 export function pretendDevices(look: Look) {
-  const signal: Signal = { said: [], drawn: [] };
+  const signal: Signal = { said: [], cut: [], drawn: [] };
   setInterval(() => {
-    if (signal.said.length + signal.drawn.length === 0) return;
+    if (signal.said.length + signal.cut.length + signal.drawn.length === 0) return;
     void (window as unknown as { tell(signal: Signal): Promise<void> }).tell({
       said: signal.said.splice(0),
+      cut: signal.cut.splice(0),
       drawn: signal.drawn.splice(0),
     });
   }, 100);
@@ -74,10 +78,12 @@ export function pretendDevices(look: Look) {
       note.start();
     }
     let silent = false;
-    let silentUntil = 0;
+    /** When the last silence began and ended, or the one that is now began, in the time of `audio`. */
+    let [silentFrom, silentUntil] = [0, 0];
     const perform = (act: Act) => {
       chord.gain.value = act === "music" ? 0.05 : 0;
       if (silent) silentUntil = audio.currentTime;
+      else if (act === "silence") silentFrom = audio.currentTime;
       silent = act === "silence";
       if (silent) tone.disconnect();
       else tone.connect(gate);
@@ -92,7 +98,16 @@ export function pretendDevices(look: Look) {
       const zero = now - audio.currentTime * 1000;
       while (planned[0] && planned[0].to < audio.currentTime) {
         const { from, to, gain } = planned.shift()!;
-        if (!silent && from >= silentUntil) signal.said.push({ from: zero + from * 1000, to: zero + to * 1000, gain });
+        const heard = (list: Syllable[], from: number, to: number) => {
+          if (to > from) list.push({ from: zero + from * 1000, to: zero + to * 1000, gain });
+        };
+        if (!silent && from >= silentUntil) {
+          heard(signal.said, from, to);
+          continue;
+        }
+        // Silence does not wait for the end of a syllable, and does not end at the beginning of one.
+        if (from < silentFrom) heard(signal.cut, from, Math.min(to, silentFrom));
+        if (!silent) heard(signal.cut, Math.max(from, silentUntil), to);
       }
       next = Math.max(next, Math.floor(now / 2000));
       for (; next * 2000 < now + 1000; next++) {

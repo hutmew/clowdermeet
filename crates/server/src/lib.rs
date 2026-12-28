@@ -1,12 +1,15 @@
 //! The HTTP API of the contract and the pages. `main.rs` wires it to LiveKit and the recorder, tests to
 //! fakes.
 //!
-//! There are two parts. `media` and `store/recordings.rs` have everything about recordings. The rest has
-//! accounts, rooms, people and what is needed to run the server. They meet in few places:
+//! There are three parts. `media` and `store/recordings.rs` have everything about recordings, and `transcripts` what was
+//! said in them as text. The rest has accounts, rooms, people and what is needed to run the server. They meet in few
+//! places:
 //! - `media::Control` tells the other part the state of a recording, and brings the media room up to date
 //!   before somebody comes in and after a setting was changed (`announce`).
 //! - `http::require` tells `media` what somebody may do, and `store::Store` what the host has set.
 //! - `http` has what the routes of all parts need.
+//! - `transcripts::Services` is what people are told about before anything of theirs leaves this server: in a link, in
+//!   the media room, and in the list of recordings.
 //!
 //! `registering`, `mail` and `limits` are how people make an account and prove an address on their own: the routes, the
 //! mails with the codes, and how often somebody may have one.
@@ -20,12 +23,14 @@ mod api;
 mod entry;
 mod http;
 pub mod limits;
+pub mod logging;
 pub mod mail;
 pub mod media;
 mod passwords;
 mod registering;
 mod roles;
 mod store;
+pub mod transcripts;
 mod web;
 
 use std::collections::HashMap;
@@ -51,6 +56,7 @@ use mail::texts::Texts;
 use mail::{MailSettings, Mailer, Post};
 use media::backends::{AudioRecorder, MediaServer, VideoRecorder};
 use passwords::Passwords;
+use transcripts::{Services, TextSettings, Worker};
 
 const CLEAN_UP_EVERY: Duration = Duration::from_secs(3600);
 
@@ -78,11 +84,16 @@ pub async fn serve(
         let _ = closed.await;
     });
     let serving = tokio::spawn(serving.into_future());
-    let cleaning = tokio::spawn(clean_up(app.store.clone()));
+    let cleaning = tokio::spawn(clean_up(app.clone()));
+    let forgetting = tokio::spawn(forget_leftovers(app.clone()));
     let keeping_roles = tokio::spawn(roles::keep_roles(app.clone()));
+    let making_texts = tokio::spawn(app.worker.clone().run());
     shutdown.await;
     cleaning.abort();
+    forgetting.abort();
     keeping_roles.abort();
+    // Nobody waits for a service. The next start goes on with what is open.
+    making_texts.abort();
     drop(close);
     app.control.stop_all().await;
     let _ = tokio::time::timeout(LAST_ANSWERS, serving).await;
@@ -90,13 +101,22 @@ pub async fn serve(
 }
 
 /// At the start, and then from time to time.
-async fn clean_up(store: Store) {
+async fn clean_up(app: Arc<App>) {
     let mut due = tokio::time::interval(CLEAN_UP_EVERY);
     loop {
         due.tick().await;
-        if let Err(error) = store.remove_expired().await {
+        if let Err(error) = app.store.remove_expired().await {
             warn!(%error, "cannot remove what has expired");
         }
+    }
+}
+
+/// As often, but not together with it: a speech service that does not answer must not keep anything from being removed.
+async fn forget_leftovers(app: Arc<App>) {
+    let mut due = tokio::time::interval(CLEAN_UP_EVERY);
+    loop {
+        due.tick().await;
+        app.worker.forget_leftovers().await;
     }
 }
 
@@ -161,6 +181,8 @@ pub struct Config {
     pub session_ttl: Duration,
     /// None: this server sends no mail.
     pub mail: Option<MailSettings>,
+    /// None: this server makes no transcripts.
+    pub texts: Option<TextSettings>,
     pub trusted_proxies: TrustedProxies,
     /// One line for people who need help. Everybody who opens the server can read it.
     pub contact: Option<String>,
@@ -182,6 +204,8 @@ pub struct App {
     /// None on a server without mail.
     post: Option<Post>,
     pub texts: Texts,
+    services: Services,
+    worker: Arc<Worker>,
     limits: Limits,
     app_codes: accounts::AppCodes,
     /// Told whenever somebody's role may be another one, or their right to be in a call may have ended.
@@ -191,7 +215,8 @@ pub struct App {
 }
 
 impl App {
-    /// `mailer` is what `Config::mail` describes, and there if that is.
+    /// `mailer` is what `Config::mail` describes, and there if that is. The same holds for `services` and
+    /// `Config::texts`.
     pub fn new(
         config: Config,
         store: Store,
@@ -199,10 +224,14 @@ impl App {
         audio: Arc<dyn AudioRecorder>,
         video: Arc<dyn VideoRecorder>,
         mailer: Option<Arc<dyn Mailer>>,
+        services: Services,
     ) -> Arc<Self> {
-        let control = Control::new(&config, media.clone(), audio, video, store.clone());
+        let recorders = (audio, video);
+        let control = Control::new(&config, media.clone(), recorders, store.clone(), &services);
         Arc::new(Self {
             control,
+            worker: Worker::new(&config, store.clone(), services.clone()),
+            services,
             passwords: Passwords::new(config.timing.password_patience),
             limits: Limits::new(mailer.is_some()),
             post: mailer.map(|mailer| Post::new(mailer, config.timing.mail)),

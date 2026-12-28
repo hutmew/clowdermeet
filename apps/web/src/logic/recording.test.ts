@@ -24,7 +24,7 @@ const failed = (reason: FailureReason, mayList = true) => recordingProblem({ sta
 describe("room metadata", () => {
   test("never set means idle", () => expect(parseRecordingMetadata("")).toEqual({ status: "idle" }));
   test("reads the server's JSON", () => {
-    const metadata: RoomMetadata = { recording: audio, recording_access: "hosts", guest_entry: "ask" };
+    const metadata: RoomMetadata = { recording: audio, recording_access: "hosts", guest_entry: "ask", text_services: null };
     expect(parseRecordingMetadata(JSON.stringify(metadata))).toEqual(audio);
   });
   test.each([
@@ -48,7 +48,7 @@ test("a recording that begins or ends counts as one, and one that failed does no
 
 describe("who sees the recordings", () => {
   test("the room's word counts over what was said on joining", () => {
-    const metadata: RoomMetadata = { recording: audio, recording_access: "everyone", guest_entry: "ask" };
+    const metadata: RoomMetadata = { recording: audio, recording_access: "everyone", guest_entry: "ask", text_services: null };
     expect(recordingAccess(JSON.stringify(metadata), "hosts")).toBe("everyone");
     expect(recordingAccess(JSON.stringify({ ...metadata, recording_access: "hosts" }), "everyone")).toBe("hosts");
   });
@@ -73,7 +73,7 @@ describe("guest entry", () => {
   const all: GuestEntry[] = ["open", "ask", "closed"];
   test("the room's word counts over what was said on joining", () => {
     for (const said of all) {
-      const metadata: RoomMetadata = { recording: audio, recording_access: "hosts", guest_entry: said };
+      const metadata: RoomMetadata = { recording: audio, recording_access: "hosts", guest_entry: said, text_services: null };
       for (const atJoin of all) expect(guestEntry(JSON.stringify(metadata), atJoin)).toBe(said);
     }
   });

@@ -5,7 +5,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use clowdermeet_protocol::*;
-use clowdermeet_server::{Device, OpenError, Store};
+use clowdermeet_server::{Config, Device, OpenError, Store};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
 use sqlx::PgPool;
@@ -16,7 +16,7 @@ use tokio::process::Command;
 mod support;
 use support::database::new_database;
 use support::fakes::*;
-use support::program::program_in;
+use support::program::{program_in, starts_and_says};
 
 static MIGRATIONS: Migrator = sqlx::migrate!();
 
@@ -26,6 +26,8 @@ const BEFORE_ACCOUNTS: i64 = 20261223110000;
 const BEFORE_DEVICES: i64 = 20261227090000;
 /// The last one in which an administrator made all accounts, and people were invited by their account.
 const BEFORE_REGISTERING: i64 = 20261227171300;
+/// The last one without transcripts.
+const BEFORE_TRANSCRIPTS: i64 = 20261228090000;
 
 /// A database as the server had it then: a room with a recording, one with two of them, and an empty one.
 async fn old_database() -> (String, PgPool) {
@@ -54,7 +56,10 @@ async fn text(pool: &PgPool, query: &'static str) -> String {
     sqlx::query_scalar(query).fetch_one(pool).await.unwrap()
 }
 
-const RECORDINGS: &str = "select string_agg(r::text, '|' order by id) from recordings r";
+/// All that a recording had before there were transcripts.
+const RECORDINGS: &str =
+    "select string_agg((to_jsonb(r) - 'told_speech' - 'told_summary' - 'next_line')::text, '|' order by id)
+    from recordings r";
 
 async fn admin_link(database: &str, address: &str) -> Output {
     command(database, &["admin-link", address]).await
@@ -288,6 +293,71 @@ async fn accounts_and_invitations_from_before_go_on() {
         || (select string_agg(i::text, ' ' order by id) from invited i)
         || (select string_agg(s::text, ' ') from server_settings s)
         || (select string_agg(xmin::text, ' ' order by id) from accounts)";
+    let before = text(&pool, everything).await;
+    Store::open(&url).await.unwrap();
+    assert_eq!(text(&pool, everything).await, before);
+}
+
+/// Nobody was told that what they say could go to a service, so nobody counts as told.
+#[tokio::test]
+async fn recordings_from_before_there_were_transcripts_stay_as_they_are() {
+    let url = new_database().await;
+    let pool = PgPool::connect(&url).await.unwrap();
+    MIGRATIONS.run_to(BEFORE_TRANSCRIPTS, &pool).await.unwrap();
+    let old = "
+        insert into accounts (id, email, display_name, password_hash)
+            values ('a', 'sanka.a@example.com', '参加者A', 'of no password');
+        insert into logins (token_hash, id, account_id, kind, label, expires_at)
+            values (sha256('login a'), 'l', 'a', 'app', 'test', now() + interval '1 day');
+        insert into rooms (id, owner_id, title, invite, guest_entry, recording_access)
+            values ('r', 'a', '1回目', 'invite', 'ask', 'everyone');
+        insert into participants (id, room_id, display_name, login)
+            values ('p1', 'r', '参加者A', sha256('login a'));
+        insert into sessions (token_hash, participant_id, expires_at)
+            values (sha256('session'), 'p1', now() + interval '1 day');
+        insert into recordings (id, room_id, started_at, ended_at, interrupted, video, files) values
+            ('r1', 'r', 1000, 8000, false, 'none', '[{
+                \"name\": \"participant-1.wav\", \"size_bytes\": 7, \"kind\": {
+                    \"type\": \"participant_audio\", \"participant_id\": \"p1\", \"display_name\": \"参加者A\"
+                }
+            }]'),
+            ('r2', 'r', 9000, null, false, 'none', '[]')";
+    sqlx::raw_sql(old).execute(&pool).await.unwrap();
+    let everything = "select string_agg(t.one, '|') from (
+        select to_jsonb(a)::text from accounts a
+        union all select (to_jsonb(r) - 'terms')::text from rooms r
+        union all select (to_jsonb(p) - 'names_services')::text from participants p
+        union all select to_jsonb(s)::text from sessions s
+        union all select (to_jsonb(r) - 'told_speech' - 'told_summary' - 'next_line')::text from recordings r) t (one)";
+    let before = text(&pool, everything).await;
+    let with_texts = |config: &mut Config| config.texts = Some(text_settings("elevenlabs", true));
+    MIGRATIONS.run(&pool).await.unwrap();
+    assert_eq!(text(&pool, everything).await, before);
+    let new = "select concat_ws(' ',
+        (select bool_or(names_services) from participants), (select string_agg(terms::text, '') from rooms),
+        (select count(*) from recordings where told_speech is null and told_summary is null),
+        (select count(*) from transcripts))";
+    assert_eq!(text(&pool, new).await, "f [] 2 0");
+
+    let server = start(with_texts, url.clone()).await;
+    let login = Caller::login("login a");
+    let list = "/api/rooms/r/recordings";
+    let list: RecordingList = server.ask(Method::GET, list, login, None).await;
+    assert_eq!(&*list.recordings[0].id.0, "r1");
+    assert_eq!(list.recordings[0].texts, RecordingTexts::default());
+    // Whoever was in the call then can come back, and nobody has told them.
+    let session = Caller {
+        session: Some(SessionToken("session".into())),
+        ..Caller::login("login a")
+    };
+    let rejoin = "/api/rooms/r/rejoin";
+    let _: JoinResponse = server.ask(Method::POST, rejoin, session, None).await;
+    assert_eq!(text(&pool, new).await, "f [] 2 0");
+
+    // The second start finds nothing to do.
+    let everything = "select (select string_agg(r::text, '|' order by id) from recordings r)
+        || (select string_agg(xmin::text, ' ' order by id) from recordings)
+        || (select string_agg(xmin::text, ' ') from rooms)";
     let before = text(&pool, everything).await;
     Store::open(&url).await.unwrap();
     assert_eq!(text(&pool, everything).await, before);
@@ -533,7 +603,7 @@ async fn an_account_that_the_command_names_becomes_an_administrator() {
 #[tokio::test]
 async fn the_help_says_who_becomes_an_administrator() {
     let nowhere = tempfile::tempdir().unwrap();
-    for arguments in [&["--help"][..], &["admin-link"][..]] {
+    for arguments in [&["--help"][..], &["admin-link"], &["speech-tests"]] {
         let output = program_in(nowhere.path())
             .args(arguments)
             .env_clear()
@@ -551,6 +621,9 @@ async fn the_help_says_who_becomes_an_administrator() {
             "It makes no account and nobody an administrator.",
             "set-address PRESENT NEW\n",
             "mail-test ADDRESS\n",
+            "speech-test [--settings FILE] [--terms FILE] [--no-language] WAV\n",
+            "summary-test [--settings FILE] [TEXT]\n",
+            "This costs money at the service.",
         ] {
             assert!(said.contains(part), "{said}");
         }
@@ -647,6 +720,103 @@ async fn the_program_does_not_start_with_a_setting_for_mail_that_cannot_work() {
     let variables = [("WEB_ORIGIN", "http://localhost"), ("CONTACT", &long)];
     let said = why_it_ends(program(folder.path(), &database, &variables)).await;
     assert!(said.contains("CONTACT has to be one line"), "{said}");
+}
+
+/// Otherwise nobody would notice before the first transcript fails. The value could be a key in the wrong line.
+#[tokio::test]
+async fn the_program_does_not_start_with_a_setting_for_transcripts_that_cannot_work() {
+    let folder = tempfile::tempdir().unwrap();
+    let database = new_database().await;
+    let works = [
+        ("WEB_ORIGIN", "http://localhost"),
+        ("SPEECH_SERVICE", "elevenlabs"),
+        ("SPEECH_KEY", "letmein-one"),
+        ("SPEECH_URL", "http://127.0.0.1:1"),
+        ("SUMMARY_KEY", "letmein-two"),
+        ("SUMMARY_URL", "http://127.0.0.1:1"),
+    ];
+    for (variable, value) in [
+        ("SPEECH_SERVICE", "letmein"),
+        ("SPEECH_KEY", ""),
+        ("SPEECH_KEY", "letmein letmein"),
+        ("SPEECH_URL", "http://letmein.example.com"),
+        ("SPEECH_HOURS_PER_DAY", "letmein"),
+        ("SUMMARY_KEY", "letmein letmein"),
+        ("SUMMARY_MODEL", "letmein letmein"),
+        ("SUMMARY_URL", "http://letmein.example.com"),
+        ("SUMMARY_TOKENS_PER_DAY", "999999"),
+    ] {
+        let variables = [&works[..], &[(variable, value)]].concat();
+        let said = why_it_ends(program(folder.path(), &database, &variables)).await;
+        assert!(
+            said.contains(&format!("{variable} ")) && !said.contains("letmein"),
+            "{variable}={value}: {said}"
+        );
+    }
+    // Nothing was locked or opened before.
+    assert!(!folder.path().join("recordings").exists());
+}
+
+#[tokio::test]
+async fn the_program_says_whether_it_makes_transcripts() {
+    let nothing = "this server makes no transcripts, because SPEECH_SERVICE is not set";
+    // Empty as in .env, and turned off with the rest still there.
+    let left = [
+        ("SPEECH_SERVICE", ""),
+        ("SPEECH_KEY", "letmein"),
+        ("SPEECH_URL", "nowhere"),
+    ];
+    let speech = [
+        ("SPEECH_SERVICE", "azure"),
+        ("SPEECH_KEY", "letmein"),
+        ("SPEECH_URL", "http://127.0.0.1:1"),
+    ];
+    let summary = [
+        ("SUMMARY_KEY", "letmein"),
+        ("SUMMARY_MODEL", "claude-sonnet-5-6"),
+        ("SUMMARY_URL", "http://127.0.0.1:1"),
+    ];
+    let summary = [&speech[..], &summary].concat();
+    tokio::join!(
+        starts_and_says(&[], nothing),
+        starts_and_says(&left, nothing),
+        starts_and_says(&left, "SPEECH_KEY is set, but SPEECH_SERVICE is not"),
+        starts_and_says(
+            &speech,
+            "transcripts by azure, up to 20 hours of audio a day; no summaries, because SUMMARY_KEY is not set",
+        ),
+        starts_and_says(
+            &summary,
+            "transcripts by azure, up to 20 hours of audio a day; summaries by claude-sonnet-5-6, up to 2500000 tokens",
+        ),
+    );
+}
+
+/// Whoever writes something wrong pays for nothing.
+#[tokio::test]
+async fn a_trial_of_a_service_needs_what_it_is_to_send() {
+    let nowhere = tempfile::tempdir().unwrap();
+    for (arguments, expected) in [
+        (&["speech-test"][..], "speech-test needs a WAV file"),
+        (
+            &["speech-test", "--loud", "one.wav"],
+            "there is no option --loud here",
+        ),
+        (
+            &["speech-test", "one.wav", "two.wav"],
+            "speech-test takes one file",
+        ),
+        (
+            &["summary-test", "one.txt", "two.txt"],
+            "summary-test takes one file",
+        ),
+        (&["summary-test", "--settings"], "--settings needs a file"),
+    ] {
+        let mut program = program_in(nowhere.path());
+        program.args(arguments).env_clear();
+        let said = why_it_ends(program).await;
+        assert!(said.contains(expected), "{said}");
+    }
 }
 
 #[tokio::test]

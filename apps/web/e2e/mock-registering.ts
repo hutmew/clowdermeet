@@ -108,7 +108,8 @@ export class Registering {
     return code;
   }
 
-  options(): LoginOptions {
+  /** Whether there are transcripts is not known here. */
+  options(): Omit<LoginOptions, "texts"> {
     const isFree = this.mail && (this.who === "domains" || this.who === "anybody");
     const registering = this.who === "nobody" ? "closed" : isFree ? "free" : "link";
     return { registering, mail: this.mail, contact: this.contact };

@@ -2,6 +2,7 @@
 
 mod files;
 mod logins;
+mod texts;
 
 use std::net::IpAddr;
 use std::ops::Range;
@@ -11,18 +12,19 @@ use std::time::{Duration, SystemTime};
 use clowdermeet_protocol::{
     Account, AccountId, AccountList, ApiError, AppChangePasswordRequest,
     AppFinishPasswordResetRequest, AppFinishRegistrationRequest, AppLoginCode, AppLoginResponse,
-    AppLoginTokenRequest, AppLoginVerifier, AppPasswordLoginRequest, CodeRequest,
-    CreateRoomRequest, DeviceMark, EntryAnswer, EntryDecision, EntryRequest, EntryRequestCreated,
-    EntryRequestForm, EntryRequestList, EntryRequestProof, ErrorCode, FinishNewEmailRequest,
-    GuestEntry, GuestEntrySetting, InviteInfo, InviteToken, InvitedAddress, InvitedId,
-    InvitedSetting, JoinRequest, JoinResponse, KnownPerson, LOGIN_HEADER, LoginEntry, LoginId,
-    LoginList, LoginOptions, LoginToken, MailCode, ManagedAccount, Meeting, MeetingList,
-    NewEmailRequest, NewRegistrationLink, Password, PasswordResetRequest, PeopleList, ProofRequest,
-    ProofStarted, ProofToken, RecordingAccess, RecordingAccessSetting, RecordingList,
-    RecordingMode, RecordingState, RegisteringChange, RegisteringSettings, RegistrationLinkCreated,
-    RegistrationLinkEntry, RegistrationLinkId, RegistrationLinkList, RegistrationLinkToken,
-    RegistrationRequest, RemovalRequest, RequestToken, RoomId, SessionToken, StartRecordingRequest,
-    UnixMillis, UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
+    AppLoginTokenRequest, AppLoginVerifier, AppPasswordLoginRequest, CodeRequest, Corrected,
+    CorrectionRequest, CreateRoomRequest, DeviceMark, EntryAnswer, EntryDecision, EntryRequest,
+    EntryRequestCreated, EntryRequestForm, EntryRequestList, EntryRequestProof, ErrorCode,
+    FinishNewEmailRequest, GuestEntry, GuestEntrySetting, InviteInfo, InviteToken, InvitedAddress,
+    InvitedId, InvitedSetting, JoinRequest, JoinResponse, KnownPerson, LOGIN_HEADER, LoginEntry,
+    LoginId, LoginList, LoginOptions, LoginToken, MailCode, MakeTranscriptRequest, ManagedAccount,
+    Meeting, MeetingList, NewEmailRequest, NewRegistrationLink, Password, PasswordResetRequest,
+    PeopleList, ProofRequest, ProofStarted, ProofToken, RecordingAccess, RecordingAccessSetting,
+    RecordingList, RecordingMode, RecordingState, RecordingTexts, RegisteringChange,
+    RegisteringSettings, RegistrationLinkCreated, RegistrationLinkEntry, RegistrationLinkId,
+    RegistrationLinkList, RegistrationLinkToken, RegistrationRequest, RejoinRequest,
+    RemovalRequest, RequestToken, RoomId, SessionToken, StartRecordingRequest, TextOrder,
+    Transcript, UnixMillis, UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
 };
 use reqwest::header::{DATE, HeaderMap, RANGE};
 use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response, Url, redirect};
@@ -35,9 +37,13 @@ use crate::call::CallError;
 pub use files::{FileOf, FileStream, Piece, RecordingsOf};
 use logins::{Asker, Held, Logins, Refused};
 pub use logins::{By, EndedLogin, NewLogin};
+pub use texts::{TextFile, TextsOf};
 
 /// The server holds its answer to a stop while the files are written, for up to two minutes.
 const RECORDING_PATIENCE: Duration = Duration::from_secs(150);
+
+/// This app says to whom audio and words may go, before joining and in the call. The server writes that down.
+const NAMES_SERVICES: bool = true;
 
 /// Why something the person asked for did not happen. The text is shown to them.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -567,6 +573,86 @@ impl Api {
         FileStream::read(answer, &part)
     }
 
+    /// What was said in a recording, and its summary. It answers too if nobody has had them made yet.
+    pub async fn transcript(&self, of: &TextsOf) -> Result<Transcript, Failure> {
+        self.answer(self.texts(Method::GET, of, &["transcript"]))
+            .await
+    }
+
+    /// Has one made. What comes back is how it stands with the recording then.
+    pub async fn make_transcript(
+        &self,
+        of: &TextsOf,
+        order: &MakeTranscriptRequest,
+    ) -> Result<RecordingTexts, Failure> {
+        let request = self.texts(Method::POST, of, &["transcript"]);
+        self.answer(request.json(order)).await
+    }
+
+    /// Goes on with one that has failed, or tries again what is missing in one that is there.
+    pub async fn retry_transcript(
+        &self,
+        of: &TextsOf,
+        order: &TextOrder,
+    ) -> Result<RecordingTexts, Failure> {
+        let request = self.texts(Method::POST, of, &["transcript", "retry"]);
+        self.answer(request.json(order)).await
+    }
+
+    /// Ends what is being made, and throws away what has failed.
+    pub async fn stop_transcript(&self, of: &TextsOf) -> Result<(), Failure> {
+        self.done(self.texts(Method::DELETE, of, &["transcript", "making"]))
+            .await
+    }
+
+    /// With its summary, and with whatever is being made.
+    pub async fn delete_transcript(&self, of: &TextsOf) -> Result<(), Failure> {
+        self.done(self.texts(Method::DELETE, of, &["transcript"]))
+            .await
+    }
+
+    pub async fn correct_lines(
+        &self,
+        of: &TextsOf,
+        corrections: &CorrectionRequest,
+    ) -> Result<Corrected, Failure> {
+        let request = self.texts(Method::PUT, of, &["transcript", "lines"]);
+        self.answer(request.json(corrections)).await
+    }
+
+    pub async fn make_summary(
+        &self,
+        of: &TextsOf,
+        order: &TextOrder,
+    ) -> Result<RecordingTexts, Failure> {
+        let request = self.texts(Method::POST, of, &["summary"]);
+        self.answer(request.json(order)).await
+    }
+
+    /// Ends the one that is being made, or throws away that it has failed.
+    pub async fn stop_summary(&self, of: &TextsOf) -> Result<(), Failure> {
+        self.done(self.texts(Method::DELETE, of, &["summary", "making"]))
+            .await
+    }
+
+    pub async fn delete_summary(&self, of: &TextsOf) -> Result<(), Failure> {
+        self.done(self.texts(Method::DELETE, of, &["summary"]))
+            .await
+    }
+
+    /// Both as one text, to be saved. `utc_offset` is how many minutes the clock of whoever saves it is ahead of UTC.
+    pub async fn transcript_file(
+        &self,
+        of: &TextsOf,
+        utc_offset: i32,
+    ) -> Result<TextFile, Failure> {
+        let mut url = self.url(&["recordings", &of.recording.0, "transcript.txt"]);
+        url.query_pairs_mut()
+            .append_pair("utc_offset", &utc_offset.to_string());
+        let request = with_session(self.http.get(url), of.session.as_ref());
+        TextFile::read(self.send(request).await?).await
+    }
+
     /// Where the pages for the browser are.
     pub async fn web_address(&self) -> Result<Url, Failure> {
         let request = self.request(Method::GET, &["web-address"]);
@@ -736,6 +822,7 @@ impl Api {
         self.admission(joining.json(&JoinRequest {
             display_name,
             request,
+            names_services: NAMES_SERVICES,
         }))
         .await
     }
@@ -747,6 +834,9 @@ impl Api {
         session: &SessionToken,
     ) -> Result<(JoinResponse, ServerClock), Failure> {
         let request = self.request(Method::POST, &["rooms", &room.0, "rejoin"]);
+        let request = request.json(&RejoinRequest {
+            names_services: NAMES_SERVICES,
+        });
         self.admission(request.bearer_auth(&session.0)).await
     }
 
@@ -778,6 +868,13 @@ impl Api {
 
     fn request(&self, method: Method, parts: &[&str]) -> RequestBuilder {
         self.http.request(method, self.url(parts))
+    }
+
+    /// For the texts of one recording.
+    fn texts(&self, method: Method, of: &TextsOf, parts: &[&str]) -> RequestBuilder {
+        let recording = ["rooms", &of.room.0, "recordings", &of.recording.0];
+        let request = self.request(method, &[&recording, parts].concat());
+        with_session(request, of.session.as_ref())
     }
 
     fn asker(&self) -> Asker {

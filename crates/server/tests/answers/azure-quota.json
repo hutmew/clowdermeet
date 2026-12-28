@@ -1,0 +1,5 @@
+{
+  "code": "TooManyRequests",
+  "message": "Too many requests.",
+  "innerError": { "code": "QuotaViolation", "message": "Quota violation." }
+}

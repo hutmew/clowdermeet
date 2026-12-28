@@ -16,7 +16,7 @@ use super::backdrop::Behind;
 use super::button::{Button, Skin};
 use super::choice::helper;
 use super::dates::date_and_time;
-use super::dialog::{Opened, Question};
+use super::dialog::{LEAVE, Opened, Question, asks};
 use super::icon::{self, Icon};
 use super::page::{Page, column, hint, problem};
 use super::parts::tag;
@@ -486,14 +486,14 @@ impl OwnSettings {
             id: "end-others-question",
             title: words::END_OTHERS.into(),
             confirm: (words::END, "end-others-confirm"),
-            cancel: "end-others-cancel",
+            cancel: (LEAVE, "end-others-cancel"),
             busy: question.busy,
             problem: question.problem.clone(),
             password: None,
             opened: &question.opened,
         };
         let shown = shown.render(
-            words::END_OTHERS_TEXT,
+            asks(words::END_OTHERS_TEXT),
             move |window, cx| confirming.update(cx, |this, cx| this.end_others(window, cx)),
             move |window, cx| closing.update(cx, |this, cx| this.close_question(window, cx)),
             window,

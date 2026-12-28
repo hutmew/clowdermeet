@@ -6,11 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
+use clowdermeet_server::logging::{hide_messages_of_panics, subscriber};
 use clowdermeet_server::mail::smtp::Smtp;
 use clowdermeet_server::mail::{self, MailSettings, Mailer, mail_test};
 use clowdermeet_server::media::backends::Recorder;
 use clowdermeet_server::media::egress::Egress;
 use clowdermeet_server::media::livekit::LiveKit;
+use clowdermeet_server::transcripts::commands::{SpeechTest, SummaryTest};
+use clowdermeet_server::transcripts::{Services, TextSettings};
 use clowdermeet_server::{
     App, Config, Store, Timing, admin_link, password_link, serve, set_address, trusted_proxies,
     web_origin,
@@ -18,6 +21,7 @@ use clowdermeet_server::{
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// What NIST recommends at most for a password alone. SP 800-63B-4, reauthentication at AAL1.
 const LOGIN_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -47,7 +51,21 @@ set-address PRESENT NEW
     once. For somebody who has lost the mailbox, or whose address somebody else has changed.
 
 mail-test ADDRESS
-    Sends one mail with the settings MAIL_... and prints what the mail server has said.";
+    Sends one mail with the settings MAIL_... and prints what the mail server has said.
+
+speech-test [--settings FILE] [--terms FILE] [--no-language] WAV
+    Sends up to the first 10 minutes of speech in this file to the speech service that SPEECH_... has, as for a
+    transcript, and prints the lines, how much was sent and how long it took. The file is one person's from a
+    recording, such as recordings/ID/participant-1.wav. With --terms the names and special words in this file go
+    along, one on each line. Without it none do, though they would for a transcript. With --no-language the request
+    does not say that Japanese is spoken, which is for SPEECH_SERVICE=azure alone. This costs money at the service.
+
+summary-test [--settings FILE] [TEXT]
+    Has the model that SUMMARY_... has make a summary of a short talk that is built in, or of a transcript that was
+    saved as a file, and prints it with the number of tokens. This costs money at the service.
+
+    To compare two services, write SPEECH_... and SUMMARY_... of the second one into a file of its own, such as
+    .env.azure, and name it with --settings. It counts in place of what stands in .env then.";
 
 fn var(name: &str) -> anyhow::Result<String> {
     env::var(name).with_context(|| format!("{name} is not set, run scripts/setup-env.sh"))
@@ -60,16 +78,15 @@ fn optional(name: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    hide_messages_of_panics();
     // What the environment has already wins, so .env is not needed if everything is there.
     let dotenv = match dotenvy::dotenv() {
         Ok(path) => Some(path),
         Err(error) if error.not_found() => None,
         Err(error) => return Err(cannot_read(error)),
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| LOG.into()))
-        .with_writer(io::stderr)
-        .init();
+    let wanted = EnvFilter::try_from_default_env().unwrap_or_else(|_| LOG.into());
+    subscriber(wanted, io::stderr).init();
     // It works beside a server that is running, so it comes before the locks.
     let arguments: Vec<String> = env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -79,6 +96,10 @@ async fn main() -> anyhow::Result<()> {
         ["password-link", address] => return print_password_link(address).await,
         ["set-address", present, new] => return change_address(present, new).await,
         ["mail-test", address] => return test_mail(address).await,
+        ["speech-test", ref options @ ..] => return SpeechTest::read(options)?.run(optional).await,
+        ["summary-test", ref options @ ..] => {
+            return SummaryTest::read(options)?.run(optional).await;
+        }
         _ => bail!(HELP),
     }
 
@@ -90,6 +111,17 @@ async fn main() -> anyhow::Result<()> {
         None => {
             tracing::info!("this server sends no mail, because MAIL_HOST is not set");
             None
+        }
+    };
+    let texts = TextSettings::read(optional)?;
+    let services = match &texts {
+        Some(settings) => {
+            tracing::info!("{settings}");
+            Services::new(settings)?
+        }
+        None => {
+            tracing::info!("this server makes no transcripts, because SPEECH_SERVICE is not set");
+            Services::default()
         }
     };
     let contact = mail::contact(optional("CONTACT"))?;
@@ -135,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
         login_ttl: LOGIN_TTL,
         session_ttl: SESSION_TTL,
         mail,
+        texts,
         trusted_proxies,
         contact,
         timing: Timing::default(),
@@ -146,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(Recorder),
         Arc::new(egress),
         mailer,
+        services,
     );
 
     let address = var("SERVER_ADDR")?;

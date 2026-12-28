@@ -12,6 +12,7 @@ use clowdermeet_server::limits::TrustedProxies;
 use clowdermeet_server::media::backends::{MediaServer, Recorder};
 use clowdermeet_server::media::egress::Egress;
 use clowdermeet_server::media::livekit::LiveKit;
+use clowdermeet_server::transcripts::Services;
 use clowdermeet_server::{App, Config, Store, Timing, serve};
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::*;
@@ -72,6 +73,7 @@ impl Stack {
             login_ttl: Duration::from_secs(600),
             session_ttl: Duration::from_secs(600),
             mail: None,
+            texts: None,
             trusted_proxies: TrustedProxies::default(),
             contact: None,
             timing: Timing::default(),
@@ -87,7 +89,15 @@ impl Stack {
         let database = new_database().await;
         let store = Store::open(&database).await.unwrap();
         let (audio, video) = (Arc::new(Recorder), Arc::new(egress));
-        let app = App::new(config, store, media, audio, video, None);
+        let app = App::new(
+            config,
+            store,
+            media,
+            audio,
+            video,
+            None,
+            Services::default(),
+        );
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .unwrap_or_else(|error| panic!("{address}: {error}"));

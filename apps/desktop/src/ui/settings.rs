@@ -18,7 +18,7 @@ use gpui_kit::{
 use super::button::{Button, Skin};
 use super::choice::{RECORDING_ACCESS, guest_entry, helper, part, recording_access};
 use super::dates::date_and_time;
-use super::dialog::{Opened, Question};
+use super::dialog::{LEAVE, Opened, Question, asks};
 use super::field::link_field;
 use super::icon::{self, Icon};
 use super::page::{hint, problem};
@@ -414,7 +414,7 @@ impl MeetingSettings {
             id: "new-link-question",
             title: words::meeting::NEW_LINK.into(),
             confirm: ("作り直す", "new-link-confirm"),
-            cancel: "new-link-cancel",
+            cancel: (LEAVE, "new-link-cancel"),
             busy: self.changes.contains(&MeetingChange::NewLink),
             problem: question
                 .failed
@@ -423,7 +423,7 @@ impl MeetingSettings {
             opened: &question.opened,
         };
         let shown = shown.render(
-            div().child(words::meeting::NEW_LINK_TEXT),
+            asks(words::meeting::NEW_LINK_TEXT),
             move |window, cx| {
                 confirming.update(cx, |this, cx| {
                     if let Some(question) = &mut this.question {
@@ -578,6 +578,7 @@ impl Render for MeetingSettings {
             match may_change_all {
                 true => recording_access(
                     meeting.recording_access,
+                    self.keep.has_texts(cx),
                     Rc::new(move |access: RecordingAccess, window, cx| {
                         settings.update(cx, |this, cx| {
                             this.change(MeetingChange::RecordingAccess(access), window, cx);

@@ -184,6 +184,7 @@ function JoinForm({ info, entry, onLogin }: FormProps) {
       title={info.room_title}
       role={info.role}
       recording={entry.recording}
+      told={entry.told}
       loggedInAs={info.logged_in_as}
       onLogin={onLogin}
       asking={entry.asking}

@@ -1,5 +1,5 @@
-//! The HTTP routes about rooms and the people in them. Those about recordings are in `media`, those about
-//! accounts in `accounts` and `registering`, and those for guests who ask to come in in `entry`.
+//! The HTTP routes about rooms and the people in them. Those about recordings are in `media` and `transcripts`, those
+//! about accounts in `accounts` and `registering`, and those for guests who ask to come in in `entry`.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use clowdermeet_protocol::{
     CreateRoomRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedAddress, InvitedId,
     InvitedSetting, JoinRequest, JoinResponse, Meeting, MeetingList, ParticipantAttributes,
-    PeopleList, RecordingAccessSetting, RemovalRequest, Role, RoomId,
+    PeopleList, RecordingAccessSetting, RejoinRequest, RemovalRequest, Role, RoomId,
 };
 use serde::Deserialize;
 use tower_http::csrf::{CsrfLayer, ProtectionError};
@@ -28,6 +28,7 @@ use crate::roles::turn_away;
 use crate::store::{
     Arrival, Inviting, ListRefusal, MeetingRow, Member, NewRoom, Refusal, RemovalRefusal,
 };
+use crate::transcripts;
 use crate::web;
 
 const MAX_TITLE_CHARS: usize = 200;
@@ -61,6 +62,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(registering::routes())
         .merge(entry::routes())
         .merge(media::routes())
+        .merge(transcripts::routes())
         .route("/api/{*unknown}", unknown)
         .method_not_allowed_fallback(wrong_method)
         .layer(only_our_pages(&app));
@@ -381,6 +383,8 @@ async fn invite_info(
         entry,
         recording_active,
         logged_in_as: invitation.logged_in_as,
+        // Also for whoever has to ask first: they decide by it whether they want to come in.
+        text_services: app.services.offered(),
     }))
 }
 
@@ -406,7 +410,7 @@ async fn join(
     let ttl = app.config.session_ttl;
     let arrival = app
         .store
-        .add_participant(&invite, &name, login, asked, ttl)
+        .add_participant(&invite, &name, login, asked, request.names_services, ttl)
         .await??;
     admit(&app, &who, arrival).await
 }
@@ -418,11 +422,16 @@ async fn rejoin(
     member: Member,
     who: Credentials,
     Path(room_id): Path<String>,
+    request: Result<Option<Json<RejoinRequest>>, JsonRejection>,
 ) -> Result<impl IntoResponse, Failure> {
     if member.room.id != RoomId(room_id) {
         return Err(Failure::not_your_room());
     }
-    let back = app.store.come_back(&member, who.login.as_ref()).await?;
+    // An app from before sends none.
+    let request = request.map_err(|error| Failure::invalid(error.body_text()))?;
+    let RejoinRequest { names_services } = request.map(|Json(request)| request).unwrap_or_default();
+    let login = who.login.as_ref();
+    let back = app.store.come_back(&member, login, names_services).await?;
     let arrival = back.map_err(|refusal| match refusal {
         // The session has ended a moment ago.
         Refusal::Unknown => Failure::no_session(),

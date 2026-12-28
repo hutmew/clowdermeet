@@ -8,6 +8,7 @@ use gpui_kit::ScrollDelta;
 
 use super::records::before;
 use super::support::devices::device;
+use super::support::fake::transcripts::services;
 use super::*;
 
 pub fn part() -> Part {
@@ -84,6 +85,12 @@ pub fn part() -> Part {
             as_visitor(view);
             view.call.guest_entry = GuestEntry::Open;
             view.call.recording = Some(recording(RecordingMode::Video, true));
+        }),
+        ("prejoin-recording-told", |view| {
+            as_visitor(view);
+            view.call.guest_entry = GuestEntry::Open;
+            view.call.recording = Some(recording(RecordingMode::Video, true));
+            view.call.text_services = Some(services());
         }),
         ("prejoin-guest-open", |view| {
             as_visitor(view);

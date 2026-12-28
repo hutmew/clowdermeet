@@ -1,4 +1,4 @@
-//! How often somebody can have a mail sent, begin to register, or ask about an address.
+//! How often somebody can have a mail sent, begin to register, ask about an address, or order a transcript.
 //!
 //! All counts are in memory, like those of wrong passwords, and a restart forgets them. They are told the time. An
 //! address counts in the form of `accounts::address`. Beyond a limit the answer is 429 `too_often` with the seconds
@@ -16,10 +16,11 @@
 //! | account, for proving the address that it has | 1 mail a minute, 5 an hour, 10 a day. Nothing that others do with this address counts |
 //! | account, for the news that it has another password | 3 mails an hour, 10 a day. Beyond that the password changes all the same, and no mail goes out |
 //! | account, for inviting on a server without mail | 30 invitations an hour that are refused because nobody has the address |
+//! | account, for a transcript, for trying one again and for a summary, together | 30 orders an hour, with and without mail |
 //! | origin | 30 starts an hour. Those with a registration link that works do not count |
 //! | the whole server | 150 mails an hour for registering without a link, and 150 for new passwords. Only mails that go out count, and none for a device that the account knows |
 //!
-//! On a server without mail only those of the link, of the account and of inviting hold.
+//! On a server without mail only those of the link, of the account, of inviting and of ordering hold.
 //!
 //! The limits hold for the last minute, hour or day at any moment, and not from one full hour to the next.
 
@@ -199,6 +200,7 @@ enum Counted {
     OwnEmailOf(AccountId),
     NewPasswordOf(AccountId),
     InvitingBy(AccountId),
+    TextsBy(AccountId),
     Origin(Origin),
     /// Mails of the whole server.
     Server(Purpose),
@@ -218,7 +220,7 @@ impl Counted {
             Self::Link { max_uses, .. } => vec![((*max_uses as usize * 5).max(10), DAY)],
             Self::NewEmailOf(_) => vec![(10, DAY)],
             Self::NewPasswordOf(_) => vec![(3, HOUR), (10, DAY)],
-            Self::InvitingBy(_) | Self::Origin(_) => vec![(30, HOUR)],
+            Self::InvitingBy(_) | Self::TextsBy(_) | Self::Origin(_) => vec![(30, HOUR)],
             Self::Server(_) => vec![(150, HOUR)],
         }
     }
@@ -227,7 +229,7 @@ impl Counted {
     fn holds_without_mail(&self) -> bool {
         matches!(
             self,
-            Self::Link { .. } | Self::NewEmailOf(_) | Self::InvitingBy(_)
+            Self::Link { .. } | Self::NewEmailOf(_) | Self::InvitingBy(_) | Self::TextsBy(_)
         )
     }
 }
@@ -431,13 +433,22 @@ impl Limits {
     /// On a server without mail, before somebody learns whether an address that they invite has an account. It counts
     /// until `everybody_was_there`, so that asking many at once does not help.
     pub fn invite(&self, account: &AccountId, now: Instant) -> Result<(), TooOften> {
-        let inviting = Counted::InvitingBy(account.clone());
+        self.one_more(Counted::InvitingBy(account.clone()), now)
+    }
+
+    /// Before anything is sent to a service that costs money, on a server without mail too. Every order counts, also one
+    /// that is refused afterwards.
+    pub fn order_text(&self, account: &AccountId, now: Instant) -> Result<(), TooOften> {
+        self.one_more(Counted::TextsBy(account.clone()), now)
+    }
+
+    fn one_more(&self, counted: Counted, now: Instant) -> Result<(), TooOften> {
         let mut counts = self.counts();
-        let wait = counts.wait(&inviting, now);
+        let wait = counts.wait(&counted, now);
         if !wait.is_zero() {
             return Err(TooOften { wait });
         }
-        counts.add(inviting, now);
+        counts.add(counted, now);
         Ok(())
     }
 
@@ -697,6 +708,27 @@ mod tests {
         }
         // Nobody can take back what they have not taken.
         limits.everybody_was_there(&AccountId("nobody".into()));
+    }
+
+    #[test]
+    fn an_account_orders_thirty_texts_an_hour_with_and_without_mail() {
+        for has_mail in [true, false] {
+            let limits = Limits::new(has_mail);
+            let now = Instant::now();
+            let (account, other) = (AccountId("account".into()), AccountId("other".into()));
+            for number in 0..30 {
+                limits.order_text(&account, now + seconds(number)).unwrap();
+            }
+            let refused = limits.order_text(&account, now + seconds(100));
+            assert_eq!(wait(refused), HOUR - seconds(100), "{has_mail}");
+            // Neither what others order nor whom this one invites is held up by it.
+            limits.order_text(&other, now + seconds(100)).unwrap();
+            limits.invite(&account, now + seconds(100)).unwrap();
+            limits.order_text(&account, now + HOUR).unwrap();
+            let refused = limits.order_text(&account, now + HOUR);
+            assert_eq!(wait(refused), seconds(1));
+        }
+        assert!(Counted::TextsBy(AccountId("account".into())).holds_without_mail());
     }
 
     /// Nobody needs an answer to begin with it: many at once have to count as well.

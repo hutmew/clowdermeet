@@ -31,13 +31,15 @@ type Props = {
   meeting: Pick<Meeting, "url" | "role" | "recording_access">;
   /** `meeting.control`, which only the host and the co-hosts get. */
   control: MeetingControl;
+  /** See `AccessChoice`. */
+  texts: boolean;
   actions: SettingsActions;
   /** What has just been changed and did not work. */
   problem: SettingsProblem | null;
 };
 
 /** The link of a meeting and who may do what in it: on its page, and in a dialog during the call. */
-export function MeetingSettings({ meeting, control, actions, problem }: Props) {
+export function MeetingSettings({ meeting, control, texts, actions, problem }: Props) {
   const { guest_entry, invited, link_replaced } = control;
   const mayChangeAll = meeting.role === "host";
   const problemAt = (at: SettingsProblem["at"]) => problem?.at === at && <Notice problem>{problem.text}</Notice>;
@@ -64,7 +66,7 @@ export function MeetingSettings({ meeting, control, actions, problem }: Props) {
       </div>
       <div className="extra">
         {mayChangeAll ? (
-          <AccessChoice value={meeting.recording_access} onChange={actions.onAccess} />
+          <AccessChoice value={meeting.recording_access} texts={texts} onChange={actions.onAccess} />
         ) : (
           <>
             <span className="heading-line">録画を見たり保存したりできる人</span>

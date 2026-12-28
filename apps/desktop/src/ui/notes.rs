@@ -5,18 +5,16 @@ use std::ops::Range;
 
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    App, Bounds, Div, Entity, Focusable as _, HighlightStyle, Pixels, Rgba, SharedString,
-    StyledText, TextLayout, Window, canvas, div, fill, point, px, size,
-};
+use gpui_kit::{App, Div, Entity, Focusable as _, SharedString, Window, div, px};
 
 use super::assistant::{Ask, OnAsk, Voice, orb_of};
 use super::button::{Button, Skin};
 use super::clause::clause_line;
 use super::icon::{self, Icon};
-use super::parts::{avatar, running_time, wave};
+use super::parts::{avatar, wave};
 use super::text::spaced;
 use super::theme::{self, Type, Typed as _};
+use super::transcript::line::{TEXT, line, marked, moment};
 
 #[derive(Clone, Debug, Default)]
 pub struct Notes {
@@ -57,8 +55,6 @@ pub enum Density {
     Tight,
     Tighter,
 }
-
-const TEXT: Rgba = theme::blend(theme::TEXT, theme::QUIET, 0.88);
 
 pub fn notes(notes: &Notes, density: Density, ask: OnAsk) -> Div {
     let [gap, heading, lines, around] = match density {
@@ -187,45 +183,16 @@ pub fn transcript(turns: &[Turn], voice: &Voice, cx: &App) -> Div {
             }
             false => avatar(&turn.who, px(32.)),
         };
-        div()
-            .flex()
-            .items_start()
-            .gap(px(10.))
-            .typed(Type::new(13., 400., 1.6))
-            .child(face)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .typed(Type::new(13., 600., 1.6))
-                                    .child(turn.who.clone()),
-                            )
-                            .when(speaks, |line| {
-                                line.child(wave("turn-wave", theme::ACCENT, cx))
-                            })
-                            .child(
-                                running_time(turn.time.clone(), Type::new(11., 400., 1.6))
-                                    .ml(px(5.))
-                                    .text_color(theme::QUIET),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .typed(Type::new(13., 400., 1.75))
-                            .text_color(TEXT)
-                            .child(said(turn)),
-                    ),
-            )
+        let live = speaks.then(|| wave("turn-wave", theme::ACCENT, cx));
+        let time = moment(turn.time.clone()).ml(px(5.));
+        line(
+            face.into_any_element(),
+            turn.who.clone(),
+            live,
+            time,
+            None,
+            said(turn),
+        )
     };
     div()
         .flex()
@@ -241,53 +208,8 @@ fn said(turn: &Turn) -> Div {
         true => format!("{}{CUT_OFF}", turn.text).into(),
         false => turn.text.clone(),
     };
-    let cut_off = turn.is_cut_off.then(|| {
-        let style = HighlightStyle {
-            color: Some(theme::QUIET.into()),
-            ..HighlightStyle::default()
-        };
-        (end..end + CUT_OFF.len(), style)
-    });
-    let shown = StyledText::new(text.clone()).with_highlights(cut_off);
-    let places = shown.layout().clone();
-    let marks = turn.marked.clone().map(|marked| {
-        canvas(
-            |_, _, _| {},
-            move |_, _, window, _| {
-                for mark in marks(&places, &text, marked) {
-                    window.paint_quad(fill(mark, theme::SOFT).corner_radii(px(4.)));
-                }
-            },
-        )
-        .absolute()
-        .size_full()
-    });
-    div().relative().children(marks).child(shown)
-}
-
-/// The marked words line by line, as high as the letters and not as the line.
-fn marks(places: &TextLayout, text: &str, marked: Range<usize>) -> Vec<Bounds<Pixels>> {
-    const SIZE: Pixels = px(13.);
-    let height = SIZE * 1.193;
-    let above = (places.line_height() - height) / 2.;
-    let mut marks: Vec<Bounds<Pixels>> = Vec::new();
-    for (at, letter) in text[marked.clone()].char_indices() {
-        let start = marked.start + at;
-        let Some(from) = places.position_for_index(start) else {
-            continue;
-        };
-        // The last letter of a line is followed by the start of the next.
-        let to = places
-            .position_for_index(start + letter.len_utf8())
-            .filter(|to| to.y == from.y)
-            .map_or(from.x + SIZE, |to| to.x);
-        let top = from.y + above;
-        match marks.last_mut().filter(|mark| mark.top() == top) {
-            Some(mark) => mark.size.width = to - mark.left(),
-            None => marks.push(Bounds::new(point(from.x, top), size(to - from.x, height))),
-        }
-    }
-    marks
+    let cut_off = turn.is_cut_off.then(|| end..end + CUT_OFF.len());
+    marked(text, turn.marked.iter().cloned().collect(), cut_off)
 }
 
 /// The last question with its answer, over the notes and over the transcript.

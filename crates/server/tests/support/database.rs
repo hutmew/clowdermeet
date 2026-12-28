@@ -49,6 +49,15 @@ static POSTGRES: LazyLock<Postgres> = LazyLock::new(|| {
     }
 });
 
+/// Starts the PostgreSQL if nobody has yet.
+///
+/// macOS cannot open a pipe that a child gets only on purpose. So a child that starts at the same moment as another one can
+/// hold the pipe with the other's output, and then that never ends before both have. The container lives as long as the
+/// test program, so it has to be there before anybody waits for the end of an output.
+pub fn start() {
+    LazyLock::force(&POSTGRES);
+}
+
 /// The address of a new database without any tables.
 pub async fn new_database() -> String {
     static COUNT: AtomicUsize = AtomicUsize::new(0);

@@ -1,0 +1,18 @@
+{
+  "language_code": "ja",
+  "language_probability": 0.98,
+  "text": "こんばんは、世界。 Hello, world!はい。",
+  "words": [
+    { "text": "こんばんは、", "start": 0.12, "end": 0.86, "type": "word", "speaker_id": "speaker_1", "logprob": -0.124 },
+    { "text": "世界。", "start": 0.9, "end": 1.4255, "type": "word", "speaker_id": "speaker_1", "logprob": -0.2 },
+    { "text": " ", "start": 1.4255, "end": 1.9, "type": "spacing", "speaker_id": "speaker_1", "logprob": 0 },
+    { "text": "(laughter)", "start": 1.5, "end": 1.8, "type": "audio_event", "speaker_id": null, "logprob": 0 },
+    { "text": "Hello,", "start": 1.9, "end": 2.3, "type": "word", "speaker_id": "speaker_1", "logprob": -0.1 },
+    { "text": " ", "start": 2.3, "end": 2.36, "type": "spacing", "speaker_id": "speaker_1", "logprob": 0 },
+    { "text": "world!", "start": 2.36, "end": 2.8, "type": "word", "speaker_id": "speaker_1", "logprob": -0.1 },
+    { "text": "はい", "start": 3, "end": 3.5, "type": "word", "speaker_id": "speaker_1", "logprob": -0.1 },
+    { "text": "。", "start": null, "end": null, "type": "spacing", "speaker_id": "speaker_1", "logprob": 0 }
+  ],
+  "transcription_id": "abc123",
+  "audio_duration_secs": 4.0
+}

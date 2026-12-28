@@ -12,6 +12,8 @@ type Props = {
   children: ReactNode;
   /** The word for doing it. */
   confirm: string;
+  /** The word for leaving it as it is. Another one where this one would mean stopping what is going on. */
+  cancel?: string;
   /** For what not everybody at this computer may do: the present password of whoever is asked. */
   password?: Password;
   /** On its way. The dialog stays until whoever shows it takes it away. */
@@ -33,7 +35,7 @@ type Password = {
 
 /** Asks before something that takes something away from somebody, or lets them do much. */
 export function Question(props: Props) {
-  const { title, children, confirm, password, busy, problem, onConfirm, onCancel, onLostFocus } = props;
+  const { title, children, confirm, cancel = "やめる", password, busy, problem, onConfirm, onCancel, onLostFocus } = props;
   const form = useId();
   const go = () => !busy && onConfirm();
   return (
@@ -52,7 +54,7 @@ export function Question(props: Props) {
             {confirm}
           </Button>
           <Button className="btn wide" onClick={onCancel}>
-            やめる
+            {cancel}
           </Button>
         </div>
       }

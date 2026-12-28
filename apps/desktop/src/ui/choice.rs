@@ -5,7 +5,9 @@ use std::rc::Rc;
 use clowdermeet_protocol::{GuestEntry, RecordingAccess};
 use gpui_kit::base::{Checkbox, CheckboxState, Radio, RadioGroup};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Axis, Div, FocusHandle, SharedString, Window, div, px};
+use gpui_kit::{
+    App, Axis, Div, FocusHandle, Role, SharedString, TestSupportExt as _, Window, div, px,
+};
 
 use super::button::focus_ring;
 use super::icon::Icon;
@@ -56,8 +58,10 @@ pub fn guest_entry(
 
 pub const RECORDING_ACCESS: &str = "録画を見たり保存したりできる人";
 
+/// `texts` is `LoginOptions.texts`.
 pub fn recording_access(
     chosen: RecordingAccess,
+    texts: bool,
     choose: OnChoice<RecordingAccess>,
     window: &mut Window,
     cx: &mut App,
@@ -83,7 +87,14 @@ pub fn recording_access(
             cx,
         ))
         .when(chosen == RecordingAccess::Everyone, |part| {
-            part.child(helper(words::ACCESS_HINT))
+            let hint = SharedString::from(words::access_hint(texts));
+            part.child(
+                helper(hint.clone())
+                    .id("recording-access-hint")
+                    .role(Role::Label)
+                    .aria_label(hint)
+                    .test_support(),
+            )
         })
 }
 

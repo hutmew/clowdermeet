@@ -511,6 +511,10 @@ fn all_other_logins_end_only_after_a_question(cx: &mut TestAppContext) {
     let (window, _mac) = open_settings(cx, &server);
     click(cx, window, "end-others");
     assert!(is_shown(cx, window, "end-others-question"));
+    assert_eq!(
+        label(cx, window, "question-text").as_deref(),
+        Some(words::END_OTHERS_TEXT)
+    );
     click(cx, window, "end-others-cancel");
     assert!(!is_shown(cx, window, "end-others-question") && has_focus(cx, window, "end-others"));
     assert_eq!(server.times(Question::EndOtherLogins), 0);

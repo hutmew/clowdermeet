@@ -4,6 +4,7 @@ import type { JoinResponse, RecordingAccess } from "../src/generated/protocol";
 import { violations } from "./axe";
 import { API_PORT } from "./ports";
 import { createRoom, expect, expectPlaying, join, recordCanvas, test } from "./fixtures";
+import { services } from "./mock-texts";
 
 const shots = process.env.SCREENSHOT_DIR;
 const api = (path: string) => `http://127.0.0.1:${API_PORT}/api/rooms/${path}`;
@@ -268,4 +269,68 @@ test("a guest finds the recordings only for as long as the host allows it", asyn
   await expect(heading(guest, "会議から退出しました")).toBeVisible();
   await expect(files(guest)).toHaveCount(0);
   await expect(guest.locator("audio")).toHaveCount(0);
+});
+
+test("a transcript opens from both lists after a call, each with the way back", async ({ person, mock }) => {
+  const host = await person("A");
+  const guest = await person();
+  await mock.useServices(services);
+  const link = await createRoom(host, { title: "定例会議", access: "everyone" });
+  const hosting = await enter(host, link, "司会");
+  await enter(guest, link, "参加者E");
+  await record(host, hosting);
+  mock.texts.put();
+  const reads = async (page: Page) => {
+    await expect(heading(page, "発言録")).toBeFocused();
+    await expect(page.getByText("定例会議")).toBeVisible();
+    // It is not the page with an address, which a guest could not open.
+    expect(new URL(page.url()).pathname).toBe("/join");
+  };
+
+  for (const page of [host, guest]) {
+    await leave(page);
+    await button(page, "発言録を開く").click();
+    await reads(page);
+    await button(page, "録画一覧に戻る").click();
+    await expect(heading(page, "録画一覧")).toBeFocused();
+    await button(page, "発言録を開く").click();
+    await reads(page);
+
+    // The browser's own buttons go the same way.
+    await page.goBack();
+    await expect(heading(page, "録画一覧")).toBeVisible();
+    await page.goBack();
+    await expect(heading(page, "会議から退出しました")).toBeVisible();
+    await page.goForward();
+    await page.goForward();
+    await reads(page);
+  }
+
+  // After a reload it is the invite again, and the next call ends where every call ends.
+  await host.reload();
+  await host.getByLabel("表示名").fill("司会");
+  await button(host, "参加する").click();
+  await leave(host);
+  await expect(heading(host, "会議から退出しました")).toBeVisible();
+  await button(host, "録画一覧を開く").click();
+  await button(host, "退出画面に戻る").click();
+  await expect(heading(host, "会議から退出しました")).toBeVisible();
+});
+
+test("a transcript that is open after a call goes with the permission", async ({ person, mock }) => {
+  const host = await person("A");
+  const guest = await person();
+  await mock.useServices(services);
+  const link = await createRoom(host, { access: "everyone" });
+  const hosting = await enter(host, link, "司会");
+  await enter(guest, link, "参加者E");
+  await record(host, hosting);
+  mock.texts.put();
+  await leave(guest);
+  await button(guest, "発言録を開く").click();
+  await expect(heading(guest, "発言録")).toBeVisible();
+  await allow(host, hosting, "hosts");
+  // As the list does it.
+  await expect(heading(guest, "会議から退出しました")).toBeVisible();
+  await expect(button(guest, "発言録を開く")).toHaveCount(0);
 });

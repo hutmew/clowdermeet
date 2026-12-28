@@ -2,8 +2,9 @@
 //! sessions and recordings, in PostgreSQL.
 //!
 //! `accounts.rs` has everything about accounts and logins, `registering.rs` how people make one and prove an address,
-//! `meetings.rs` everything about rooms and the people in them, `entry.rs` guests who ask to come in, and
-//! `recordings.rs` recordings. The tables are in `migrations/`. A file there never changes once a database has it. A
+//! `meetings.rs` everything about rooms and the people in them, `entry.rs` guests who ask to come in, `recordings.rs`
+//! recordings, and `transcripts.rs` what was said in them. `texts.rs` has what a list of recordings says about that. The
+//! tables are in `migrations/`. A file there never changes once a database has it. A
 //! change is a new file, named after the time at which it was written.
 //!
 //! Three rules keep changes that meet each other apart:
@@ -15,13 +16,16 @@
 //!   address (`lock_addresses`). Otherwise somebody who is invited while they register would never find the invitation.
 //!
 //! **Whoever needs several of these locks takes them in this order:** the room, all addresses at once and before the first
-//! row is written, accounts in the order of their ids, links for registering, proofs.
+//! row is written, accounts in the order of their ids, links for registering, proofs. Recordings come after the room, and
+//! transcripts after their recording.
 
 mod accounts;
 mod entry;
 mod meetings;
 mod recordings;
 pub mod registering;
+mod texts;
+pub mod transcripts;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -41,7 +45,8 @@ pub use entry::{AskRefusal, RequestState};
 pub use meetings::{
     Arrival, Inviting, ListRefusal, MeetingRow, Member, NewRoom, Refusal, RemovalRefusal,
 };
-pub use recordings::Unfinished;
+pub use recordings::{Recorded, Unfinished};
+pub use texts::TextView;
 
 use crate::accounts::address;
 
@@ -176,8 +181,9 @@ impl Store {
 
     /// Removes the sessions, logins, links and proofs that have expired, requests that nobody waits for any more,
     /// whoever cannot come back, addresses that an account has given up so long ago that it does not get them back, and
-    /// the marks of devices in which nobody has logged in for as long as a browser keeps its cookie. A room is never
-    /// removed, because its host expects to find it in the list.
+    /// the marks of devices in which nobody has logged in for as long as a browser keeps its cookie, and what the services
+    /// were sent on days that no limit asks for any more. A room is never removed, because its host expects to find it in
+    /// the list.
     pub async fn remove_expired(&self) -> sqlx::Result<()> {
         for query in [
             "delete from sessions where expires_at <= now()",
@@ -190,6 +196,7 @@ impl Store {
             "delete from entry_requests where asked_at <= now() - interval '2 hours'",
             // Not sooner: the role of a host who stays in the call comes from their row.
             "delete from participants where joined_at <= now() - interval '7 days'",
+            "delete from service_use where day < (now() at time zone 'utc')::date - 90",
         ] {
             again(|| sqlx::query(query).execute(&self.0)).await?;
         }

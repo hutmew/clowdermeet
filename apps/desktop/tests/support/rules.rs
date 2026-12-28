@@ -4,12 +4,14 @@
 use clowdermeet_desktop::api::Failure;
 use clowdermeet_desktop::backend::{
     AccountChange, Backend, FileOf, MeetingChange, RecordingRequest, RecordingsOf, RoomAccess,
+    TextsOf,
 };
 use clowdermeet_desktop::call::Choices;
 use clowdermeet_protocol::{
-    AccountId, EntryAnswer, EntryDecision, ErrorCode, GuestEntry, InviteToken, InvitedId, LoginId,
-    ParticipantId, Password, RecordingAccess, RecordingId, RemovalRequest, RequestToken, Role,
-    RoomId, SessionToken,
+    AccountId, Correction, CorrectionRequest, EntryAnswer, EntryDecision, ErrorCode, GuestEntry,
+    InviteToken, InvitedId, LineId, LoginId, MakeTranscriptRequest, ParticipantId, Password,
+    RecordingAccess, RecordingId, RemovalRequest, RequestToken, Role, RoomId, SessionToken,
+    TextOrder, TextService, TextServices,
 };
 
 /// Somebody in the call of a meeting whose guest entry is `ask`. It is not being recorded.
@@ -29,6 +31,7 @@ impl Seat<'_> {
         self.about_the_account().await;
         self.about_the_accounts().await;
         self.about_recordings().await;
+        self.about_texts().await;
         self.about_coming_in().await;
         self.about_the_link().await;
     }
@@ -186,6 +189,70 @@ impl Seat<'_> {
         };
         let file = self.backend.file(of, 0..1).await;
         self.expect("a file of no recording", file, Some(ErrorCode::NotFound));
+    }
+
+    /// Only the hosts may have something sent to a service, change what came back, or delete it. They hear that there is no
+    /// such recording, and the others not even that. `tests/ui/fake_texts.rs` has what the server says about one that is
+    /// there.
+    async fn about_texts(&self) {
+        let of = |session| TextsOf {
+            room: self.room(),
+            recording: RecordingId("nothing".into()),
+            session,
+        };
+        let session = Some(self.access.session.clone());
+        let file = self.backend.transcript_file(of(session.clone()), 540).await;
+        let missing = Some(ErrorCode::NotFound);
+        self.expect("the text of no recording", file, missing);
+        let is_logged_in = self.backend.account().await.is_ok();
+        let shown = TextServices {
+            speech: TextService {
+                name: "a service".into(),
+                outside: true,
+            },
+            summary: None,
+        };
+        let order = MakeTranscriptRequest {
+            terms: Vec::new(),
+            summary: false,
+            replace: false,
+            shown: shown.clone(),
+        };
+        let another = TextOrder { shown };
+        let correction = CorrectionRequest {
+            lines: vec![Correction {
+                id: LineId(1),
+                text: "カエル".into(),
+                was: "帰る".into(),
+            }],
+        };
+        for session in [session, None] {
+            let refusal = match is_logged_in || session.is_some() {
+                true if self.role.can_control_recording() => ErrorCode::NotFound,
+                true => ErrorCode::Forbidden,
+                false => ErrorCode::Unauthorized,
+            };
+            let (of, backend) = (|| of(session.clone()), self.backend);
+            let refused = Some(refusal);
+            let reading = backend.transcript(of()).await;
+            self.expect("a transcript", reading, refused);
+            let making = backend.make_transcript(of(), order.clone()).await;
+            self.expect("making a transcript", making, refused);
+            let again = backend.retry_transcript(of(), another.clone()).await;
+            self.expect("going on with it", again, refused);
+            let correcting = backend.correct_lines(of(), correction.clone()).await;
+            self.expect("correcting it", correcting, refused);
+            let summing_up = backend.make_summary(of(), another.clone()).await;
+            self.expect("making a summary", summing_up, refused);
+            for (what, answer) in [
+                ("stopping a transcript", backend.stop_transcript(of())),
+                ("deleting a transcript", backend.delete_transcript(of())),
+                ("stopping a summary", backend.stop_summary(of())),
+                ("deleting a summary", backend.delete_summary(of())),
+            ] {
+                self.expect(what, answer.await, refused);
+            }
+        }
     }
 
     async fn about_coming_in(&self) {

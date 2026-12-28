@@ -13,6 +13,7 @@ import { LinkPage } from "./ui/link/LinkPage";
 import { LoginGate, type Login } from "./ui/login/LoginGate";
 import { MeetingPage } from "./ui/meeting/MeetingPage";
 import { RecordingsPage } from "./ui/meeting/RecordingsPage";
+import { TranscriptPage } from "./ui/meeting/TranscriptPage";
 import { MissingView } from "./ui/missing/MissingView";
 import { ToastProvider } from "./ui/parts/Toast";
 import { PasswordPage } from "./ui/password/PasswordPage";
@@ -109,9 +110,12 @@ function page(kept: Kept): ReactNode {
       return invite ? <JoinPage invite={invite} /> : <MissingView />;
   }
 
-  const [, id, recordings] = /^\/meetings\/([^/]+)(\/recordings)?$/.exec(pathname) ?? [];
+  const [, id, recordings, recording] = /^\/meetings\/([^/]+)(\/recordings(?:\/([^/]+))?)?$/.exec(pathname) ?? [];
   if (!id) return <MissingView />;
   const room = decode(id);
+  if (recording) {
+    return withLogin((login) => <TranscriptPage login={login} room={room} recording={decode(recording)} />);
+  }
   if (recordings) return withLogin((login) => <RecordingsPage login={login} room={room} />);
   return withLogin((login) => <MeetingPage login={login} room={room} created={created === true} />);
 }

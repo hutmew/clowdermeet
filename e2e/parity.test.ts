@@ -1,6 +1,6 @@
 // Whatever people can do in the web client they can do in the desktop app. Here somebody does it, from the first login to
-// a recording that is played and saved the next day, and the others, who use the web client, see and hear what comes of
-// it. scripts/e2e.sh parity
+// a recording that is played, saved and written down the next day, and the others, who use the web client, see and hear
+// what comes of it. scripts/e2e.sh parity
 //
 // The quick test has what is not here: the app is taken out, logs in during a call, and gets and loses the mark of a
 // co-host. These are left to the tests of the windows in apps/desktop/tests/ui:
@@ -22,6 +22,7 @@ import type {
   RecordingSummary,
   RegisteringSettings,
   RegistrationLinkList,
+  Transcript,
   WhoMayRegister,
 } from "../apps/web/src/generated/protocol.ts";
 import { round, say, videoIsRight } from "./lib/finished.ts";
@@ -31,6 +32,7 @@ import { allAreTold, allSee, createMeeting, Files, inviteOf, loudest, notices, r
 import { DesktopPerson, desktopHertz, newLogin, WebPerson } from "./lib/people.ts";
 import { roleNames } from "./lib/reading.ts";
 import { root, run, sleep, Stack, until } from "./lib/stack.ts";
+import { linesIn, linesShown, stateOf, toldOf } from "./lib/transcript.ts";
 
 const stack = new Stack("parity", 18280);
 after(() => stack.stop());
@@ -66,6 +68,8 @@ let room: string;
 let link: string;
 /** The first recording, with everybody in it. */
 let recording: RecordingSummary;
+/** All that has gone to the services for transcripts and summaries when somebody wanted the last one. */
+let allSent: string[];
 
 /** What the server answers to 参加者A, or to somebody else in a browser. */
 async function ask<T>(path: string, { page }: WebPerson = own): Promise<T> {
@@ -191,7 +195,8 @@ async function saves(name: string) {
 
 describe("logging in", () => {
   before(async () => {
-    await stack.start();
+    // The other tests have the other speech service.
+    await stack.start("azure");
     own = await WebPerson.open(stack, "参加者A", { hertz: 600, colour: "red" });
     await own.setPassword(await stack.command("admin-link", login.email), login);
     await own.nameAccount();
@@ -850,6 +855,14 @@ describe("recording", () => {
     await sleep(4000);
   });
 
+  it("everybody is told where sound and words may go, until they close it", async () => {
+    for (const person of [app, coHost, guest, guestApp]) {
+      await until(`${person.name} to be told`, async () => (await person.noticeOfTexts()) === toldOf("Microsoft Azure"));
+    }
+    await app.press("close-told");
+    await app.waitUntilGone("told-notice");
+  });
+
   it("adds video", async () => {
     await app.press("recording");
     await app.press("record-video");
@@ -1149,7 +1162,9 @@ describe("the network goes for a while", () => {
     await hears(coHost, desktopHertz, false);
     await app.press("unmute");
     await hears(coHost, desktopHertz);
-    await until("the other one to be gone", async () => !("参加者C" in (await coHost.people())), 60);
+    // The media server usually notices after 20 s that somebody is gone who could not say so, but now and then only after
+    // minutes. The app has closed its connection long before.
+    await until("the other one to be gone", async () => !("参加者C" in (await coHost.people())), 300);
     assert.equal((await coHost.peopleListed()).length, 2, "once");
     assert.equal(await guestApp.shows("leave"), false, "it stays away");
   });
@@ -1200,10 +1215,190 @@ describe("the next day", () => {
   });
 });
 
-describe("a server that sends no mail", () => {
+describe("what was said in a recording", () => {
+  const { services } = stack;
+  let state: string;
+  /** The same recording, in the list of the co-host. */
+  let row: ReturnType<WebPerson["page"]["locator"]>;
+  const texts = () => ask<Transcript>(`rooms/${room}/recordings/${recording.id}/transcript`);
+  const notMade = "まだ作っていません";
+
+  /** From the list. */
+  async function makeTranscript() {
+    await app.press(`make-texts-${recording.id}`);
+    await app.waitFor("ask-dialog");
+    for (const [id, service] of [["ask-about", "Microsoft Azure"], ["ask-lines", "Anthropic"]] as const) {
+      assert.ok((await app.label(id))!.endsWith(`、${service}へ送ります。`), id);
+    }
+    await app.fill("terms", "通し稽古");
+    await app.press("ask-confirm");
+    await app.waitUntilGone("ask-dialog");
+  }
+
   before(async () => {
-    await stack.withoutMail();
+    state = `texts-state-${recording.id}`;
+    await coHost.page.goto(`/meetings/${room}/recordings`);
+    row = coHost.page.getByRole("main").locator("li:has(h3)").last();
+  });
+
+  it("is not made before somebody wants it, and the app stops it again", async () => {
+    await app.waitForWords(state, notMade);
+    assert.deepEqual(services.asked, []);
+    services.misbehave("transcript", ...Array(4).fill("silence"));
+    await makeTranscript();
+    await until("the sound of all four to be on its way", () => services.of("transcript").length === 4);
+    await until("the co-host to see it", async () => /^作っています… 0%$/.test(await stateOf(row)));
+    await app.waitForWords(state, "作っています… 0%");
+    await app.press(`stop-texts-${recording.id}`);
+    await app.press("stop-confirm");
+    await app.waitForWords(state, notMade);
+    await until("the co-host to see that too", async () => (await stateOf(row)) === notMade);
+    // Until these four are answered or cut off the server sends nothing else: they still cost something.
+    await services.stop();
+    await services.start();
+  });
+
+  it("says why it was not made, and tries again", async () => {
+    services.misbehave("transcript", { status: 401 });
+    await makeTranscript();
+    await app.waitForWords(state, "作れませんでした");
+    await app.press(`open-texts-${recording.id}`);
+    await app.waitForWords(
+      "transcript-state",
+      "Microsoft Azureが、このサーバーの設定を受け付けませんでした。サーバーの管理者に連絡してください。",
+    );
+    await app.press("transcript-retry");
+    await app.waitFor("search-lines");
+    const { lines, speakers, recording: now } = await texts();
+    assert.equal(now.texts.transcript.status, "complete");
+    assert.deepEqual(new Set(speakers.map(({ display_name }) => display_name)).size, 4);
+    assert.deepEqual(new Set(lines.map(({ participant_id }) => participant_id)).size, 4, "everybody has said something");
+    await row.getByRole("button", { name: "発言録を開く" }).click();
+    await coHost.page.locator("[data-line]").first().waitFor();
+    assert.deepEqual(await linesShown(coHost.page), linesIn(await texts()));
+  });
+
+  it("finds a line, plays it and corrects it, and the web client shows that", async () => {
+    const { lines } = await texts();
+    const { id, text, start_ms } = lines.findLast((line) => line.text.startsWith("one, two"))!;
+    await app.fill("search-lines", text);
+    await app.waitForWords("lines-found", `${lines.filter((line) => line.text.includes(text)).length}件`);
+    assert.ok((await app.label(`line-${id}`))!.endsWith(`　${text}`));
+    await app.press(`play-${id}`);
+    // It would need longer to get there from the beginning.
+    await until("the recording to play from there", async () => Math.abs((await app.playsAt()).at - start_ms / 1000) < 3, 5);
+    assert.ok(start_ms > 8000, `${start_ms} ms`);
+    await app.press("player-toggle");
+
+    await app.press(`pen-${id}`);
+    await app.fill("correction", "ここは直しました。");
+    await app.press("correction-save");
+    await until("the co-host to see it", async () =>
+      (await linesShown(coHost.page)).some(({ text }) => text === "ここは直しました。"),
+    );
+    assert.deepEqual(await linesShown(coHost.page), linesIn(await texts()));
+  });
+
+  it("replaces a word wherever it was said", async () => {
+    const count = (await texts()).lines.filter(({ text }) => text.includes("ふたつ")).length;
+    assert.ok(count > 0);
+    await app.fill("search-lines", "ふたつ");
+    await app.press("replace-open");
+    await app.fill("replace-word", "二つ");
+    await app.press("replace-confirm");
+    await until("the server to have it", async () => {
+      const { lines } = await texts();
+      return !lines.some(({ text }) => text.includes("ふたつ")) && lines.filter(({ text }) => text.includes("二つ")).length === count;
+    });
+    await until("the co-host to see it", async () => (await linesShown(coHost.page)).some(({ text }) => text.includes("二つ")));
+  });
+
+  it("saves it as a text, which is the one of the server", async () => {
+    const path = await app.saveWith("save-transcript");
+    const offset = -new Date().getTimezoneOffset();
+    const answer = await own.page.request.get(`/api/recordings/${recording.id}/transcript.txt?utc_offset=${offset}`);
+    assert.equal(answer.status(), 200);
+    const text = readFileSync(path, "utf8");
+    assert.equal(text, await answer.text());
+    assert.ok(text.includes("ここは直しました。"), text);
+  });
+
+  it("deletes the summary, stops one that is being made, and makes it again", async () => {
+    const isThere = async () => /^4人が\d+行を話しました。$/.test((await app.label("summary-text")) ?? "");
+    const none = "要約はまだありません。";
+    await until("the summary that came with the lines", isThere);
+    await app.press("summary-delete");
+    await app.press("delete-confirm");
+    await app.waitForWords("summary-state", none);
+
+    services.misbehave("counting", "silence");
+    await app.press("summary-make");
+    await app.waitForWords("summary-state", "要約を作っています…");
+    await app.press("summary-stop");
+    await app.waitForWords("summary-state", none);
+
+    await app.press("summary-make");
+    await until("the summary", isThere);
+    const before = (await texts()).summary!.made_at;
+    await app.press("summary-again");
+    await app.press("again-confirm");
+    await until("another one", async () => ((await texts()).summary?.made_at ?? 0) > before);
+    await until("the co-host to see it", async () => /4人が\d+行を話しました。/.test(await coHost.page.locator(".summary").innerText()));
+    // Of the two speech services only the one that is set up has got anything.
+    assert.deepEqual(new Set(services.sent), new Set(["azure: transcript", "anthropic: counting", "anthropic: summary"]));
+    allSent = services.sent;
+  });
+
+  it("deletes all of it after a question, and it is gone for everybody", async () => {
+    await app.press("transcript-more");
+    await app.press("transcript-delete");
+    assert.equal((await texts()).lines.length > 0, true, "nothing goes before the question is answered");
+    await app.press("delete-confirm");
+    await app.waitForWords("toast", "発言録を削除しました。");
+    await app.waitForWords(state, notMade);
+    const { lines, summary, recording: now } = await texts();
+    assert.deepEqual([lines, summary, now.texts.transcript.status], [[], null, "none"]);
+    await coHost.page.goto(`/meetings/${room}/recordings`);
+    await until("the co-host to see that", async () => (await stateOf(row)) === notMade);
+    assert.deepEqual(services.complaints, []);
+  });
+});
+
+describe("a server that sends no mail and makes no transcripts", () => {
+  before(async () => {
+    await stack.withoutMailAndTexts();
     await goHome();
+  });
+
+  it("says nothing about them: not at a recording, not in a call and not before it", async () => {
+    await app.press(`recordings-${room}`);
+    await app.waitFor(`recording-${recording.id}`);
+    assert.equal(await app.shows(`texts-${recording.id}`), false);
+    await coHost.page.goto(`/meetings/${room}/recordings`);
+    const main = coHost.page.getByRole("main");
+    await main.locator("li:has(h3)").last().waitFor();
+    assert.doesNotMatch(await main.innerText(), /発言|要約/);
+
+    await goHome();
+    await app.press(`join-${room}`);
+    await app.press("join");
+    await app.waitFor("leave");
+    await coHost.join(link);
+    await app.press("record");
+    await app.press("record-audio");
+    await allAreTold([app, coHost], notices.audio);
+    const warning = "この会議は録画中です。参加すると、あなたの音声と映像も記録されます。";
+    await own.page.goto(link);
+    await until("a warning for who has not joined yet", async () => (await own.warning()) === warning);
+    await sleep(1000);
+    for (const person of [app, coHost]) assert.equal(await person.noticeOfTexts(), "", person.name);
+    await app.press("recording");
+    await app.press("record-stop");
+    await allAreTold([app, coHost], "");
+    await coHost.leave();
+    await app.press("leave");
+    await app.press("home");
+    await app.waitFor("home-page");
   });
 
   it("needs no code of somebody who registers with a link, in the app and in the web client", async () => {
@@ -1250,6 +1445,11 @@ describe("all of it", () => {
       [loginOfC.email]: [register, register],
       [loginOfF.email]: [register],
     });
+  });
+
+  it("has sent nothing more to the services for transcripts since the last one that somebody wanted", () => {
+    assert.deepEqual(stack.services.sent, allSent);
+    assert.deepEqual(stack.services.complaints, []);
   });
 
   it("has used everything that the server can do for the app", () => {

@@ -41,12 +41,12 @@ pnpm --filter @clowdermeet/web licenses list --prod
 
 ## ライセンスごとのまとめ
 
-2026年12月の `Cargo.lock` では、サーバーとデスクトップアプリが使う他者の Rust のライブラリは552個です。
+2026年12月の `Cargo.lock` では、サーバーとデスクトップアプリが使う他者の Rust のライブラリは558個です。
 
 | ライセンス | 数 | 例 |
 |---|---|---|
-| MIT。または、MIT を選べるもの | 460 | tokio、axum、serde、sqlx、argon2、lettre、rustls、chelys-aac |
-| Apache-2.0。または、Apache-2.0 を選べるもの | 40 | livekit、gpui、gpui-kit、prost |
+| MIT。または、MIT を選べるもの | 464 | tokio、axum、serde、sqlx、argon2、lettre、rustls、chelys-aac |
+| Apache-2.0。または、Apache-2.0 を選べるもの | 42 | livekit、gpui、gpui-kit、prost、anthropic |
 | Unicode-3.0 | 22 | ICU4X（icu_*、zerovec など） |
 | MPL-2.0 | 8 | symphonia、progenitor-client、option-ext |
 | BSD-3-Clause、BSD-2-Clause | 6 | subtle、exr、lebe、tiny-skia、arrayref |
@@ -105,6 +105,23 @@ find target -path '*livekit_webrtc*' -name LICENSE.md
 | 使わない。上のライブラリが選べる機能のために、`Cargo.lock` に名前だけがある | asn1-rs、asn1-rs-derive、asn1-rs-impl、bit-vec、der-parser、minimal-lexical、oid-registry、rusticata-macros、time-macros、x509-parser | MIT OR Apache-2.0。minimal-lexical には、Go から来た BSD-3-Clause の部分もある |
 | 同じ | nom 7、synstructure 0.13 | MIT |
 | 同じ | untrusted 0.7 | ISC |
+
+### 発言録と要約のためのライブラリ
+
+サーバーは、発言録と要約のために設定されたサービスに HTTPS でつなぎます。そのために、次のライブラリがサーバーに入ります。デスクトップアプリには入りません。
+
+| ライブラリ | ライセンス |
+|---|---|
+| anthropic、anthropic-wire-derive | Apache-2.0。Copyright 2026 Anthropic PBC |
+| hyper-rustls | Apache-2.0 OR ISC OR MIT |
+| rustls-platform-verifier、system-configuration、system-configuration-sys | MIT OR Apache-2.0 |
+
+次のものは、渡すバイナリには入りません。ブラウザ、Android、Windows のためのもので、`Cargo.lock` に名前だけがあります。
+
+| ライブラリ | ライセンス |
+|---|---|
+| gloo-timers、send_wrapper、jni、jni-macros、rustls-platform-verifier-android、simd_cesu8、windows-link 0.100 | MIT OR Apache-2.0 |
+| webpki-root-certs | CDLA-Permissive-2.0 |
 
 ### AWS-LC
 

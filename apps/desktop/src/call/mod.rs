@@ -14,7 +14,9 @@ pub mod synthetic;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use clowdermeet_protocol::{GuestEntry, ParticipantId, RecordingAccess, RecordingState, Role};
+use clowdermeet_protocol::{
+    GuestEntry, ParticipantId, RecordingAccess, RecordingState, Role, TextServices,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::permission::{self, Permission};
@@ -258,6 +260,8 @@ pub struct CallState {
     pub guest_entry: GuestEntry,
     /// Who may see the recordings. The same.
     pub recording_access: RecordingAccess,
+    /// Where audio and words may go once something is recorded. None on a server that makes no transcripts.
+    pub text_services: Option<TextServices>,
     /// Ours.
     pub camera: Camera,
     /// We show our screen.

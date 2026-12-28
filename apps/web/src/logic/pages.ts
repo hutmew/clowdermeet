@@ -1,5 +1,5 @@
 import type { MouseEvent } from "react";
-import type { RoomId } from "../generated/protocol";
+import type { RecordingId, RoomId } from "../generated/protocol";
 import type { NewEmailState, ProofState } from "./proof";
 
 /** The addresses of the pages. */
@@ -21,6 +21,9 @@ export const pages = {
   /** The same right after it was made. */
   created: (room: RoomId) => `/meetings/${encodeURIComponent(room)}#created`,
   recordings: (room: RoomId) => `/meetings/${encodeURIComponent(room)}/recordings`,
+  /** What was said in one of them. */
+  transcript: (room: RoomId, recording: RecordingId) =>
+    `/meetings/${encodeURIComponent(room)}/recordings/${encodeURIComponent(recording)}`,
 };
 
 /** What a page of a proof can be given on the way there. */

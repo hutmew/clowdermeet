@@ -34,13 +34,15 @@ type Props = {
   onChange: (draft: RoomDraft) => void;
   /** What there is for changing `draft.invited`. Creating works without `people`. */
   inviting: InvitedChanges;
+  /** See `AccessChoice`. */
+  texts: boolean;
   creating: boolean;
   error: string | null;
   /** Also invites whoever has the address that still stands in the field. */
   onCreate: () => void;
 };
 
-export function CreateView({ account, draft, onChange, inviting, creating, error, onCreate }: Props) {
+export function CreateView({ account, draft, onChange, inviting, texts, creating, error, onCreate }: Props) {
   const { title, invited, guestEntry, access } = draft;
   const change = (part: Partial<RoomDraft>) => onChange({ ...draft, ...part });
   const form = useRef<HTMLFormElement>(null);
@@ -75,7 +77,7 @@ export function CreateView({ account, draft, onChange, inviting, creating, error
           />
           <InvitedPeople invited={invited} changes={inviting} />
           <GuestEntryChoice value={guestEntry} onChange={(entry) => change({ guestEntry: entry })} />
-          <AccessChoice value={access} onChange={(next) => change({ access: next })} />
+          <AccessChoice value={access} texts={texts} onChange={(next) => change({ access: next })} />
           {error && <Notice problem>{error}</Notice>}
           <SubmitButton busy={creating && "作成しています…"}>作成する</SubmitButton>
         </form>

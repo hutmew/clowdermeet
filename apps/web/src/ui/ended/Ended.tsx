@@ -1,9 +1,11 @@
 import { useEffect, useState, type ComponentProps } from "react";
-import type { JoinResponse, RecordingAccess, Role } from "../../generated/protocol";
+import type { JoinResponse, RecordingAccess, RecordingId, Role } from "../../generated/protocol";
 import type { EndReason } from "../../media";
 import { useSay } from "../parts/Toast";
-import { Files, useRecordings } from "../records/Recordings";
+import { Files } from "../records/Files";
+import { findRecording, useRecordings } from "../records/Recordings";
 import { RecordsView } from "../records/RecordsView";
+import { Transcript } from "../transcript/Transcript";
 import { EndedView } from "./EndedView";
 
 /** How the call ended, and how it stood with this person until then. */
@@ -33,55 +35,86 @@ function Removed(page: Page) {
   return <EndedView {...page} files={null} />;
 }
 
-/** The list stands below, and also on a page of its own. */
+/** The list stands below, and also on a page of its own. From both one gets to the transcripts. */
 function WithRecords({ join, ending: { role, access }, page }: Omit<Props, "onRejoin"> & { page: Page }) {
-  const listing = useRecordings({ roomId: join.room_id, session: join.session_token, role, access });
-  const [showsRecords, openRecords] = useRecordsPage();
-  useNewPage(showsRecords);
+  const { room_title: title } = join;
+  const whose = { roomId: join.room_id, session: join.session_token, role };
+  const recorded = useRecordings({ ...whose, access });
+  const { step, openRecords, openTranscript } = useSteps();
+  useNewPage(step);
 
-  if (showsRecords && listing) {
+  const recording = recorded && findRecording(recorded.listing, step.transcript);
+  const back = () => window.history.back();
+  if (recording) {
     return (
-      <RecordsView
-        title={join.room_title}
-        files={<Files listing={listing} />}
-        onBack={() => window.history.back()}
+      <Transcript
+        {...whose}
+        recording={recording}
+        services={recorded.services}
+        place={{ kind: "page", title }}
+        onBack={back}
+        onChanged={recorded.refresh}
       />
     );
   }
-  return (
-    <EndedView
-      {...page}
-      onOpenRecords={listing ? openRecords : undefined}
-      files={listing && <Files listing={listing} titled />}
-    />
-  );
+  const files = (titled?: boolean) =>
+    recorded && (
+      <Files
+        {...whose}
+        listing={recorded.listing}
+        titled={titled}
+        onOpen={openTranscript}
+        onChanged={recorded.refresh}
+      />
+    );
+  if (step.records && recorded) return <RecordsView title={title} files={files()} onBack={back} />;
+  return <EndedView {...page} onOpenRecords={recorded ? openRecords : undefined} files={files(true)} />;
 }
 
-/** Each page begins at its top, without a notice that belonged to the one before. */
-function useNewPage(which?: unknown) {
+/**
+ * Each page begins at its top, without a notice that belonged to the one before. Only on the way between a transcript
+ * and the list it stays: there it says what became of the transcript.
+ */
+function useNewPage({ records, transcript }: Step = {}) {
   const say = useSay();
   useEffect(() => {
     document.getElementById("root")?.scrollTo(0, 0);
+  }, [records, transcript]);
+  useEffect(() => {
     say("");
-  }, [which, say]);
+  }, [records, say]);
 }
 
-/** A step in the browser's history, so that its Back button leads from there to here and not out of the app. */
-function useRecordsPage(): [boolean, () => void] {
-  const [open, setOpen] = useState(false);
+/** How far somebody has gone from the page after the call. The transcript stands behind the list. */
+type Step = { records?: true; transcript?: RecordingId };
+
+/** Steps in the browser's history, so that its Back button leads from there to here and not out of the app. */
+function useSteps() {
+  const [step, setStep] = useState<Step>({});
   useEffect(() => {
-    // After a reload of that page the history still says so, but the person has been in the call since.
-    const { records, ...state } = (window.history.state ?? {}) as { records?: true };
+    const read = () => (window.history.state ?? {}) as Step;
+    // After a reload of such a page the history still says so, but the person has been in the call since.
+    const { records, transcript, ...state } = read();
     if (records) window.history.replaceState(state, "");
-    const follow = () => setOpen(Boolean((window.history.state as { records?: true } | null)?.records));
+    const follow = () => {
+      const { records, transcript } = read();
+      setStep({ records, transcript });
+    };
     window.addEventListener("popstate", follow);
     return () => window.removeEventListener("popstate", follow);
   }, []);
-  return [
-    open,
-    () => {
-      window.history.pushState({ ...window.history.state, records: true }, "");
-      setOpen(true);
+
+  function go(next: Step) {
+    window.history.pushState({ ...window.history.state, ...next }, "");
+    setStep(next);
+  }
+  return {
+    step,
+    openRecords: () => go({ records: true }),
+    openTranscript(transcript: RecordingId) {
+      // The way back leads to the list also from there.
+      if (!step.records) go({ records: true });
+      go({ records: true, transcript });
     },
-  ];
+  };
 }

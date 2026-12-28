@@ -18,6 +18,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{AppendHeaders, IntoResponse};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use clowdermeet_protocol::unseen::{shows_nothing, turns_text_around};
 use clowdermeet_protocol::{
     Account, AccountId, AccountList, AppChangePasswordRequest, AppLoginApproval, AppLoginCode,
     AppLoginRequest, AppLoginResponse, AppLoginTokenRequest, AppLoginVerifier,
@@ -201,7 +202,8 @@ pub fn required_address_of_ones_own(app: &App, typed: &str) -> Result<String, Fa
     address_of_ones_own(typed, app.has_mail()).ok_or_else(no_mail_address)
 }
 
-/// The name of an account. One that is typed for a single meeting proves nothing, and is taken as it is.
+/// The name of an account. One that is typed for a single meeting proves nothing, and is taken as it is if there is
+/// something to see.
 pub fn required_name(typed: &str) -> Result<String, Failure> {
     let name = text(typed, "display_name", MAX_NAME_CHARS)?;
     if name.chars().any(turns_text_around) {
@@ -209,43 +211,7 @@ pub fn required_name(typed: &str) -> Result<String, Failure> {
             "display_name has a character that changes the direction of the text",
         ));
     }
-    if name.chars().all(|c| c.is_whitespace() || shows_nothing(c)) {
-        return Err(Failure::invalid("nothing of display_name can be seen"));
-    }
     Ok(name)
-}
-
-/// What Unicode calls Bidi_Control. With one of these a name can read like another one that has other letters.
-fn turns_text_around(c: char) -> bool {
-    matches!(
-        c,
-        '\u{61C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-/// What Unicode calls default ignorable, and the braille letter without a dot.
-fn shows_nothing(c: char) -> bool {
-    matches!(
-        c,
-        '\u{AD}'
-            | '\u{34F}'
-            | '\u{61C}'
-            | '\u{115F}'..='\u{1160}'
-            | '\u{17B4}'..='\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{2800}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF0}'..='\u{FFF8}'
-            | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
 }
 
 /// Our own words for a browser and its system, so that nothing a stranger sends gets into somebody's list.

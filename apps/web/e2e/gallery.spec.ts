@@ -1,6 +1,6 @@
 // Every view stands by itself, whatever the server and the devices do. See src/gallery. This file alone runs without
 // scripts/with-stack.sh.
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { names, sizeOf } from "../src/gallery/names";
 import { violations } from "./axe";
 
@@ -29,6 +29,8 @@ for (const [screen, list] of Object.entries(names)) {
 }
 
 test("nor do the views that the design does not have", async ({ page }) => {
+  // One of them has the thousands of lines of a long recording, and all are looked at.
+  test.slow();
   await page.goto("/gallery");
   const list = page.locator("section").filter({ has: page.getByRole("heading", { name: "デザインにない表示" }) });
   const additions = await list.getByRole("link").allInnerTexts();
@@ -91,6 +93,33 @@ const withRegistering = {
 
 for (const [screen, list] of Object.entries(withRegistering)) {
   test(`with registering, the views of ${screen} are there and fit into small windows`, ({ page }) =>
+    fit(page, list, [[370, 600], [320, 600]]));
+}
+
+// What came with transcripts: the list of the recordings, the view of one, its questions, and what people are told.
+const withTranscripts = {
+  "the two fields": "parts-fields",
+  "the longer hint": "create create-added meeting meeting-many",
+  "the list of recordings": `records-texts records-texts-guest records-texts-stop records-texts-stop-again
+    records-texts-no-service`,
+  "a transcript": `transcript transcript-guest transcript-none transcript-waiting transcript-working transcript-silent
+    transcript-failed transcript-failed-limit transcript-failed-changed transcript-holes transcript-loading
+    transcript-load-failed transcript-playing transcript-long transcript-long-words`,
+  "a transcript with a new one beside it": `transcript-again-waiting transcript-again-working transcript-again-failed
+    transcript-parts-working transcript-parts-failed`,
+  "the lines of a transcript": `transcript-lines transcript-search transcript-search-none transcript-replace
+    transcript-correcting transcript-correcting-late`,
+  "a summary": `transcript-summary-none transcript-summary-none-untold transcript-summary-working
+    transcript-summary-working-old transcript-summary-old transcript-summary-failed transcript-summary-short`,
+  "the questions about a transcript": `transcript-ask transcript-ask-untold transcript-ask-summary-untold
+    transcript-ask-no-summary transcript-ask-errors transcript-ask-changed transcript-ask-again transcript-delete
+    transcript-summary-again transcript-summary-delete`,
+  "a call that is recorded": "room-told room-told-three room-reading",
+  "the page before a call that is recorded": "prejoin-recording-told",
+};
+
+for (const [screen, list] of Object.entries(withTranscripts)) {
+  test(`with transcripts, the views of ${screen} are there and fit into small windows`, ({ page }) =>
     fit(page, list, [[370, 600], [320, 600]]));
 }
 
@@ -266,6 +295,106 @@ test("a question with a password asks for it, and has its field ready after a wr
   // It is selected, so typing replaces it.
   await page.keyboard.type("x");
   await expect(field).toHaveValue("x");
+});
+
+test("a field for one line that wraps has no line breaks, and grows with what stands in it", async ({ page }) => {
+  await open(page, "parts-fields");
+  const [empty, full, late] = await page.getByRole("textbox", { name: "発言" }).all();
+  const height = async (field: Locator) => (await field.boundingBox())!.height;
+  const [one, several] = [await height(empty!), await height(full!)];
+  expect(several).toBeGreaterThan(one * 1.5);
+  await empty!.fill("あ".repeat(500));
+  expect(await height(empty!)).toBeGreaterThan(several);
+  for (const field of [empty!, full!, late!]) {
+    expect(await field.evaluate((area) => area.scrollHeight - area.clientHeight)).toBeLessThanOrEqual(0);
+  }
+
+  // What comes from elsewhere can have some. The cursor stays where it was.
+  await full!.fill("前後");
+  await full!.press("ArrowLeft");
+  await page.keyboard.insertText("一行目\n二行目");
+  await page.keyboard.insertText("と");
+  await expect(full!).toHaveValue("前一行目 二行目と後");
+  await expect(late!).toHaveAccessibleDescription("空にして変更すると、この発言は消えます。");
+  expect(await late!.getAttribute("aria-invalid")).toBe("true");
+});
+
+test("in a field for one line Return takes it and Escape gives it up, but not while a word is composed", async ({ page }) => {
+  await open(page, "parts-fields");
+  const field = page.getByRole("textbox", { name: "発言" }).last();
+  /** Whether somebody around the field would still do something with the last key. */
+  await page.evaluate(() =>
+    document.addEventListener("keydown", (event) => (document.body.dataset.free = String(!event.defaultPrevented))),
+  );
+  const isFree = () => page.evaluate(() => document.body.dataset.free);
+  await field.fill("一度目");
+  await field.press("Enter");
+  await expect(field).toHaveValue("一度目");
+  expect(await isFree()).toBe("false");
+  await field.fill("二度目");
+  await field.press("Escape");
+  await expect(field).toHaveValue("一度目");
+  expect(await isFree()).toBe("false");
+
+  const keys = await page.context().newCDPSession(page);
+  await field.press("End");
+  await keys.send("Input.imeSetComposition", { text: "です", selectionStart: 2, selectionEnd: 2 });
+  await expect(field).toHaveValue("一度目です");
+  for (const key of ["Escape", "Enter"]) {
+    await keys.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key, code: key });
+    expect(await isFree(), key).toBe("true");
+  }
+  await expect(field).toHaveValue("一度目です");
+  await keys.send("Input.insertText", { text: "です" });
+  // Safari tells of the key that took the word only afterwards, with this number and nothing else.
+  await field.dispatchEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true });
+  expect(await isFree()).toBe("true");
+  // So nothing of that was taken.
+  await field.press("Escape");
+  await expect(field).toHaveValue("一度目");
+});
+
+test("a field of several lines keeps them, and says what is wrong with them", async ({ page }) => {
+  await open(page, "parts-fields");
+  const [empty, , wrong] = await page.getByRole("textbox", { name: "名前や用語（任意）" }).all();
+  await empty!.click();
+  await page.keyboard.type("図鑑");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("用水路");
+  await expect(empty!).toHaveValue("図鑑\n用水路");
+  await expect(empty!).toHaveAccessibleDescription(/^番組名、人の名前、専門用語など/);
+  await expect(wrong!).toHaveAttribute("aria-invalid", "true");
+  await expect(page.getByRole("alert").first()).toHaveText(/^名前や用語には/);
+});
+
+test("a recording plays from a second that was asked for, also before the browser knows the file", async ({ page }) => {
+  await open(page, "part-menu");
+  await page.evaluate((path) => import(path), "/e2e/player-page.tsx");
+  const audio = page.locator("audio");
+  const press = (name: string) => page.getByRole("button", { name, exact: true }).click();
+  const second = () => audio.evaluate(({ currentTime, paused }: HTMLAudioElement) => (paused ? -1 : currentTime));
+  const isAt = async (from: number) => {
+    // It goes on from there, and has not begun anywhere else.
+    await expect.poll(second, `from ${from}`).toBeGreaterThan(from + 0.2);
+    expect(await second(), `from ${from}`).toBeLessThan(from + 8);
+    await expect(page.getByRole("button", { name: "再生を一時停止" })).toBeVisible();
+  };
+
+  await press("file 1 at 40");
+  // The place is right at once, whatever the browser still has to load.
+  await expect(page.getByRole("slider", { name: "再生位置" })).toHaveAttribute("aria-valuetext", /^0:4\d \/ 1:00$/);
+  await isAt(40);
+  await press("file 1 at 10");
+  await isAt(10);
+  await press("再生を一時停止");
+  await expect(page.getByRole("button", { name: "再生を再開" })).toBeVisible();
+  await press("file 1 at 40");
+  await isAt(40);
+  await press("file 2 at 10");
+  await isAt(10);
+  await expect(audio).toHaveCount(1);
+  await press("file 1 at 0");
+  await isAt(0);
 });
 
 test("four choices stand in one line at 320 pixels, and one that is switched off cannot be chosen", async ({ page }) => {

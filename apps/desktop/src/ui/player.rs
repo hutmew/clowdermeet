@@ -1,5 +1,5 @@
 //! What plays a recording: its picture, and the controls below it. They are the same below a row of the list and in full
-//! screen.
+//! screen. Of all that play something one has a player, see `HasPlayer`.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -10,10 +10,10 @@ use gpui_kit::accesskit::ActionData;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AccessibleAction, AnyElement, App, Context, Div, EventEmitter, FocusHandle, HitboxBehavior,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Orientation, Pixels, Point, Rgba, Role, SharedString, Subscription, Task, TestSupportExt as _,
-    Window, canvas, div, px, relative, surface,
+    AccessibleAction, AnyElement, App, Context, Div, EntityId, EventEmitter, FocusHandle, Global,
+    HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Orientation, Pixels, Point, Rgba, Role, SharedString, Subscription, Task,
+    TestSupportExt as _, Window, canvas, div, px, relative, surface,
 };
 
 use super::button::{Button, Skin, focus_ring};
@@ -43,6 +43,34 @@ pub struct Source {
     pub seconds: f64,
 }
 
+/// Whoever opens a player at times. One file plays at a time, in all windows.
+pub trait HasPlayer: Sized + 'static {
+    /// Something else plays now, so this one drops its player.
+    fn let_go(&mut self, cx: &mut Context<Self>);
+}
+
+/// Whoever has opened the last player, and how it lets go of that.
+#[derive(Default)]
+struct Plays(Option<(EntityId, LetGo)>);
+
+type LetGo = Box<dyn Fn(&mut App)>;
+
+impl Global for Plays {}
+
+/// For whoever is about to open a player. If somebody else had one, it is gone after this. Their own one they drop
+/// themselves.
+pub fn stop_others<Whoever: HasPlayer>(cx: &mut Context<Whoever>) {
+    let (id, this) = (cx.entity_id(), cx.weak_entity());
+    let let_go = move |cx: &mut App| {
+        let _ = this.update(cx, Whoever::let_go);
+    };
+    let plays = cx.default_global::<Plays>();
+    let before = plays.0.replace((id, Box::new(let_go)));
+    if let Some((_, let_go)) = before.filter(|(other, _)| *other != id) {
+        let_go(cx);
+    }
+}
+
 /// Plays one file, from the moment when it is made until it is dropped.
 pub struct PlayerView {
     source: Source,
@@ -69,6 +97,11 @@ pub struct PlayerView {
 pub struct Failed;
 
 impl EventEmitter<Failed> for PlayerView {}
+
+/// It is at another place, or it has begun or stopped to play. While it plays it says so ten times a second.
+pub struct Moved;
+
+impl EventEmitter<Moved> for PlayerView {}
 
 /// Where a player is heard. It stays like that for its whole life.
 struct Way {
@@ -131,9 +164,11 @@ struct Shown {
 }
 
 impl PlayerView {
-    /// It plays at once. `opener` is what somebody has pressed for that.
+    /// It plays at once, from the second `begin` on. `opener` is what somebody has pressed for that. Call `stop_others`
+    /// before.
     pub fn new(
         source: Source,
+        begin: f64,
         opener: FocusHandle,
         shared: Shared,
         window: &mut Window,
@@ -164,7 +199,7 @@ impl PlayerView {
             }),
         ];
         let way = Way::now(shared.calls.read(cx));
-        let player = open(&source, &shared, cx);
+        let player = open(&source, begin, &shared, cx);
         let late_pictures = match source.file.kind {
             RecordingFileKind::CompositeVideo => Self::look_for_late_pictures(cx),
             _ => Task::ready(()),
@@ -207,6 +242,7 @@ impl PlayerView {
     fn hear(&mut self, playback: Playback, cx: &mut Context<Self>) {
         let before = (self.playback.state, self.shown());
         self.playback = playback;
+        cx.emit(Moved);
         if playback.state == PlayState::Failed {
             cx.emit(Failed);
         }
@@ -252,6 +288,11 @@ impl PlayerView {
         matches!(self.playback.state, PlayState::Opening | PlayState::Playing)
     }
 
+    /// Where it is.
+    pub fn second(&self) -> f64 {
+        self.playback.at
+    }
+
     fn has_pictures(&self) -> bool {
         self.source.file.kind == RecordingFileKind::CompositeVideo
     }
@@ -283,26 +324,36 @@ impl PlayerView {
         };
         self.way = Way::now(self.shared.calls.read(cx));
         self.is_astray = false;
-        self.player = open(&self.source, &self.shared, cx);
+        self.player = open(&self.source, place, &self.shared, cx);
         self._news = Self::listen(&*self.player, cx);
-        if place > 0. {
-            self.player.go_to(place);
+    }
+
+    /// If it does not play already. After `go_to` it goes on from there.
+    pub fn play(&mut self, cx: &mut Context<Self>) {
+        if !self.runs() {
+            self.toggle(cx);
         }
     }
 
-    fn go_to(&mut self, second: u64, cx: &mut Context<Self>) {
+    /// Exactly there, and it goes on or stands still as before. After its end it stands still.
+    pub fn go_to(&mut self, second: f64, cx: &mut Context<Self>) {
+        self.player.go_to(second.max(0.));
+        self.read(cx);
+    }
+
+    /// The mark on the line stands at whole seconds, and it can be there already.
+    fn move_mark(&mut self, second: u64, cx: &mut Context<Self>) {
         let Shown { at, end } = self.shown();
         let second = second.min(end);
         if second != at {
-            self.player.go_to(second as f64);
-            self.read(cx);
+            self.go_to(second as f64, cx);
         }
     }
 
     /// `share` of the whole length.
     fn go_to_share(&mut self, share: f32, cx: &mut Context<Self>) {
         let end = self.shown().end;
-        self.go_to((f64::from(share) * end as f64).round() as u64, cx);
+        self.move_mark((f64::from(share) * end as f64).round() as u64, cx);
     }
 
     /// The same keys as for a slider in a browser.
@@ -321,7 +372,7 @@ impl PlayerView {
             "end" => end,
             _ => return,
         };
-        self.go_to(second, cx);
+        self.move_mark(second, cx);
         cx.stop_propagation();
     }
 
@@ -514,11 +565,11 @@ impl PlayerView {
                 let _ = this.update(cx, |this, cx| act(this, data, cx));
             }
         };
-        let forward = act(|this, _, cx| this.go_to(this.shown().at + 1, cx));
-        let back = act(|this, _, cx| this.go_to(this.shown().at.saturating_sub(1), cx));
+        let forward = act(|this, _, cx| this.move_mark(this.shown().at + 1, cx));
+        let back = act(|this, _, cx| this.move_mark(this.shown().at.saturating_sub(1), cx));
         let set = act(|this, data, cx| {
             if let Some(ActionData::NumericValue(second)) = data {
-                this.go_to(second.max(0.) as u64, cx);
+                this.move_mark(second.max(0.) as u64, cx);
             }
         });
         div()
@@ -706,8 +757,17 @@ fn now(player: &dyn Player) -> Playback {
     *player.watch().borrow()
 }
 
-fn open(source: &Source, shared: &Shared, cx: &mut Context<PlayerView>) -> Rc<dyn Player> {
-    shared.play(source.of.clone(), source.file.clone(), source.seconds, cx)
+fn open(
+    source: &Source,
+    begin: f64,
+    shared: &Shared,
+    cx: &mut Context<PlayerView>,
+) -> Rc<dyn Player> {
+    let player = shared.play(source.of.clone(), source.file.clone(), source.seconds, cx);
+    if begin > 0. {
+        player.go_to(begin);
+    }
+    player
 }
 
 const BLACK: Rgba = theme::hex(0x000000ff);

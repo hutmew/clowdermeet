@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{ParticipantId, RecordingId, UnixMillis};
+use crate::{ParticipantId, RecordingId, RecordingTexts, TextServices, UnixMillis};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +84,8 @@ impl RecordingState {
 #[ts(export_to = "protocol.ts")]
 pub struct RecordingList {
     pub recordings: Vec<RecordingSummary>,
+    /// Null on a server that makes no transcripts. Some from before can be there all the same.
+    pub text_services: Option<TextServices>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -98,6 +100,8 @@ pub struct RecordingSummary {
     pub interrupted: bool,
     /// Those that are finished. A video is added when it is.
     pub files: Vec<RecordingFile>,
+    /// What there is of it as text, for whoever asks.
+    pub texts: RecordingTexts,
 }
 
 /// What became of the video of a recording that has been stopped.

@@ -1,18 +1,20 @@
-//! The recordings of a meeting: which there are, playing them, and saving them. The same list stands on the page
-//! 録画一覧, on the page after a call, and in the panel of a call.
+//! The recordings of a meeting: which there are, playing them, saving them, and the way to what was said in them. The same
+//! list stands on the page 録画一覧, on the page after a call, and in the panel of a call.
+
+mod texts;
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use clowdermeet_protocol::{
-    ErrorCode, RecordingAccess, RecordingFile, RecordingFileKind, RecordingList, RecordingSummary,
-    Role,
+    ErrorCode, RecordingAccess, RecordingFile, RecordingFileKind, RecordingId, RecordingList,
+    RecordingSummary, Role, TextServices,
 };
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Global, Pixels, Role as Aria, SharedString,
-    Subscription, Task, TestSupportExt as _, WeakEntity, Window, canvas, div, px,
+    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Pixels, Role as Aria,
+    ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _, Window, canvas, div, px,
 };
 
 use super::button::{Button, Skin};
@@ -20,15 +22,17 @@ use super::dates::date_and_time;
 use super::icon::{self, Icon};
 use super::page::{hint, problem};
 use super::parts::tag;
-use super::player::{Failed, PlayerView, Source};
+use super::player::{Failed, HasPlayer, PlayerView, Source, stop_others};
 use super::shared::Shared;
 use super::space::Space;
 use super::text::spaced;
 use super::theme::{self, Type, Typed as _};
-use super::words::{RECORDINGS, records as words};
+use super::words::{RECORDINGS, records as words, transcript};
 use crate::api::Failure;
 use crate::backend::{FileOf, RecordingsOf};
 use crate::saving::Saving;
+pub use texts::Opens;
+use texts::{Over, Reads};
 
 /// A recording gets its files one after the other, and the video last of all.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
@@ -41,6 +45,8 @@ pub struct Files {
     of: RecordingsOf,
     right: Right,
     place: Place,
+    /// Of the page or the panel around it.
+    scroll: ScrollHandle,
     shared: Shared,
     /// None while there is nothing that this person may know of.
     listing: Option<Listing>,
@@ -50,6 +56,17 @@ pub struct Files {
     not_played: Option<FileOf>,
     /// The buttons that play a file. They get the keyboard back when its player goes away.
     openers: HashMap<FileOf, FocusHandle>,
+    /// The buttons in the row of what was said in each. Whichever is the first one there has the first of these.
+    rows: HashMap<RecordingId, [FocusHandle; 2]>,
+    /// See the method of this name.
+    heading: FocusHandle,
+    /// The row to which somebody has just come back. It may be out of sight.
+    sought: Option<RecordingId>,
+    /// Stands in place of the list, which goes on being asked for.
+    reads: Option<Reads>,
+    over: Option<Over>,
+    /// This one could not be stopped, and why.
+    not_stopped: Option<(RecordingId, SharedString)>,
     asking: Task<()>,
     _saving: Subscription,
 }
@@ -63,6 +80,8 @@ enum Listing {
     },
     Here {
         recordings: Vec<RecordingSummary>,
+        /// What makes texts of them now.
+        services: Option<TextServices>,
         /// The last try failed, so these are from before.
         problem: Option<SharedString>,
     },
@@ -97,19 +116,23 @@ pub enum Place {
     Panel,
 }
 
-/// The list that has opened the last player. One file plays at a time, in all windows.
-#[derive(Default)]
-struct Plays(Option<WeakEntity<Files>>);
+impl EventEmitter<Opens> for Files {}
 
-impl Global for Plays {}
+impl HasPlayer for Files {
+    fn let_go(&mut self, cx: &mut Context<Self>) {
+        self.close();
+        cx.notify();
+    }
+}
 
 impl Files {
     pub fn new(
         of: RecordingsOf,
         right: Right,
         place: Place,
+        scroll: ScrollHandle,
         shared: Shared,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut files = Self {
@@ -117,19 +140,26 @@ impl Files {
             of,
             right,
             place,
+            scroll,
             shared,
             listing: right.is_given().then_some(Listing::Loading),
             open: None,
             not_played: None,
             openers: HashMap::new(),
+            rows: HashMap::new(),
+            heading: cx.focus_handle(),
+            sought: None,
+            reads: None,
+            over: None,
+            not_stopped: None,
             asking: Task::ready(()),
         };
-        files.look_again(cx);
+        files.look_again(window, cx);
         files
     }
 
-    /// Whoever loses the right stops hearing and seeing whatever is playing.
-    pub fn set_right(&mut self, right: Right, cx: &mut Context<Self>) {
+    /// Whoever loses the right stops hearing and seeing whatever is playing, and reading what was said.
+    pub fn set_right(&mut self, right: Right, window: &mut Window, cx: &mut Context<Self>) {
         if self.right == right {
             return;
         }
@@ -139,16 +169,18 @@ impl Files {
             (true, false) => {
                 self.listing = None;
                 self.close();
+                self.forget_texts(window, cx);
             }
-            (false, true) => self.load(cx),
-            _ => {}
+            (false, true) => self.load(window, cx),
+            _ => self.follow_texts(window, cx),
         }
         cx.notify();
     }
 
     /// Asks the server again, now and from then on again and again. For instance a recording has just ended.
-    pub fn look_again(&mut self, cx: &mut Context<Self>) {
-        self.asking = cx.spawn(async move |this, cx| {
+    pub fn look_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An answer that is still on its way would bring back what was before.
+        self.asking = cx.spawn_in(window, async move |this, cx| {
             let mut wait = ASK_AGAIN;
             loop {
                 let Ok(answer) = this.update(cx, |this, _| {
@@ -157,7 +189,8 @@ impl Files {
                     return;
                 };
                 let answer = answer.await;
-                let Ok(is_in_vain) = this.update(cx, |this, cx| this.take(answer, cx)) else {
+                let taken = this.update_in(cx, |this, window, cx| this.take(answer, window, cx));
+                let Ok(is_in_vain) = taken else {
                     return;
                 };
                 if !is_in_vain {
@@ -169,18 +202,23 @@ impl Files {
         });
     }
 
-    fn load(&mut self, cx: &mut Context<Self>) {
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.listing = Some(Listing::Loading);
-        self.look_again(cx);
+        self.look_again(window, cx);
         cx.notify();
     }
 
     /// True if this person may not see the list. Asking goes on, because the host may allow it again.
-    fn take(&mut self, answer: Result<RecordingList, Failure>, cx: &mut Context<Self>) -> bool {
+    fn take(
+        &mut self,
+        answer: Result<RecordingList, Failure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         cx.notify();
         let failure = match answer {
-            Ok(RecordingList { recordings }) => {
-                self.show(recordings, cx);
+            Ok(list) => {
+                self.show(list, window, cx);
                 return false;
             }
             Err(failure) => failure,
@@ -196,10 +234,12 @@ impl Files {
             refusal
         {
             self.close();
+            self.close_player_of_texts(cx);
         }
         let always_may = self.right.role.can_see_recordings(RecordingAccess::Hosts);
         if refusal == Some(ErrorCode::Forbidden) && !always_may {
             self.listing = None;
+            self.forget_texts(window, cx);
             return true;
         }
         let is_over = refusal == Some(ErrorCode::Unauthorized);
@@ -224,7 +264,11 @@ impl Files {
         false
     }
 
-    fn show(&mut self, mut recordings: Vec<RecordingSummary>, cx: &mut Context<Self>) {
+    fn show(&mut self, list: RecordingList, window: &mut Window, cx: &mut Context<Self>) {
+        let RecordingList {
+            mut recordings,
+            text_services: services,
+        } = list;
         recordings.sort_by_key(|recording| std::cmp::Reverse(recording.started_at.0));
         for recording in &mut recordings {
             recording.files.sort_by_key(|file| match file.kind {
@@ -248,10 +292,13 @@ impl Files {
         if !self.open.as_ref().is_none_or(is_there) {
             self.close();
         }
-        self.listing = Some(Listing::Here {
+        let before = self.listing.replace(Listing::Here {
             recordings,
+            services,
             problem: None,
         });
+        self.follow_texts(window, cx);
+        self.keep_keyboard(before.as_ref(), window, cx);
     }
 
     fn file_of(&self, recording: &RecordingSummary, file: &RecordingFile) -> FileOf {
@@ -303,19 +350,12 @@ impl Files {
         }
         self.not_played = None;
         self.close();
-        let this = cx.weak_entity();
-        let before = cx.default_global::<Plays>().0.replace(this.clone());
-        if let Some(other) = before.filter(|other| *other != this) {
-            let _ = other.update(cx, |other, cx| {
-                other.close();
-                cx.notify();
-            });
-        }
+        stop_others(cx);
         let of = source.of.clone();
         let opener = self.openers.entry(of.clone());
         let opener = opener.or_insert_with(|| cx.focus_handle()).clone();
         let shared = self.shared.clone();
-        let player = cx.new(|cx| PlayerView::new(source, opener, shared, window, cx));
+        let player = cx.new(|cx| PlayerView::new(source, 0., opener, shared, window, cx));
         let subscriptions = [
             cx.observe(&player, |_, _, cx| cx.notify()),
             cx.subscribe(&player, move |this, _, Failed, cx| {
@@ -345,12 +385,13 @@ impl Files {
                         .min_h(px(38.))
                         .px(px(15.))
                         .child("再読み込み")
-                        .on_click(cx.listener(|this, _, _, cx| this.load(cx)))
+                        .on_click(cx.listener(|this, _, window, cx| this.load(window, cx)))
                 });
                 empty("files-problem", Icon::Info, text.clone(), Aria::Alert).children(reload)
             }
             Listing::Here {
                 recordings,
+                services,
                 problem: old,
             } => {
                 let old = old.as_ref().map(|text| {
@@ -372,7 +413,8 @@ impl Files {
                     false => {
                         div().children(recordings.iter().enumerate().map(|(at, recording)| {
                             let is_first = at == 0 && !has_problem;
-                            self.render_recording(recording, is_first, space, cx)
+                            let can_make = services.is_some();
+                            self.render_recording(recording, is_first, can_make, space, cx)
                         }))
                     }
                 };
@@ -385,6 +427,7 @@ impl Files {
         &self,
         recording: &RecordingSummary,
         is_first: bool,
+        can_make: bool,
         space: Space,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -444,6 +487,7 @@ impl Files {
             .test_support()
             .child(head)
             .when(!note.is_empty(), |list| list.child(hint("note", note)))
+            .children(self.render_texts(recording, can_make, space, cx))
             .children(files.map(|(name, file)| {
                 let source = Source {
                     of: self.file_of(recording, file),
@@ -465,62 +509,26 @@ impl Files {
             of, file, label, ..
         } = &source;
         let id = |part: &str| SharedString::from(format!("{part}-{}-{}", of.recording, of.name));
-        let small = space.is_small();
-        let gap = match self.place {
-            Place::Panel => 5.,
-            _ if small => 6.,
-            _ => 9.,
-        };
         let symbol = match file.kind {
             RecordingFileKind::CompositeVideo => Icon::Camera,
             RecordingFileKind::Manifest => Icon::File,
             _ => Icon::Wave,
         };
-        let symbol = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(if small { 30. } else { 36. }))
-            .rounded(px(10.))
-            .bg(theme::SOFT)
-            .child(symbol.view(px(18.), theme::ACCENT));
         let saving = self.shared.savings.read(cx).of(of);
-        let below = match saving {
+        let below: String = match saving {
             Some(Saving::Writing(percent)) => words::saving(percent),
             Some(Saving::Saved) => words::SAVED.into(),
             Some(Saving::Failed) | None => size(file.size_bytes),
         };
-        let below = SharedString::from(below);
-        let about = div()
-            .flex_1()
-            .min_w_0()
-            .typed(Type::new(if small { 12. } else { 13. }, 400., 1.6))
-            .child(Name {
-                id: id("name"),
-                text: label.clone(),
-            })
-            .child(
-                div()
-                    .id(id("size"))
-                    .role(Aria::Label)
-                    .aria_label(below.clone())
-                    .test_support()
-                    .typed(Type::new(11., 400., 1.6))
-                    .text_color(theme::QUIET)
-                    .child(below),
-            );
-        let button = |id: SharedString, name: String, icon: Icon| {
-            Button::new(id, name, Skin::BARE)
-                .tip()
-                .size(px(31.))
-                .icon(icon, icon::SMALL)
+        let name = Name {
+            id: id("name"),
+            text: label.clone(),
         };
         let player = self.player(of, cx).cloned();
         let play = (file.kind != RecordingFileKind::Manifest).then(|| {
             let runs = player.as_ref().is_some_and(|open| open.read(cx).runs());
             let button = match runs {
-                true => button(id("play"), "一時停止".into(), Icon::Pause),
+                true => button(id("play"), "一時停止", Icon::Pause),
                 false => button(id("play"), words::play(label), Icon::Play),
             };
             let source = source.clone();
@@ -555,15 +563,8 @@ impl Files {
                 ))
             }
         };
-        let row = div()
-            .flex()
-            .items_center()
-            .gap(px(gap))
-            .py(px(10.))
-            .border_t_1()
-            .border_color(theme::LINE)
-            .child(symbol)
-            .child(about)
+        let row = self
+            .render_row(symbol, name, below_name(id("size"), below), space)
             .children(play)
             .child(save);
         let not_played = self.not_played.as_ref() == Some(of);
@@ -583,17 +584,91 @@ impl Files {
     }
 }
 
+impl Files {
+    /// The beginning of a row: a symbol, and beside it what it is and what there is to know about it.
+    fn render_row(
+        &self,
+        symbol: Icon,
+        name: impl IntoElement,
+        below: impl IntoElement,
+        space: Space,
+    ) -> Div {
+        let small = space.is_small();
+        let gap = match self.place {
+            Place::Panel => 5.,
+            _ if small => 6.,
+            _ => 9.,
+        };
+        let symbol = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(if small { 30. } else { 36. }))
+            .rounded(px(10.))
+            .bg(theme::SOFT)
+            .child(symbol.view(px(18.), theme::ACCENT));
+        let about = div()
+            .flex_1()
+            .min_w_0()
+            .typed(Type::new(if small { 12. } else { 13. }, 400., 1.6))
+            .child(name)
+            .child(below);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(gap))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(theme::LINE)
+            .child(symbol)
+            .child(about)
+    }
+}
+
 impl Render for Files {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let space = Space::of(window, cx);
+        let what = match self.reads {
+            Some(_) => transcript::TRANSCRIPT,
+            None => RECORDINGS,
+        };
         let files = div()
             .id("files")
             .role(Aria::Region)
-            .aria_label(RECORDINGS)
+            .aria_label(what)
             .test_support()
             .min_w_0();
         let Some(listing) = self.listing.as_ref().filter(|_| self.right.is_given()) else {
             return files;
+        };
+        let files = files
+            .when(self.place != Place::Panel, |files| {
+                files
+                    .p(padding(space))
+                    .rounded(theme::radius(window))
+                    .border_1()
+                    .border_color(theme::LINE)
+                    .bg(theme::PAPER)
+            })
+            .when(self.place == Place::Page, |files| files.pt(ABOVE_LIST));
+        let is_loading = matches!(listing, Listing::Loading);
+        let listing = match &self.reads {
+            Some(Reads::Open { view, .. }) => {
+                return files
+                    .when(self.place == Place::Panel, |files| {
+                        files.track_focus(&self.heading)
+                    })
+                    .child(view.clone());
+            }
+            // Nobody has to see that the list comes first.
+            Some(Reads::Wanted(_)) if is_loading => empty(
+                "transcript-loading",
+                Icon::Note,
+                transcript::LOADING.into(),
+                Aria::Status,
+            ),
+            _ => self.render_listing(listing, space, cx),
         };
         let title = Type::new(17., 700., 1.4);
         let title = (self.place == Place::Titled).then(|| {
@@ -608,19 +683,29 @@ impl Render for Files {
                 .typed(title)
                 .child(spaced(RECORDINGS, px(title.size * theme::HEADING_SPACING)))
         });
-        files
-            .when(self.place != Place::Panel, |files| {
-                files
-                    .p(padding(space))
-                    .rounded(theme::radius(window))
-                    .border_1()
-                    .border_color(theme::LINE)
-                    .bg(theme::PAPER)
-            })
-            .when(self.place == Place::Page, |files| files.pt(ABOVE_LIST))
-            .children(title)
-            .child(self.render_listing(listing, space, cx))
+        files.children(title).child(listing)
     }
+}
+
+/// The small text in a row.
+fn below_name(id: SharedString, text: impl Into<SharedString>) -> impl IntoElement {
+    let text = text.into();
+    div()
+        .id(id)
+        .role(Aria::Label)
+        .aria_label(text.clone())
+        .test_support()
+        .typed(Type::new(11., 400., 1.6))
+        .text_color(theme::QUIET)
+        .child(text)
+}
+
+/// A button at the end of a row.
+fn button(id: SharedString, name: impl Into<SharedString>, icon: Icon) -> Button {
+    Button::new(id, name, Skin::BARE)
+        .tip()
+        .size(px(31.))
+        .icon(icon, icon::SMALL)
 }
 
 /// Above the list on a page that already has the heading.

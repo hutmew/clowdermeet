@@ -8,7 +8,8 @@ use clowdermeet_desktop::ui::notes::{Notes, Todo, Turn};
 use clowdermeet_protocol::FailureReason;
 
 use super::pages::{as_co_host, fill_settings};
-use super::records::{VIDEO, before, shows_a_picture};
+use super::records::{SAMPLE, VIDEO, before, shows_a_picture};
+use super::support::fake::transcripts::services;
 use super::*;
 
 pub fn part() -> Part {
@@ -237,8 +238,38 @@ pub fn part() -> Part {
             view.call.members[3].role = Role::Invited;
             view.press(&["people", "remove-参加者D"]);
         }),
+        ("room-told", |view| {
+            own_camera(view);
+            begins_to_record(view);
+        }),
+        ("room-told-three", |view| {
+            begins_to_record(view);
+            view.call.camera = Camera::Refused;
+            view.call.guest_entry = GuestEntry::Ask;
+            let long = "とても長い名前の参加者（東京オフィス）";
+            for (name, account) in [
+                ("参加者E", None),
+                ("企画の者です", Some("参加者F")),
+                (&format!("{long}と、その同僚の{long}"), None),
+            ] {
+                view.server.asks_to_come_in(name, account);
+            }
+        }),
+        ("room-reading", |view| {
+            own_camera(view);
+            view.call.text_services = Some(services());
+            view.server.set_text_services(Some(services()));
+            view.server.has_transcript(SAMPLE);
+            view.press(&["close-told", "more", "more-records", "open-texts-sample"]);
+        }),
     ];
     Part { start, views }
+}
+
+/// What is said may go to both services from now on.
+fn begins_to_record(view: &mut View) {
+    view.call.recording = Some(RecordingState::Starting);
+    view.call.text_services = Some(services());
 }
 
 /// The host joins at once, and there is one recording.
