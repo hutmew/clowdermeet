@@ -23,6 +23,7 @@ pub const OTHER_ACCOUNT: &str = "別のアカウントでログイン";
 pub const LOG_OUT: &str = "ログアウト";
 pub const SETTINGS: &str = "設定";
 pub const ACCOUNTS: &str = "アカウント管理";
+pub const SERVER: &str = "サーバーの設定";
 
 pub const EMAIL: &str = "メールアドレス";
 pub const NAME: &str = "名前";

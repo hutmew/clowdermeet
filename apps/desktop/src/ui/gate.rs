@@ -18,6 +18,7 @@ use super::own_settings::OwnSettings;
 use super::page::Page;
 use super::records::{Records, RecordsFrom};
 use super::register::Register;
+use super::server::ServerPage;
 use super::shared::Shared;
 use crate::api::Failure;
 
@@ -34,6 +35,7 @@ pub enum Wanted {
     Records(RoomId),
     Settings,
     Accounts,
+    Server,
 }
 
 pub struct Gate {
@@ -160,6 +162,10 @@ impl Gate {
             }
             Wanted::Accounts => {
                 let page = cx.new(|cx| Accounts::new(shared, window, cx));
+                self.show(page, window, cx);
+            }
+            Wanted::Server => {
+                let page = cx.new(|cx| ServerPage::new(shared, window, cx));
                 self.show(page, window, cx);
             }
         }

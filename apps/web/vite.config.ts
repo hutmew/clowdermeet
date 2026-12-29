@@ -27,6 +27,8 @@ export default defineConfig({
     strictPort: true,
     // The tests set it, so that somebody working on a file does not reload the page they are on.
     watch: process.env.VITE_NO_WATCH ? null : undefined,
+    // Otherwise it gives out the whole repository: the recordings, and the secret that opens the saved keys.
+    fs: { allow: [".", "../../node_modules"] },
     // The end-to-end tests point this at their mock.
     proxy: { "/api": process.env.API_PROXY_TARGET ?? "http://127.0.0.1:8787" },
   },

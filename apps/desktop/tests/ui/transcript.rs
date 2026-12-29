@@ -254,7 +254,8 @@ fn one_that_failed_says_why_and_offers_what_leads_on(cx: &mut TestAppContext) {
     let server = server(Role::Host);
     let (window, _mac) = open_without(cx, &server);
     let reason = |reason, services: Option<&TextServices>, again: Option<&str>| {
-        words::reason_text(words::Kind::Transcript, reason, services, again)
+        let by_host = server.services_by_host.get();
+        words::reason_text(words::Kind::Transcript, reason, services, by_host, again)
     };
     // An hour from now, as the server sees it.
     let again_at = UnixMillis(server.clock.now().0 + 3_600_000);
@@ -277,6 +278,14 @@ fn one_that_failed_says_why_and_offers_what_leads_on(cx: &mut TestAppContext) {
         assert!(has_focus(cx, window, "transcript-stop"), "{failure:?}");
     }
     assert_eq!(server.times(Question::RetryTranscript), 5);
+    // With a key of the host it is the host who has to look at it.
+    server.services_by_host.set(true);
+    server.cannot_write("last", ServiceRefused, None);
+    look(cx);
+    let why = reason(ServiceRefused, Some(&services()), None);
+    assert!(why.contains("ホストが「設定」で確認してください。"));
+    has(cx, window, "transcript-state", &why);
+    server.services_by_host.set(false);
     server.cannot_write("last", FilesMissing, None);
     look(cx);
     let why = reason(FilesMissing, Some(&services()), None);
@@ -307,7 +316,7 @@ fn one_that_failed_says_why_and_offers_what_leads_on(cx: &mut TestAppContext) {
         cx,
         window,
         "transcript-state",
-        "このサーバーでは、今は発言録を作れません。",
+        "このミーティングでは、今は発言録を作れません。",
     );
     has_none(cx, window, &["transcript-retry", "transcript-make"]);
     click(cx, window, "transcript-delete");

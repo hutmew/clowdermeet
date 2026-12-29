@@ -104,7 +104,11 @@ impl ServerWithMail {
         let folder = Folder::new();
         let settings = vec![
             ("DATABASE_URL", database),
-            ("RECORDINGS_DIR", folder.0.display().to_string()),
+            // Not the folder itself, where the secret for the saved keys goes.
+            (
+                "RECORDINGS_DIR",
+                folder.0.join("recordings").display().to_string(),
+            ),
             ("SERVER_ADDR", place),
             ("WEB_ORIGIN", address.clone()),
             ("MAIL_HOST", "127.0.0.1".into()),

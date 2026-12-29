@@ -19,6 +19,7 @@ import type { JoinResponse } from "../../apps/web/src/generated/protocol.ts";
 import type { Line } from "./line.ts";
 import { codeIn } from "./mail.ts";
 import { readPeople, readText, type Box, type Picture, type Read } from "./reading.ts";
+import { keys, serviceNames, type Service, type SpeechService } from "./services.ts";
 import {
   chordHertz,
   countCorners,
@@ -62,6 +63,14 @@ export const newLogin = (who: string): Login => ({
   email: `${who}@example.com`,
   password: randomBytes(16).toString("hex"),
 });
+
+/** The two services that make transcripts and summaries. */
+export type ServiceKind = "speech" | "summary";
+const kindNames: Record<ServiceKind, string> = { speech: "音声を文章にするサービス", summary: "要約を作るサービス" };
+const kindOf = (service: Service): ServiceKind =>
+  (["elevenlabs", "azure"] satisfies SpeechService[]).some((speech) => speech === service) ? "speech" : "summary";
+/** Of a resource of Azure. */
+export const resourceName = "speech-of-the-tests";
 
 /** What a notice says, without the words on its buttons. Empty if there is no notice. */
 export function wordsOf(notice: Element | null): string {
@@ -171,6 +180,62 @@ export class WebPerson implements Signal {
     await this.page.getByLabel("名前", { exact: true }).fill(this.name);
     await this.press("保存する");
     await this.page.getByText("名前を変更しました。").waitFor();
+  }
+
+  /**
+   * One of the two services, as an administrator for the whole server or for the own meetings. With `wrong` somebody
+   * types that password first, and only the second time their own.
+   */
+  async setService(path: "/server" | "/settings", service: Service, { password }: Login, wrong?: Login) {
+    const name = kindNames[kindOf(service)];
+    await this.page.goto(path);
+    await this.press(`${name}：設定する`);
+    const dialog = this.page.getByRole("dialog", { name });
+    await dialog.getByRole("radio", { name: serviceNames[service], exact: true }).check();
+    if (service === "azure") await dialog.getByLabel("リソースの名前", { exact: true }).fill(resourceName);
+    await dialog.getByLabel("API キー", { exact: true }).fill(keys[service]);
+    const save = async (password: string) => {
+      await dialog.getByLabel("現在のパスワード", { exact: true }).fill(password);
+      await dialog.getByRole("button", { name: "保存する", exact: true }).click();
+    };
+    if (wrong) {
+      await save(wrong.password);
+      await dialog.getByRole("alert").getByText("現在のパスワードが違います。").waitFor();
+    }
+    await save(password);
+    await dialog.waitFor({ state: "hidden" });
+  }
+
+  /** On the page that is open. */
+  async removeService(kind: ServiceKind, { password }: Login) {
+    await this.press(`${kindNames[kind]}：削除`);
+    const question = this.page.getByRole("dialog", { name: "サービスの設定を削除" });
+    await question.getByLabel("現在のパスワード", { exact: true }).fill(password);
+    await question.getByRole("button", { name: "削除する", exact: true }).click();
+    await question.waitFor({ state: "hidden" });
+  }
+
+  private partOfService(kind: ServiceKind): Playwright.Locator {
+    return this.page.getByRole("group", { name: kindNames[kind], exact: true });
+  }
+
+  /** Which one is set and what is known of it, on the page that is open. The app says the same in the same words. */
+  async serviceSet(kind: ServiceKind): Promise<string> {
+    const text = await this.partOfService(kind).locator(".heading-line + *").innerText();
+    return text.replace(/\n+/, " ");
+  }
+
+  /** All that the page says of it, with the buttons. */
+  allOfService(kind: ServiceKind): Promise<string> {
+    return this.partOfService(kind).innerText();
+  }
+
+  /** On the page that is open. Returns what came of it. */
+  async tryKey(kind: ServiceKind): Promise<string> {
+    await this.press(`${kindNames[kind]}：試す`);
+    const said = this.partOfService(kind).locator(".notice");
+    await said.waitFor();
+    return said.innerText();
   }
 
   /** As the administrator. Returns the link with which one person makes an account. */
@@ -557,6 +622,9 @@ type Part = {
   path: string[];
 };
 
+/** How the driver is told which element. */
+const selector = (id: string, within?: string) => `id:"${id}"${within ? ` within=${within}` : ""}`;
+
 type DriverReply = {
   ok: boolean;
   error?: string;
@@ -625,8 +693,9 @@ export class DesktopPerson {
     return reply;
   }
 
-  async find(id: string): Promise<Part | null> {
-    const { elements } = await this.ask(`find id:${id}`);
+  /** Within another element, where the page below a dialog has something with the same id. */
+  async find(id: string, within?: string): Promise<Part | null> {
+    const { elements } = await this.ask(`find ${selector(id, within)}`);
     return elements?.[0] ?? null;
   }
 
@@ -804,16 +873,16 @@ export class DesktopPerson {
   }
 
   /** Presses what has this id, as soon as it is there and can be pressed. Returns when that was done. */
-  async press(id: string): Promise<number> {
-    await until(`${this.name} to be able to press ${id}`, async () => !(await this.inSight(id)).disabled);
-    await this.do(`click id:${id}`);
+  async press(id: string, within?: string): Promise<number> {
+    await until(`${this.name} to be able to press ${id}`, async () => !(await this.inSight(id, within)).disabled);
+    await this.do(`click ${selector(id, within)}`);
     return Date.now();
   }
 
   /** Scrolls the page until the middle of the element can be seen. */
-  private inSight(id: string): Promise<Part> {
+  private inSight(id: string, within?: string): Promise<Part> {
     return until(`${this.name} to have ${id} in sight`, async () => {
-      const element = await this.find(id);
+      const element = await this.find(id, within);
       return element && (await this.isInSight(element)) && element;
     });
   }
@@ -864,8 +933,8 @@ export class DesktopPerson {
   }
 
   /** The same for the field with this id. */
-  async fill(id: string, text: string) {
-    await this.press(id);
+  async fill(id: string, text: string, within?: string) {
+    await this.press(id, within);
     await this.type(text);
   }
 
@@ -934,9 +1003,33 @@ export class DesktopPerson {
   }
 
   /** From the menu of the account, which every page has. */
-  async chooseInAccount(what: "settings" | "accounts" | "logout") {
+  async chooseInAccount(what: "settings" | "accounts" | "server" | "logout") {
     await this.press("account");
     await this.press(what);
+  }
+
+  /** On the page of the server or in the own settings, and does not wait for what comes of it. */
+  async startSettingService(service: Service, { password }: Login) {
+    const dialog = "service-dialog";
+    await this.press(`${kindOf(service)}-change`);
+    await this.press(service, dialog);
+    if (service === "azure") await this.fill("service-resource", resourceName, dialog);
+    await this.fill("API キー", keys[service], dialog);
+    await this.fill("現在のパスワード", password, dialog);
+    await this.press("service-save", dialog);
+  }
+
+  /** The same, and it is saved. */
+  async setService(service: Service, login: Login) {
+    await this.startSettingService(service, login);
+    await this.waitUntilGone("service-dialog");
+  }
+
+  async removeService(kind: ServiceKind, { password }: Login) {
+    await this.press(`${kind}-remove`);
+    await this.fill("現在のパスワード", password, "service-question");
+    await this.press("service-confirm");
+    await this.waitUntilGone("service-question");
   }
 
   /** The link that a button copies. */

@@ -21,6 +21,7 @@ use tower_http::services::ServeFile;
 use super::control::ControlError;
 use crate::http::{Credentials, Failure, Path, bearer, body, cookie, require};
 use crate::store::{Member, Recorded, TextView};
+use crate::transcripts::Chosen;
 use crate::{App, Config};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -52,18 +53,20 @@ pub async fn require_control(app: &App, who: &Credentials, room: &RoomId) -> Res
     Ok(())
 }
 
-/// What whoever sees the recordings of the room may hear about their texts.
+/// What whoever sees the recordings of the room may hear about their texts, and what makes them there now.
 pub async fn require_recordings(
     app: &App,
     who: &Credentials,
     room: &RoomId,
-) -> Result<TextView, Failure> {
+) -> Result<(TextView, Chosen), Failure> {
     let otherwise = "the host has not opened the recordings to guests";
     let role = require(app, who, room, Role::can_see_recordings, otherwise).await?;
-    Ok(TextView {
-        today: app.services.today(),
+    let chosen = app.sources.of_room(room).await?;
+    let view = TextView {
+        today: chosen.today(),
         controls: role.can_control_recording(),
-    })
+    };
+    Ok((view, chosen))
 }
 
 async fn start_recording(
@@ -114,11 +117,11 @@ async fn list_recordings(
     Path(room_id): Path<String>,
 ) -> Result<Json<RecordingList>, Failure> {
     let room_id = RoomId(room_id);
-    let view = require_recordings(&app, &who, &room_id).await?;
+    let (view, chosen) = require_recordings(&app, &who, &room_id).await?;
     let recordings = app.store.recordings_of(&room_id, view).await?;
     Ok(Json(RecordingList {
         recordings,
-        text_services: app.services.offered(),
+        text_services: chosen.offered(),
     }))
 }
 
@@ -150,16 +153,12 @@ pub async fn require_file_of(
 ) -> Result<(Recorded, TextView), Failure> {
     let missing = || Failure::new(ErrorCode::NotFound, missing);
     // Nothing of its texts is told before it is known who asks.
-    let nobody = TextView {
-        today: app.services.today(),
-        controls: false,
-    };
-    let recording = app.store.recording(recording, nobody).await?;
+    let recording = app.store.recording(recording, TextView::default()).await?;
     let recording = recording.ok_or_else(missing)?;
     let session = who.session.take();
     let in_cookie = || cookie(headers, &file_cookie_name(&recording.room_id)).map(SessionToken);
     who.session = session.or_else(in_cookie);
-    let view = require_recordings(app, who, &recording.room_id).await?;
+    let (view, _) = require_recordings(app, who, &recording.room_id).await?;
     Ok((recording, view))
 }
 

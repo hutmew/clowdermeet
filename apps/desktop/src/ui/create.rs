@@ -24,6 +24,7 @@ use super::shared::Shared;
 use super::space::Space;
 use super::words::meeting as words;
 use crate::api::Failure;
+use crate::backend::ServicesOf;
 
 pub struct Create {
     shared: Shared,
@@ -35,10 +36,13 @@ pub struct Create {
     asking: Task<()>,
     guest_entry: GuestEntry,
     recording_access: RecordingAccess,
+    /// Whether recordings of the own meetings get texts. False until the server has said so.
+    texts: bool,
     creating: Option<Task<()>>,
     failed: Option<SharedString>,
     keep: Keep,
     page: Page,
+    _asking_for_texts: Task<()>,
     _subscriptions: [Subscription; 4],
 }
 
@@ -79,7 +83,6 @@ impl Create {
         ];
         let page = Page::new(Behind::Lines, &shared, cx);
         let mut create = Self {
-            shared,
             title,
             missing: false,
             invited: Vec::new(),
@@ -88,10 +91,13 @@ impl Create {
             // Whatever was chosen last time. A remembered `open` would open a private meeting without a word.
             guest_entry: GuestEntry::Ask,
             recording_access: RecordingAccess::Hosts,
+            texts: false,
             creating: None,
             failed: None,
             keep,
             page,
+            _asking_for_texts: Self::ask_for_texts(&shared, cx),
+            shared,
             _subscriptions: subscriptions,
         };
         create.ask_for_people(cx);
@@ -100,6 +106,20 @@ impl Create {
 
     pub fn title_input(&self) -> &Entity<InputState> {
         &self.title
+    }
+
+    /// Whoever creates a meeting is its host, so what counts for them counts for it.
+    fn ask_for_texts(shared: &Shared, cx: &mut Context<Self>) -> Task<()> {
+        let answer = shared.backend.services(ServicesOf::Own);
+        cx.spawn(async move |this, cx| {
+            let Ok(settings) = answer.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.texts = settings.ready;
+                cx.notify();
+            });
+        })
     }
 
     /// Creating works without them.
@@ -277,7 +297,7 @@ impl Render for Create {
         };
         let access = recording_access(
             self.recording_access,
-            self.keep.has_texts(cx),
+            self.texts,
             Rc::new(move |access, _, cx| {
                 create.update(cx, |this, cx| {
                     this.recording_access = access;

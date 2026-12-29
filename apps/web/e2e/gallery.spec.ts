@@ -123,6 +123,19 @@ for (const [screen, list] of Object.entries(withTranscripts)) {
     fit(page, list, [[370, 600], [320, 600]]));
 }
 
+// The two services for texts, which people set for themselves and administrators for everybody.
+const withServices = {
+  "the server": `server server-saved server-env server-lost server-refused server-speech server-speech-errors
+    server-summary server-remove`,
+  "the own services": `settings-services settings-services-fixed settings-services-key settings-services-password
+    settings-services-remove`,
+};
+
+for (const [screen, list] of Object.entries(withServices)) {
+  test(`with services, the views of ${screen} are there and fit into small windows`, ({ page }) =>
+    fit(page, list, [[370, 600], [320, 600]]));
+}
+
 test("the login fits into a window that is only 480 high, on its page and in its dialog", ({ page }) =>
   fit(page, "login login-dialog", [[640, 480]]));
 

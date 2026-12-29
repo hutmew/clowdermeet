@@ -129,6 +129,8 @@ pub struct MeetingRow {
     /// Of the account that asks.
     pub role: Role,
     pub host: Person,
+    /// Whether there is a transcript of one of its recordings to read.
+    pub has_texts: bool,
     pub control: Option<MeetingControl>,
 }
 
@@ -455,6 +457,9 @@ impl Store {
                 replacer.id as replacer_id, replacer.display_name as replacer_name,
                 (extract(epoch from invite_replaced_at) * 1000)::bigint as replaced_at,
                 (select count(*) from waiting_requests where room_id = rooms.id) as waiting,
+                exists (
+                    select from recordings join transcripts on recording_id = recordings.id
+                    where room_id = rooms.id and readable) as has_texts,
                 (select coalesce(
                     jsonb_agg(
                         jsonb_build_object(
@@ -1055,6 +1060,7 @@ fn meeting_row(row: &PgRow) -> sqlx::Result<MeetingRow> {
             id: AccountId(row.try_get("host_id")?),
             display_name: row.try_get("host_name")?,
         },
+        has_texts: row.try_get("has_texts")?,
         control,
         room,
     })

@@ -12,7 +12,7 @@ use super::{from_text, word};
 use crate::transcripts::{Service, Today};
 
 /// For whom a state is meant, and when.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TextView {
     pub today: Today,
     /// Whether it is the host or a co-host. Nobody else hears that something has failed or is being made anew.
@@ -169,6 +169,8 @@ impl TextsRow {
         RecordingTexts {
             told_speech: was_told(self.told_speech.as_deref(), today.speech),
             told_summary: was_told(self.told_summary.as_deref(), today.summary),
+            speech_by_host: controls && today.speech.is_some_and(|speech| speech.by_host),
+            summary_by_host: controls && today.summary.is_some_and(|summary| summary.by_host),
             transcript: self.transcript(today, controls),
             // There is none without lines to make it of.
             summary: match &self.summary {
@@ -263,6 +265,8 @@ impl Order {
             (Some(service), _) if service.id != self.service => ServiceChanged,
             // That is not true any more.
             (Some(_), Some(NoService | ServiceChanged)) => ServiceUnavailable,
+            // Nor is this. The day of the whole server was used up, and the own key of the host has none.
+            (Some(service), Some(DailyLimit)) if service.by_host => ServiceUnavailable,
             (Some(_), failure) => failure.unwrap_or(TextFailure::Internal),
         };
         (reason, self.again_at.filter(|_| reason == DailyLimit))
@@ -281,10 +285,12 @@ mod tests {
     const SPEECH: Service = Service {
         id: "elevenlabs",
         outside: true,
+        by_host: false,
     };
     const CLAUDE: Service = Service {
         id: "anthropic",
         outside: true,
+        by_host: false,
     };
     const TODAY: Today = Today {
         speech: Some(SPEECH),
@@ -490,7 +496,7 @@ mod tests {
         use TextFailure::*;
         let other = Service {
             id: "another",
-            outside: true,
+            ..SPEECH
         };
         for stored in [
             ServiceRefused,
@@ -518,6 +524,16 @@ mod tests {
             };
             let again_at = (stored == DailyLimit).then_some(TOMORROW);
             assert_eq!(why(Some(SPEECH)), because(expected, again_at), "{stored:?}");
+            // An own key has no limit of the day, so nobody has to wait for tomorrow.
+            let own = Service {
+                by_host: true,
+                ..SPEECH
+            };
+            let expected = match expected {
+                DailyLimit => ServiceUnavailable,
+                expected => expected,
+            };
+            assert_eq!(why(Some(own)), because(expected, None), "{stored:?}");
         }
         // A summary goes by its own service.
         let summary = SummaryRow {
@@ -562,6 +578,28 @@ mod tests {
         };
         let seen = row.seen_by(GUEST);
         assert_eq!((seen.told_speech, seen.told_summary), (true, false));
+    }
+
+    #[test]
+    fn only_the_host_and_the_co_hosts_hear_whose_key_it_is() {
+        let own = |service| Service {
+            by_host: true,
+            ..service
+        };
+        let row = TextsRow::default();
+        for (speech, summary) in [(true, false), (false, true)] {
+            let today = Today {
+                speech: Some(if speech { own(SPEECH) } else { SPEECH }),
+                summary: Some(if summary { own(CLAUDE) } else { CLAUDE }),
+            };
+            let seen = row.seen_by(TextView { today, ..HOST });
+            assert_eq!(
+                (seen.speech_by_host, seen.summary_by_host),
+                (speech, summary)
+            );
+            let seen = row.seen_by(TextView { today, ..GUEST });
+            assert_eq!((seen.speech_by_host, seen.summary_by_host), (false, false));
+        }
     }
 
     #[test]

@@ -95,8 +95,8 @@ pub struct RoomView {
     files: Option<(Entity<Files>, Subscription)>,
     /// What was said in this one stood in the panel of the other layout.
     reading: Option<RecordingId>,
-    /// Whether this server has texts, for what stands about them at the access to the recordings. False as long as nobody
-    /// knows.
+    /// Whether this meeting can have texts, for what stands about them at the access to the recordings. False as long as
+    /// nobody knows.
     has_texts: bool,
     /// Whether it has them is asked for with the first list.
     asking_for_texts: Option<Task<()>>,
@@ -651,6 +651,7 @@ impl RoomView {
         if let Some((files, _)) = &self.files {
             files.update(cx, |files, cx| files.set_right(right, window, cx));
         }
+        self.ask_for_texts(cx);
     }
 
     /// To be called whenever another panel may be open than before.
@@ -658,9 +659,6 @@ impl RoomView {
         let shows_files = self.panel() == Some(Panel::Records);
         if shows_files == self.files.is_some() {
             return;
-        }
-        if shows_files {
-            self.ask_for_texts(cx);
         }
         self.files = shows_files.then(|| {
             let of = RecordingsOf {
@@ -677,18 +675,22 @@ impl RoomView {
             let changes = cx.observe(&files, |_, _, cx| cx.notify());
             (files, changes)
         });
+        self.ask_for_texts(cx);
     }
 
-    /// Nothing else in a call needs to know what this server can do.
+    /// Only the choice above the list needs to know that, and only the host has it.
     fn ask_for_texts(&mut self, cx: &mut Context<Self>) {
+        if self.files.is_none() || !self.role().can_change_recording_access() {
+            return;
+        }
         let backend = self.shared.backend.clone();
         self.asking_for_texts.get_or_insert_with(|| {
-            let answer = backend.login_options();
+            let answer = backend.meeting(self.access.room.clone());
             cx.spawn(async move |this, cx| {
                 let answer = answer.await;
                 let _ = this.update(cx, |this, cx| {
                     match answer {
-                        Ok(offered) => this.has_texts = offered.texts,
+                        Ok(meeting) => this.has_texts = meeting.texts,
                         // The next list asks again.
                         Err(_) => this.asking_for_texts = None,
                     }

@@ -161,6 +161,18 @@ test("nor on the pages for somebody with an account, in their menus and their di
   await expect(host.getByRole("radio", { name: "だれでも" })).toBeDisabled();
   await check(host, "72-accounts-no-mail");
   mock.registering.mail = true;
+
+  await host.goto("/server");
+  await press(host, "音声を文章にするサービス：設定する");
+  await dialog.getByRole("radio", { name: "Microsoft Azure" }).check();
+  await dialog.getByLabel("リソースの名前").fill("name.example");
+  await dialog.getByLabel("API キー", { exact: true }).fill("0123456789abcdef");
+  await dialog.getByLabel("現在のパスワード", { exact: true }).fill("wrong");
+  await press(host, "保存する");
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await check(host, "81-server-speech");
+  await host.keyboard.press("Escape");
+  await check(host, "82-server");
   await coHost.goto("/accounts");
   await heading(coHost, "このページは表示できません");
   await check(coHost, "45-forbidden");

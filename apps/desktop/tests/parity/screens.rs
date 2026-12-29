@@ -142,6 +142,16 @@ pub const SCREENS: &[Screen] = &[
         ..NOTHING
     },
     Screen {
+        name: "the services for texts",
+        web: &["ui/services/"],
+        app: &["ui/server.rs", "ui/services.rs", "ui/services/"],
+        only_web: &[
+            // In the app `dialog.rs` makes the field for it, as for every question that asks for it.
+            "現在のパスワード",
+        ],
+        ..NOTHING
+    },
+    Screen {
         name: "the accounts",
         web: &["ui/accounts/", "ui/useCopyLink.ts"],
         app: &["ui/accounts.rs", "ui/accounts/"],

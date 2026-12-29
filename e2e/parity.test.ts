@@ -29,8 +29,9 @@ import { round, say, videoIsRight } from "./lib/finished.ts";
 import { Line } from "./lib/line.ts";
 import { codeIn } from "./lib/mail.ts";
 import { allAreTold, allSee, createMeeting, Files, inviteOf, loudest, notices, recordings } from "./lib/meeting.ts";
-import { DesktopPerson, desktopHertz, newLogin, WebPerson } from "./lib/people.ts";
+import { DesktopPerson, desktopHertz, newLogin, resourceName, WebPerson } from "./lib/people.ts";
 import { roleNames } from "./lib/reading.ts";
+import { helium, opus, sol } from "./lib/services.ts";
 import { root, run, sleep, Stack, until } from "./lib/stack.ts";
 import { linesIn, linesShown, stateOf, toldOf } from "./lib/transcript.ts";
 
@@ -68,7 +69,9 @@ let room: string;
 let link: string;
 /** The first recording, with everybody in it. */
 let recording: RecordingSummary;
-/** All that has gone to the services for transcripts and summaries when somebody wanted the last one. */
+/** What has gone to the services for transcripts and summaries when nobody wanted any yet, but keys were tried. */
+let onlyTried: string[];
+/** All that has gone to them when somebody wanted the last one. */
 let allSent: string[];
 
 /** What the server answers to 参加者A, or to somebody else in a browser. */
@@ -195,8 +198,8 @@ async function saves(name: string) {
 
 describe("logging in", () => {
   before(async () => {
-    // The other tests have the other speech service, and the other providers of models.
-    await stack.start("azure", "google");
+    // Nobody has set who makes transcripts and summaries. The other tests have other services than this one.
+    await stack.start();
     own = await WebPerson.open(stack, "参加者A", { hertz: 600, colour: "red" });
     await own.setPassword(await stack.command("admin-link", login.email), login);
     await own.nameAccount();
@@ -473,6 +476,105 @@ describe("the own account", () => {
     await app.waitUntilGone("end-others");
     assert.deepEqual([await isThere(), await isLoggedIn(own)], [false, false]);
     await own.logIn(login);
+    await goHome();
+  });
+});
+
+describe("the services for transcripts and summaries", () => {
+  const { services } = stack;
+  type Page = "/server" | "/settings";
+  const none = "設定していません。";
+  const ending = "API キーの末尾 ests";
+
+  async function open(page: Page) {
+    await goHome();
+    if (page === "/settings") return openSettings();
+    await app.chooseInAccount("server");
+    await app.waitFor("speech-service");
+  }
+
+  /** Both clients say this about the two of them, on the page for all or in the own settings. */
+  async function bothShow(page: Page, speech: string, summary: string) {
+    await own.page.goto(page);
+    await open(page);
+    assert.deepEqual([await own.serviceSet("speech"), await own.serviceSet("summary")], [speech, summary]);
+    assert.deepEqual([await app.label("speech-service"), await app.label("summary-service")], [speech, summary]);
+  }
+
+  /** The app says that both keys work. */
+  async function triesBoth(speech: string, summary: string) {
+    for (const [kind, service] of [["speech", speech], ["summary", summary]] as const) {
+      await app.press(`${kind}-try`);
+      await app.waitForWords(`${kind}-said`, `${service} でこの API キーを使えます。`);
+    }
+  }
+
+  it("are set for everybody in the app with the own password, and the web client shows them", async () => {
+    await bothShow("/server", none, none);
+    await app.startSettingService("elevenlabs", loginOfB);
+    await app.waitForWords("dialog-problem", "現在のパスワードが違います。");
+    await app.fill("現在のパスワード", login.password, "service-dialog");
+    await app.press("service-save", "service-dialog");
+    await app.waitUntilGone("service-dialog");
+    await app.setService("anthropic", login);
+    await triesBoth("ElevenLabs", "Anthropic");
+    await bothShow(
+      "/server",
+      `ElevenLabs ${ending}・1日20時間まで`,
+      `Anthropic ${ending}・モデル ${opus}・1日2,500,000トークンまで`,
+    );
+  });
+
+  it("cannot be replaced by anybody's own ones then, and both clients say so", async () => {
+    await bothShow("/settings", "ElevenLabs", "Anthropic");
+    const isFixed = "このサーバー全体で設定されているため、変更できません。";
+    await coHost.page.goto("/settings");
+    for (const kind of ["speech", "summary"] as const) {
+      assert.equal(await app.label(`${kind}-fixed`), isFixed);
+      assert.equal(await app.shows(`${kind}-change`), false);
+      const text = await coHost.allOfService(kind);
+      assert.ok(text.endsWith(isFixed), text);
+    }
+    // The page for all is not for everybody.
+    await coHost.page.goto("/server");
+    await coHost.page.getByRole("heading", { name: "このページは表示できません" }).waitFor();
+  });
+
+  it("are taken away, one in each client, and the web client sets own ones, which the app shows", async () => {
+    await own.page.goto("/server");
+    await own.removeService("speech", login);
+    await open("/server");
+    await app.removeService("summary", login);
+    await bothShow("/server", none, none);
+    await own.setService("/settings", "elevenlabs", login, loginOfB);
+    await own.setService("/settings", "openai", login);
+    // Only this one: the app tries the four others, and an account may try five a minute.
+    assert.equal(await own.tryKey("summary"), "OpenAI でこの API キーを使えます。");
+    await bothShow("/settings", `ElevenLabs ${ending}`, `OpenAI ${ending}・モデル ${sol}`);
+  });
+
+  it("are set in the app for the own meetings, and nobody else has them", async () => {
+    for (const kind of ["speech", "summary"] as const) await app.removeService(kind, login);
+    await bothShow("/settings", none, none);
+    await app.setService("azure", login);
+    await app.setService("google", login);
+    await triesBoth("Microsoft Azure", "Google");
+    await bothShow(
+      "/settings",
+      `Microsoft Azure ${ending}・リソース ${resourceName}`,
+      `Google ${ending}・モデル ${helium}`,
+    );
+    await coHost.page.goto("/settings");
+    assert.deepEqual([await coHost.serviceSet("speech"), await coHost.serviceSet("summary")], [none, none]);
+    assert.deepEqual(services.complaints, []);
+    onlyTried = services.sent;
+    assert.deepEqual(onlyTried, [
+      "elevenlabs: trying",
+      "anthropic: counting",
+      "openai: counting",
+      "azure: trying",
+      "google: counting",
+    ]);
     await goHome();
   });
 });
@@ -1243,7 +1345,7 @@ describe("what was said in a recording", () => {
 
   it("is not made before somebody wants it, and the app stops it again", async () => {
     await app.waitForWords(state, notMade);
-    assert.deepEqual(services.asked, []);
+    assert.deepEqual(services.sent, onlyTried);
     services.misbehave("transcript", ...Array(4).fill("silence"));
     await makeTranscript();
     await until("the sound of all four to be on its way", () => services.of("transcript").length === 4);
@@ -1265,7 +1367,7 @@ describe("what was said in a recording", () => {
     await app.press(`open-texts-${recording.id}`);
     await app.waitForWords(
       "transcript-state",
-      "Microsoft Azureが、このサーバーの設定を受け付けませんでした。サーバーの管理者に連絡してください。",
+      "Microsoft Azureが、ホストの保存した API キーを受け付けませんでした。ホストが「設定」で確認してください。",
     );
     await app.press("transcript-retry");
     await app.waitFor("search-lines");
@@ -1344,9 +1446,10 @@ describe("what was said in a recording", () => {
     await app.press("again-confirm");
     await until("another one", async () => ((await texts()).summary?.made_at ?? 0) > before);
     await until("the co-host to see it", async () => /4人が\d+行を話しました。/.test(await coHost.page.locator(".summary").innerText()));
-    // Of all the services only those that are set up have got anything.
-    assert.deepEqual(new Set(services.sent), new Set(["azure: transcript", "google: counting", "google: summary"]));
     allSent = services.sent;
+    // Of all the services only those of the host have got anything.
+    const sent = new Set(allSent.slice(onlyTried.length));
+    assert.deepEqual(sent, new Set(["azure: transcript", "google: counting", "google: summary"]));
   });
 
   it("deletes all of it after a question, and it is gone for everybody", async () => {
@@ -1364,9 +1467,11 @@ describe("what was said in a recording", () => {
   });
 });
 
-describe("a server that sends no mail and makes no transcripts", () => {
+describe("a server that sends no mail, and a host without services for transcripts", () => {
   before(async () => {
-    await stack.withoutMailAndTexts();
+    await openSettings();
+    for (const kind of ["speech", "summary"] as const) await app.removeService(kind, login);
+    await stack.withoutMail();
     await goHome();
   });
 

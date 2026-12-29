@@ -40,6 +40,8 @@ pub enum Go {
     Settings,
     /// Of everybody, for administrators.
     Accounts,
+    /// What counts for the whole server, for administrators too.
+    Server,
     /// Ends the login, and leads to the first page.
     LogOut,
     /// Making an account. This and the next two never leave the place of a page that needs a login, so what somebody wanted

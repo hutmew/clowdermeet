@@ -38,6 +38,8 @@ pub enum ErrorCode {
     /// 400: the new password is too easy to guess. One that is too short or too long is an
     /// `InvalidRequest`.
     WeakPassword,
+    /// 400: this key looks like one of another service than the one that was chosen.
+    KeyOfAnother,
     /// 400: this is not the code from the mail.
     CodeWrong,
     /// 401: no room session that works, nor a login on the routes where that would do too.
@@ -83,4 +85,7 @@ pub enum ErrorCode {
     Unavailable,
     /// 503: no mail goes out now, or this server never sends any.
     MailUnavailable,
+    /// 503: the server cannot read the file with the secret that seals the keys which people save. Whoever runs the
+    /// server has to look at it.
+    SecretUnreadable,
 }

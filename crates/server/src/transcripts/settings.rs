@@ -1,9 +1,12 @@
-//! The variables `SPEECH_…` and `SUMMARY_…`.
+//! The variables `SPEECH_…` and `SUMMARY_…`, and what a key, a model and an address have to look like, wherever they are
+//! typed.
 
 use std::fmt;
 
 use anyhow::{Context, bail, ensure};
 use axum::http::HeaderValue;
+use clowdermeet_protocol::{HOURS_PER_DAY, MAX_HOURS_PER_DAY, MIN_TOKENS_PER_DAY, TOKENS_PER_DAY};
+pub use clowdermeet_protocol::{SpeechService, SummaryService};
 use tracing::warn;
 use url::Url;
 
@@ -18,20 +21,6 @@ pub struct TextSettings {
     pub hours_per_day: u32,
     /// None: this server makes no summaries.
     pub summary: Option<SummarySettings>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpeechService {
-    ElevenLabs,
-    Azure,
-}
-
-/// Whose model writes the summaries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SummaryService {
-    Anthropic,
-    OpenAi,
-    Google,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +39,11 @@ pub struct SummarySettings {
 pub struct Key(String);
 
 impl Key {
+    /// One that was looked at when somebody saved it.
+    pub(super) fn new(key: String) -> Self {
+        Self(key)
+    }
+
     /// Only for the request to its service.
     pub fn expose(&self) -> &str {
         &self.0
@@ -64,12 +58,12 @@ impl fmt::Debug for Key {
 }
 
 const ELEVENLABS_URL: &str = "https://api.elevenlabs.io";
-const HOURS_PER_DAY: u32 = 20;
-const TOKENS_PER_DAY: u64 = 2_500_000;
-/// So that one order always fits.
-const MIN_TOKENS_PER_DAY: u64 = 1_000_000;
+/// Behind the name of a resource.
+const AZURE_HOST: &str = ".cognitiveservices.azure.com";
 
-/// What says nothing without `SPEECH_SERVICE`.
+/// What says nothing about speech without `SPEECH_SERVICE`.
+const BESIDE_THE_SPEECH_SERVICE: [&str; 3] = ["SPEECH_KEY", "SPEECH_URL", "SPEECH_HOURS_PER_DAY"];
+/// All of them but `SPEECH_SERVICE`.
 const BESIDE_THE_SERVICE: [&str; 8] = [
     "SPEECH_KEY",
     "SPEECH_URL",
@@ -101,12 +95,16 @@ impl TextSettings {
         let warn_without = |missing: &str, others: &[&str], what: &str| {
             if let Some(name) = others.iter().find(|name| var(name).is_some()) {
                 warn!(
-                    "{name} is set, but {missing} is not. Without it this server makes no {what}"
+                    "{name} is set, but {missing} is not. Without it .env sets no service for {what}"
                 );
             }
         };
         let Some(service) = var("SPEECH_SERVICE") else {
-            warn_without("SPEECH_SERVICE", &BESIDE_THE_SERVICE, "transcripts");
+            warn_without("SPEECH_SERVICE", &BESIDE_THE_SPEECH_SERVICE, "transcripts");
+            // `SummarySettings::alone` reads the summaries of such a server, and for them SUMMARY_KEY is enough.
+            if var("SUMMARY_KEY").is_none() {
+                warn_without("SUMMARY_KEY", &BESIDE_THE_SUMMARY_KEY, "summaries");
+            }
             return Ok(None);
         };
         let service = match service.trim() {
@@ -139,7 +137,7 @@ impl TextSettings {
             url,
             hours_per_day: match var("SPEECH_HOURS_PER_DAY") {
                 Some(hours) => number(&hours)
-                    .filter(|hours| (1..=1000).contains(hours))
+                    .filter(|hours| (1..=MAX_HOURS_PER_DAY).contains(hours))
                     .context("SPEECH_HOURS_PER_DAY has to be a number from 1 to 1000")?,
                 None => HOURS_PER_DAY,
             },
@@ -148,19 +146,16 @@ impl TextSettings {
     }
 }
 
-impl SummaryService {
-    const ALL: [Self; 3] = [Self::Anthropic, Self::OpenAi, Self::Google];
-
-    /// Its name in this setting, which is `Provider::id` too.
-    fn id(self) -> &'static str {
-        match self {
-            Self::Anthropic => "anthropic",
-            Self::OpenAi => "openai",
-            Self::Google => "google",
-        }
-    }
-
+/// What this server knows about a service for summaries.
+pub(super) trait Known {
     /// Where it is, and the model that is asked there, unless another one is set.
+    fn usual(self) -> (&'static str, &'static str);
+
+    /// How its keys begin, and the names of its models.
+    fn signs(self) -> (&'static [&'static str], &'static str);
+}
+
+impl Known for SummaryService {
     fn usual(self) -> (&'static str, &'static str) {
         match self {
             Self::Anthropic => ("https://api.anthropic.com", "claude-opus-5-6"),
@@ -169,8 +164,7 @@ impl SummaryService {
         }
     }
 
-    /// How its keys begin, and the names of its models. OpenAI has older keys too, with nothing in them that tells them
-    /// from those of others.
+    /// OpenAI has older keys too, with nothing in them that tells them from those of others.
     fn signs(self) -> (&'static [&'static str], &'static str) {
         match self {
             Self::Anthropic => (&["sk-ant-"], "claude-"),
@@ -180,7 +174,113 @@ impl SummaryService {
     }
 }
 
+/// How the keys of a speech service begin. ElevenLabs has older ones too, and those of Azure have no sign at all.
+fn signs_of_speech(service: SpeechService) -> &'static [&'static str] {
+    match service {
+        SpeechService::ElevenLabs => &["sk_"],
+        SpeechService::Azure => &[],
+    }
+}
+
+/// The service whose keys begin like this one, if it is another one than `chosen`. For a key that somebody types on a
+/// screen, where all five services are close to each other.
+pub(super) fn owner_of_foreign_key(key: &str, chosen: &str) -> Option<&'static str> {
+    let speech = SpeechService::ALL.map(|service| (service.id(), signs_of_speech(service)));
+    let summary = SummaryService::ALL.map(|service| (service.id(), service.signs().0));
+    let mut all = speech.into_iter().chain(summary);
+    let is_its = |signs: &[&str]| signs.iter().any(|sign| key.starts_with(sign));
+    let owner = all.find(|(_, signs)| is_its(signs))?.0;
+    (owner != chosen).then_some(owner)
+}
+
+/// The other service whose models are called like this one.
+pub(super) fn owner_of_foreign_model(
+    model: &str,
+    chosen: SummaryService,
+) -> Option<SummaryService> {
+    let mut others = SummaryService::ALL.into_iter();
+    others.find(|other| *other != chosen && model.starts_with(other.signs().1))
+}
+
+/// Where the services are for a setting that somebody has saved on a screen. Nobody can type an address there, because
+/// whoever could would have the server send keys and voices to a place of theirs. But an operator can put something of
+/// their own in between, and so do the tests: a variable for each service, and one that is not set is the usual address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Addresses {
+    speech: [Option<String>; 2],
+    summary: [Option<String>; 3],
+}
+
+impl Addresses {
+    const SPEECH: [&str; 2] = ["SPEECH_URL_ELEVENLABS", "SPEECH_URL_AZURE"];
+    const SUMMARY: [&str; 3] = [
+        "SUMMARY_URL_ANTHROPIC",
+        "SUMMARY_URL_OPENAI",
+        "SUMMARY_URL_GOOGLE",
+    ];
+
+    /// `var` as in `TextSettings::read`. The checks are those of `SPEECH_URL` and `SUMMARY_URL`.
+    pub fn read(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let one = |name: &str, service: &str| {
+            let Some(typed) = var(name) else {
+                return Ok(None);
+            };
+            let url = url_of(name, &typed)?;
+            if let Some(other) = owner_of(&url).filter(|other| *other != service) {
+                bail!("{name} looks like the address of {other}, but it is for {service}");
+            }
+            Ok(Some(url))
+        };
+        let mut addresses = Self::default();
+        for (place, service) in SpeechService::ALL.into_iter().enumerate() {
+            addresses.speech[place] = one(Self::SPEECH[place], service.id())?;
+        }
+        for (place, service) in SummaryService::ALL.into_iter().enumerate() {
+            addresses.summary[place] = one(Self::SUMMARY[place], service.id())?;
+        }
+        Ok(addresses)
+    }
+
+    /// Without a slash at the end. An address from `.env` counts for every resource of Azure.
+    pub(super) fn of_speech(&self, service: SpeechService, resource: Option<&str>) -> String {
+        let place = SpeechService::ALL.iter().position(|one| *one == service);
+        let set = place.and_then(|place| self.speech[place].clone());
+        set.unwrap_or_else(|| match service {
+            SpeechService::ElevenLabs => ELEVENLABS_URL.to_owned(),
+            // The name was looked at when it was saved.
+            SpeechService::Azure => format!("https://{}{AZURE_HOST}", resource.unwrap_or_default()),
+        })
+    }
+
+    pub(super) fn of_summary(&self, service: SummaryService) -> String {
+        let place = SummaryService::ALL.iter().position(|one| *one == service);
+        let set = place.and_then(|place| self.summary[place].clone());
+        set.unwrap_or_else(|| service.usual().0.to_owned())
+    }
+}
+
+/// The service that usually has this address.
+fn owner_of(url: &str) -> Option<&'static str> {
+    let host = |url: &str| Url::parse(url).ok()?.host_str().map(str::to_owned);
+    let this = host(url)?;
+    let mut summary = SummaryService::ALL.into_iter();
+    if host(ELEVENLABS_URL).as_deref() == Some(&*this) {
+        Some(SpeechService::ElevenLabs.id())
+    } else if this.ends_with(AZURE_HOST) {
+        Some(SpeechService::Azure.id())
+    } else {
+        let service = summary.find(|service| host(service.usual().0).as_deref() == Some(&*this));
+        service.map(SummaryService::id)
+    }
+}
+
 impl SummarySettings {
+    /// What `.env` says about summaries on a server where it says nothing about speech. That one can come from a screen.
+    pub fn alone(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
+        let key = var("SUMMARY_KEY").filter(|_| var("SPEECH_SERVICE").is_none());
+        key.map(|key| Self::read(&key, var)).transpose()
+    }
+
     fn read(key: &str, var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
         let service = match var("SUMMARY_SERVICE").as_deref().map(str::trim) {
             // Settings from before there was a second one do not say it.
@@ -258,28 +358,26 @@ impl SummarySettings {
 /// For the log, when the server starts.
 impl fmt::Display for TextSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let service = match self.service {
-            SpeechService::ElevenLabs => "elevenlabs",
-            SpeechService::Azure => "azure",
-        };
+        let service = self.service.id();
         let hours = self.hours_per_day;
         write!(
             f,
             "transcripts by {service}, up to {hours} hours of audio a day; "
         )?;
         match &self.summary {
-            Some(SummarySettings {
-                service,
-                model,
-                tokens_per_day,
-                ..
-            }) => write!(
-                f,
-                "summaries by {} with {model}, up to {tokens_per_day} tokens a day",
-                service.id()
-            ),
-            None => f.write_str("no summaries, because SUMMARY_KEY is not set"),
+            Some(summary) => summary.fmt(f),
+            None => f.write_str("no service for summaries in .env, because SUMMARY_KEY is not set"),
         }
+    }
+}
+
+impl fmt::Display for SummarySettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (service, model, tokens) = (self.service.id(), &self.model, self.tokens_per_day);
+        write!(
+            f,
+            "summaries by {service} with {model}, up to {tokens} tokens a day"
+        )
     }
 }
 
@@ -601,6 +699,8 @@ mod tests {
              2500000 tokens a day"
         );
         let settings = read(&elevenlabs()).unwrap().unwrap().to_string();
-        assert!(settings.ends_with("no summaries, because SUMMARY_KEY is not set"));
+        assert!(
+            settings.ends_with("no service for summaries in .env, because SUMMARY_KEY is not set")
+        );
     }
 }

@@ -230,7 +230,7 @@ function State(props: ContentProps) {
     case "failed": {
       const way = services && wayOn[transcript.reason];
       return (
-        <Empty icon="info" text={reasonText(transcript, "transcript", services)} also={problem}>
+        <Empty icon="info" text={reasonText(transcript, "transcript", services, recording.texts)} also={problem}>
           {way === "again" && button(transcriptText.tryAgain, actions.onRetry)}
           {way === "anew" && button(transcriptText.make, actions.onMake)}
           {button(transcriptText.delete.open, actions.onDelete)}
@@ -295,7 +295,7 @@ function Written(props: WrittenProps) {
   );
   return (
     <>
-      {controls && making && <Beside {...{ making, services, actions, button }} />}
+      {controls && making && <Beside {...{ making, recording, services, actions, button }} />}
       {problem}
       {text.lines.length > 0 && (
         <SummaryView
@@ -330,17 +330,17 @@ function Written(props: WrittenProps) {
   );
 }
 
-type BesideProps = Pick<ContentProps, "services" | "actions"> & {
+type BesideProps = Pick<ContentProps, "recording" | "services" | "actions"> & {
   making: NonNullable<WrittenProps["transcript"]["making"]>;
   button: (words: string, onClick: () => void) => ReactNode;
 };
 
 /** What is being made beside the transcript that is there, or has failed. */
-function Beside({ making: { whole, state }, services, actions, button }: BesideProps) {
+function Beside({ making: { whole, state }, recording, services, actions, button }: BesideProps) {
   const words = whole ? transcriptText.again : transcriptText.parts;
   if (state.status === "failed") {
     return (
-      <Offer problem text={words.failed + reasonText(state, "transcript", services)}>
+      <Offer problem text={words.failed + reasonText(state, "transcript", services, recording.texts)}>
         {/* For a whole new one there is the menu. */}
         {services && wayOn[state.reason] === "again" && button(transcriptText.tryAgain, actions.onRetry)}
         {button(whole ? transcriptText.again.keep : transcriptText.close, actions.onStop)}

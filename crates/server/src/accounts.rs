@@ -42,6 +42,7 @@ use crate::store::{
     AccountRefusal, Device, Entered, ManagingRefusal, MovingRefusal, PasswordRefusal, Store,
     new_token,
 };
+use crate::transcripts::{services_gone, services_of};
 use crate::{App, Config};
 
 /// Characters of Unicode, after `trim`. The contract tells the clients too.
@@ -699,11 +700,18 @@ async fn update_account(
         let mark = mark_of(&app, &headers, mark);
         check_password(&app, &who.account.email, &password, mark.as_ref()).await?;
     }
+    let services = match disabled {
+        Some(true) => Some(services_of(&app, &account).await?),
+        _ => None,
+    };
     let updated = app
         .store
         .update_account(&who.login, &account, disabled, is_admin)
         .await??;
     app.roles_changed.notify_one();
+    if let Some(services) = services {
+        services_gone(&app, services);
+    }
     Ok(Json(updated))
 }
 

@@ -29,6 +29,7 @@ import type {
   InvitedSetting,
   JoinRequest,
   JoinResponse,
+  KeyTest,
   LoginId,
   LoginList,
   LoginOptions,
@@ -62,8 +63,11 @@ import type {
   RegistrationRequest,
   RejoinRequest,
   RemovalRequest,
+  ServiceSettings,
   SetPasswordRequest,
+  SpeechChange,
   StartRecordingRequest,
+  SummaryChange,
   TextOrder,
   TextServices,
   Transcript,
@@ -198,6 +202,11 @@ export const approveAppLogin = (body: AppLoginRequest) => json<AppLoginApproval>
 
 // The own account
 
+/** Which of the two services for texts. */
+export type ServiceKind = "speech" | "summary";
+
+const keyTimeoutMs = 30_000;
+
 export const updateOwnAccount = (body: UpdateOwnAccountRequest) => json<Account>("/api/account", put(body));
 
 /** All other logins of the account end. */
@@ -217,6 +226,22 @@ export const endLogin = (id: LoginId) => done(`/api/account/logins/${enc(id)}`, 
 /** All but the one that asks. */
 export const endOtherLogins = () => done("/api/account/logins", { method: "DELETE" });
 
+/** The services for the texts of the own meetings. Every change answers with all of it. */
+export const getOwnServices = () => json<ServiceSettings>("/api/account/text-services");
+
+export const setOwnSpeech = (body: SpeechChange) => json<ServiceSettings>("/api/account/text-services/speech", put(body));
+
+export const setOwnSummary = (body: SummaryChange) =>
+  json<ServiceSettings>("/api/account/text-services/summary", put(body));
+
+// The key that is saved. The server asks the service, and waits up to 20 seconds for it.
+
+export const tryOwnSpeech = () =>
+  json<KeyTest>("/api/account/text-services/speech/test", { method: "POST", timeoutMs: keyTimeoutMs });
+
+export const tryOwnSummary = () =>
+  json<KeyTest>("/api/account/text-services/summary/test", { method: "POST", timeoutMs: keyTimeoutMs });
+
 // Only for administrators
 
 export const listAccounts = () => json<AccountList>("/api/accounts");
@@ -231,6 +256,17 @@ export const updateAccount = (id: AccountId, change: Partial<Omit<UpdateAccountR
 export const getRegistering = () => json<RegisteringSettings>("/api/registering");
 
 export const setRegistering = (body: RegisteringChange) => json<RegisteringSettings>("/api/registering", put(body));
+
+/** The services for the texts of all meetings here. */
+export const getServices = () => json<ServiceSettings>("/api/text-services");
+
+export const setSpeech = (body: SpeechChange) => json<ServiceSettings>("/api/text-services/speech", put(body));
+
+export const setSummary = (body: SummaryChange) => json<ServiceSettings>("/api/text-services/summary", put(body));
+
+export const trySpeech = () => json<KeyTest>("/api/text-services/speech/test", { method: "POST", timeoutMs: keyTimeoutMs });
+
+export const trySummary = () => json<KeyTest>("/api/text-services/summary/test", { method: "POST", timeoutMs: keyTimeoutMs });
 
 /** Those that work, the newest first. */
 export const listRegistrationLinks = () => json<RegistrationLinkList>("/api/registration-links");

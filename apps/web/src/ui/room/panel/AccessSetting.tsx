@@ -1,14 +1,15 @@
+import { useEffect, useState } from "react";
+import { getMeeting } from "../../../api";
 import { accessName, meetingText } from "../../../logic/messages";
 import { AccessChoice } from "../../parts/AccessChoice";
-import { useLoginOptions } from "../../useLoginOptions";
 import type { Access } from "../room";
 
 /** Not in the design: who may see and save the recordings. The host changes it, co-hosts read it. */
-export function AccessSetting({ value, onChange }: Access) {
+export function AccessSetting({ room, value, onChange }: Access) {
   return (
     <div className="foot" data-addition="recording-access">
       {onChange ? (
-        <Choice value={value} onChange={onChange} />
+        <Choice room={room} value={value} onChange={onChange} />
       ) : (
         <p className="helper">
           {`録画を見たり保存したりできる人: ${accessName[value]}`}
@@ -20,7 +21,11 @@ export function AccessSetting({ value, onChange }: Access) {
   );
 }
 
-/** Nothing else in a call needs to know what this server can do, so it asks by itself. */
-function Choice(choice: Required<Access>) {
-  return <AccessChoice {...choice} texts={useLoginOptions()?.texts ?? false} />;
+/** Nothing else in a call needs to know what this meeting can have, so it asks by itself. */
+function Choice({ room, ...choice }: Required<Access>) {
+  const [texts, setTexts] = useState(false);
+  useEffect(() => {
+    getMeeting(room).then((meeting) => setTexts(meeting.texts), () => {});
+  }, [room]);
+  return <AccessChoice {...choice} texts={texts} />;
 }

@@ -2591,6 +2591,8 @@ async fn the_database_has_no_secret() {
             "summaries",
             "service_leftovers",
             "service_use",
+            // Of the keys in here `service_settings.rs` looks for the plain ones.
+            "service_settings",
         ]
         .contains(&table);
         assert_eq!(text.is_empty(), is_empty, "{table}");

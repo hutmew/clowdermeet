@@ -97,6 +97,8 @@ export const complete = (more: Partial<TranscriptState & { status: "complete" }>
 export const texts: RecordingTexts = {
   told_speech: true,
   told_summary: true,
+  speech_by_host: false,
+  summary_by_host: false,
   transcript: complete(),
   summary: { status: "complete" },
   version: "1",

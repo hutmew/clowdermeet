@@ -484,7 +484,7 @@ mod tests {
     use futures_util::future::BoxFuture;
 
     use super::super::cutting::Piece;
-    use super::super::speech::{Sound, Written};
+    use super::super::speech::{KeyMark, Sound, Written};
     use super::*;
 
     /// Takes the first two requests and keeps something of each, and then it refuses.
@@ -539,6 +539,14 @@ mod tests {
         fn forget<'a>(&'a self, kept: &'a str) -> BoxFuture<'a, Result<(), ServiceFailure>> {
             self.kept.lock().unwrap().remove(kept);
             async { Ok(()) }.boxed()
+        }
+
+        fn try_key(&self) -> BoxFuture<'_, Result<(), ServiceFailure>> {
+            unreachable!("the commands have a recording to try a key with")
+        }
+
+        fn mark(&self, _kept: &str) -> KeyMark {
+            unreachable!("the commands delete at once what they have had made")
         }
     }
 

@@ -8,6 +8,7 @@ pub mod entry;
 pub mod records;
 pub mod registering;
 pub mod room;
+pub mod services;
 pub mod transcript;
 
 pub fn role_name(role: Role) -> &'static str {
@@ -76,8 +77,8 @@ const ACCESS_HINT: &str =
     "参加した人は、このミーティングのすべての録画を見たり保存したりできます。";
 const ACCESS_HINT_TEXTS: &str = "発言録と要約があれば、それも読めます。";
 
-/// What it means that everybody may see the recordings. `texts` is `LoginOptions.texts`: this server makes transcripts, or
-/// has some from before.
+/// What it means that everybody may see the recordings. `texts` is `Meeting.texts`: they can get transcripts, or there are
+/// some from before.
 pub fn access_hint(texts: bool) -> String {
     match texts {
         true => format!("{ACCESS_HINT}{ACCESS_HINT_TEXTS}"),

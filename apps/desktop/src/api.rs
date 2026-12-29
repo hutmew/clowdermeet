@@ -16,15 +16,16 @@ use clowdermeet_protocol::{
     CorrectionRequest, CreateRoomRequest, DeviceMark, EntryAnswer, EntryDecision, EntryRequest,
     EntryRequestCreated, EntryRequestForm, EntryRequestList, EntryRequestProof, ErrorCode,
     FinishNewEmailRequest, GuestEntry, GuestEntrySetting, InviteInfo, InviteToken, InvitedAddress,
-    InvitedId, InvitedSetting, JoinRequest, JoinResponse, KnownPerson, LOGIN_HEADER, LoginEntry,
-    LoginId, LoginList, LoginOptions, LoginToken, MailCode, MakeTranscriptRequest, ManagedAccount,
-    Meeting, MeetingList, NewEmailRequest, NewRegistrationLink, Password, PasswordResetRequest,
-    PeopleList, ProofRequest, ProofStarted, ProofToken, RecordingAccess, RecordingAccessSetting,
-    RecordingList, RecordingMode, RecordingState, RecordingTexts, RegisteringChange,
-    RegisteringSettings, RegistrationLinkCreated, RegistrationLinkEntry, RegistrationLinkId,
-    RegistrationLinkList, RegistrationLinkToken, RegistrationRequest, RejoinRequest,
-    RemovalRequest, RequestToken, RoomId, SessionToken, StartRecordingRequest, TextOrder,
-    Transcript, UnixMillis, UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
+    InvitedId, InvitedSetting, JoinRequest, JoinResponse, KeyTest, KnownPerson, LOGIN_HEADER,
+    LoginEntry, LoginId, LoginList, LoginOptions, LoginToken, MailCode, MakeTranscriptRequest,
+    ManagedAccount, Meeting, MeetingList, NewEmailRequest, NewRegistrationLink, Password,
+    PasswordResetRequest, PeopleList, ProofRequest, ProofStarted, ProofToken, RecordingAccess,
+    RecordingAccessSetting, RecordingList, RecordingMode, RecordingState, RecordingTexts,
+    RegisteringChange, RegisteringSettings, RegistrationLinkCreated, RegistrationLinkEntry,
+    RegistrationLinkId, RegistrationLinkList, RegistrationLinkToken, RegistrationRequest,
+    RejoinRequest, RemovalRequest, RequestToken, RoomId, ServiceSettings, SessionToken,
+    SpeechChange, StartRecordingRequest, SummaryChange, TextOrder, Transcript, UnixMillis,
+    UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
 };
 use reqwest::header::{DATE, HeaderMap, RANGE};
 use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response, Url, redirect};
@@ -113,6 +114,12 @@ fn refusal(code: ErrorCode) -> &'static str {
         }
         ErrorCode::AddressTaken => {
             "このメールアドレスのアカウントはもうあります。ログインしてください。"
+        }
+        ErrorCode::KeyOfAnother => {
+            "この API キーは、ほかのサービスのもののようです。サービスとキーを確認してください。"
+        }
+        ErrorCode::SecretUnreadable => {
+            "サーバーにある、API キーを守るためのファイルを読めないため、保存できません。サーバーを運用する人に連絡してください。"
         }
         // It comes with how long to wait: see `Failure::TooOften`.
         ErrorCode::TooOften => mail_too_often(0),
@@ -494,6 +501,73 @@ impl Api {
     pub async fn end_other_logins(&self) -> Result<(), Failure> {
         self.done(self.request(Method::DELETE, &["account", "logins"]))
             .await
+    }
+
+    /// The services for the texts of the own meetings. Every change answers with all of it.
+    pub async fn own_services(&self) -> Result<ServiceSettings, Failure> {
+        let request = self.request(Method::GET, &["account", "text-services"]);
+        self.answer(request).await
+    }
+
+    /// The mark of the device goes along by itself, here and wherever a service is set.
+    pub async fn set_own_speech(&self, change: SpeechChange) -> Result<ServiceSettings, Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::PUT, &["account", "text-services", "speech"]);
+        let mark = self.logins.mark();
+        self.answer(request.json(&SpeechChange { mark, ..change }))
+            .await
+    }
+
+    pub async fn set_own_summary(&self, change: SummaryChange) -> Result<ServiceSettings, Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::PUT, &["account", "text-services", "summary"]);
+        let mark = self.logins.mark();
+        self.answer(request.json(&SummaryChange { mark, ..change }))
+            .await
+    }
+
+    /// The key that is saved. The server asks the service, and waits up to 20 seconds for it.
+    pub async fn try_own_speech(&self) -> Result<KeyTest, Failure> {
+        let parts = ["account", "text-services", "speech", "test"];
+        self.answer(self.request(Method::POST, &parts)).await
+    }
+
+    pub async fn try_own_summary(&self) -> Result<KeyTest, Failure> {
+        let parts = ["account", "text-services", "summary", "test"];
+        self.answer(self.request(Method::POST, &parts)).await
+    }
+
+    /// The services for the texts of all meetings here.
+    pub async fn services(&self) -> Result<ServiceSettings, Failure> {
+        self.answer(self.request(Method::GET, &["text-services"]))
+            .await
+    }
+
+    pub async fn set_speech(&self, change: SpeechChange) -> Result<ServiceSettings, Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::PUT, &["text-services", "speech"]);
+        let mark = self.logins.mark();
+        self.answer(request.json(&SpeechChange { mark, ..change }))
+            .await
+    }
+
+    pub async fn set_summary(&self, change: SummaryChange) -> Result<ServiceSettings, Failure> {
+        self.need_secrecy()?;
+        let request = self.request(Method::PUT, &["text-services", "summary"]);
+        let mark = self.logins.mark();
+        self.answer(request.json(&SummaryChange { mark, ..change }))
+            .await
+    }
+
+    /// As `try_own_speech`.
+    pub async fn try_speech(&self) -> Result<KeyTest, Failure> {
+        let request = self.request(Method::POST, &["text-services", "speech", "test"]);
+        self.answer(request).await
+    }
+
+    pub async fn try_summary(&self) -> Result<KeyTest, Failure> {
+        let request = self.request(Method::POST, &["text-services", "summary", "test"]);
+        self.answer(request).await
     }
 
     pub async fn accounts(&self) -> Result<Vec<ManagedAccount>, Failure> {

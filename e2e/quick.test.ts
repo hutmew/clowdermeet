@@ -640,6 +640,23 @@ describe("what was said in a recording, after the call", () => {
     hasWords(transcript, { name: "机上", hertz: desktopHertz, stretches: [[0, from], [to, files.mixed.end]], within: 0.5 });
   });
 
+  it("both pages for the services name them, and leave nobody anything to change", async () => {
+    const page = await host.page.context().newPage();
+    for (const [path, why] of [
+      ["/server", "サーバーの .env で設定されているため、ここでは変更できません。"],
+      ["/settings", "このサーバー全体で設定されているため、変更できません。"],
+    ] as const) {
+      await page.goto(path);
+      for (const [kind, service] of [["音声を文章にするサービス", "ElevenLabs"], ["要約を作るサービス", "Anthropic"]] as const) {
+        const part = page.getByRole("group", { name: kind, exact: true });
+        const text = await part.innerText();
+        assert.ok(text.includes(service) && text.includes(why), text);
+        assert.equal(await part.getByRole("button").count(), 0);
+      }
+    }
+    await page.close();
+  });
+
   it("the host reads it, with the summary above it", async () => {
     await rowOf(host).getByRole("button", { name: "発言録を開く" }).click();
     const { page } = host;

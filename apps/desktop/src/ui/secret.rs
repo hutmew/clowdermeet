@@ -118,6 +118,8 @@ pub fn is_too_short(Password(password): &Password) -> bool {
 pub struct PasswordField {
     id: &'static str,
     label: &'static str,
+    /// What the button says while the password is hidden, and while it is shown.
+    eye: [&'static str; 2],
     field: Rc<dyn SecretField>,
     /// The stop for Tab in front of a field that is none.
     stop: FocusHandle,
@@ -169,6 +171,7 @@ impl PasswordField {
             Self {
                 id,
                 label,
+                eye: ["パスワードを表示", "パスワードを隠す"],
                 field,
                 stop: cx.focus_handle().tab_stop(true),
                 shown: false,
@@ -182,6 +185,11 @@ impl PasswordField {
     /// What to know about it, below the field.
     pub fn hint(&mut self, hint: impl Into<SharedString>) {
         self.hints.push(hint.into());
+    }
+
+    /// For something secret that is no password.
+    pub fn call_eye(&mut self, words: [&'static str; 2]) {
+        self.eye = words;
     }
 
     fn act(&mut self, word: Word, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,9 +258,10 @@ impl Render for PasswordField {
                 }
             });
         }
+        let [show, hide] = self.eye;
         let (icon, name) = match self.shown {
-            true => (Icon::NoEye, "パスワードを隠す"),
-            false => (Icon::Eye, "パスワードを表示"),
+            true => (Icon::NoEye, hide),
+            false => (Icon::Eye, show),
         };
         let eye = Button::new(format!("{}-eye", self.id), name, Skin::QUIET)
             .tip()

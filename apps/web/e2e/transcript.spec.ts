@@ -149,6 +149,14 @@ test("a transcript that failed says why, and offers what leads on from there", a
     await press(host, transcriptText.tryAgain);
     await expect(main).toContainText(transcriptText.waiting);
   }
+  // With a key of the host it is the host who has to look at it. Nobody else could do anything there.
+  mock.texts.byHost = true;
+  mock.texts.fail("service_refused");
+  await look(host);
+  await expect(main.getByRole("alert")).toHaveText(text.host_refused(speech.name));
+  await press(host, transcriptText.tryAgain);
+  await expect(main).toContainText(transcriptText.waiting);
+  mock.texts.byHost = false;
   mock.texts.fail("files_missing");
   await look(host);
   await expect(main.getByRole("alert")).toHaveText(text.files_missing);

@@ -18,6 +18,7 @@ import { MissingView } from "./ui/missing/MissingView";
 import { ToastProvider } from "./ui/parts/Toast";
 import { PasswordPage } from "./ui/password/PasswordPage";
 import { RegisterPage } from "./ui/register/RegisterPage";
+import { ServerPage } from "./ui/services/ServerPage";
 import { SettingsPage } from "./ui/settings/SettingsPage";
 
 /** Where an invite was, once it is taken out of the address. */
@@ -95,6 +96,8 @@ function page(kept: Kept): ReactNode {
       return withLogin((login) => <SettingsPage login={login} />);
     case pages.accounts:
       return withLogin((login) => <AccountsPage login={login} />);
+    case pages.server:
+      return withLogin((login) => <ServerPage login={login} />);
     case pages.password:
       return <PasswordPage token={token ?? null} />;
     case pages.register:

@@ -27,7 +27,7 @@ fn open_settings(cx: &mut TestAppContext, server: &Rc<FakeServer>) -> (AnyWindow
 }
 
 fn all_in_sight(cx: &mut TestAppContext, window: AnyWindowHandle) {
-    cx.simulate_window_resize(window, size(px(1440.), px(1600.)));
+    cx.simulate_window_resize(window, size(px(1440.), px(2000.)));
 }
 
 fn change_password(cx: &mut TestAppContext, window: AnyWindowHandle, current: &str, new: &str) {

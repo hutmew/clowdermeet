@@ -2,13 +2,14 @@
 //! meetings of that account and one link, and it follows the rules of the real one: whoever is not logged in is a
 //! guest, guest entry decides how guests come in, and the role decides the rest. `rules` holds both to them.
 //!
-//! `registering` is the part of it with which people prove their address, and `transcripts` the one that has what was
-//! said in the recordings.
+//! `registering` is the part of it with which people prove their address, `transcripts` the one that has what was said in
+//! the recordings, and `services` the one that knows who makes those.
 //!
 //! What it knows is in public fields, which a test changes at any time. `fails` and `never_answers` bring trouble to
 //! one question, and the lists at the end say what has been asked.
 
 pub mod registering;
+pub mod services;
 pub mod transcripts;
 
 use std::cell::{Cell, RefCell};
@@ -22,7 +23,7 @@ use clowdermeet_desktop::api::{Failure, Piece, ServerClock};
 use clowdermeet_desktop::backend::{
     AccountChange, Backend, By, Entry, FileOf, FileStream, Joined, LoginAttempt, LostCall,
     MeetingChange, NewLogin, NotJoined, RecordingRequest, RecordingsOf, Reply, RoomAccess,
-    TextFile, TextsOf,
+    ServiceChange, ServiceKind, ServicesOf, TextFile, TextsOf,
 };
 use clowdermeet_desktop::call::{
     Call, CallControl, CallState, Camera, Choices, Command, Connection, DeviceChoice, EndReason,
@@ -32,14 +33,15 @@ use clowdermeet_desktop::playback::SoundSink;
 use clowdermeet_protocol::{
     Account, AccountId, AppLoginResponse, Corrected, CorrectionRequest, CreateRoomRequest,
     DeviceMark, EntryAnswer, EntryDecision, EntryRequest, EntryRequestId, ErrorCode, GuestEntry,
-    InviteInfo, InviteToken, InvitedId, InvitedPerson, KnownPerson, LinkReplaced, LoginEntry,
-    LoginId, LoginKind, LoginOptions, LoginToken, MAX_INVITED, MailCode, MakeTranscriptRequest,
-    ManagedAccount, Meeting, MeetingControl, MeetingList, ParticipantId, Password, Person,
-    ProofStarted, ProofToken, RecordedVideo, RecordingAccess, RecordingFile, RecordingFileKind,
-    RecordingId, RecordingList, RecordingState, RecordingSummary, RecordingTexts,
-    RegisteringChange, RegisteringSettings, RegistrationLinkCreated, RegistrationLinkEntry,
-    RegistrationLinkId, RegistrationLinkToken, RemovalRequest, RequestToken, Role, RoomId,
-    SessionToken, TextOrder, TextServices, Transcript, UnixMillis, WhoMayRegister,
+    InviteInfo, InviteToken, InvitedId, InvitedPerson, KeyTestResult, KnownPerson, LinkReplaced,
+    LoginEntry, LoginId, LoginKind, LoginOptions, LoginToken, MAX_INVITED, MailCode,
+    MakeTranscriptRequest, ManagedAccount, Meeting, MeetingControl, MeetingList, ParticipantId,
+    Password, Person, ProofStarted, ProofToken, RecordedVideo, RecordingAccess, RecordingFile,
+    RecordingFileKind, RecordingId, RecordingList, RecordingState, RecordingSummary,
+    RecordingTexts, RegisteringChange, RegisteringSettings, RegistrationLinkCreated,
+    RegistrationLinkEntry, RegistrationLinkId, RegistrationLinkToken, RemovalRequest, RequestToken,
+    Role, RoomId, ServiceSettings, SessionToken, TextOrder, TextServices, Transcript, UnixMillis,
+    WhoMayRegister,
 };
 use futures_util::future::LocalBoxFuture;
 use reqwest::Url;
@@ -125,7 +127,16 @@ pub struct FakeServer {
     pub stands_still_after: Cell<Option<u64>>,
     pub standing_still: RefCell<Vec<mpsc::Sender<Piece>>>,
 
+    /// Those that `.env` sets.
     text_services: RefCell<Option<TextServices>>,
+    /// For the recordings the same ones count as the own ones of the host.
+    pub services_by_host: Cell<bool>,
+    /// What 参加者A has saved, and what an administrator has saved for everybody. The texts of the recordings know nothing
+    /// of it.
+    pub own_services: RefCell<services::Saved>,
+    pub shared_services: RefCell<services::Saved>,
+    /// What the service says to the next keys that are tried.
+    pub key_answer: Cell<KeyTestResult>,
     /// What there is of the recordings, by their ids. In `recordings` it counts for nothing. `change_texts` and what
     /// stands beside it change it.
     texts: RefCell<HashMap<RecordingId, Texts>>,
@@ -159,6 +170,8 @@ pub struct FakeServer {
     pub recorded: RefCell<Vec<RecordingRequest>>,
     /// The mark of the last time, which the app has brought along.
     pub mark: RefCell<Option<DeviceMark>>,
+    /// Every other setting for a service, also those that were refused.
+    pub changed_services: RefCell<Vec<(ServicesOf, ServiceChange)>>,
     pub changed_accounts: RefCell<Vec<(AccountId, AccountChange)>>,
     pub asked_for: RefCell<Vec<(FileOf, Range<u64>)>>,
     /// Every order from the dialog, also those that were refused.
@@ -185,6 +198,9 @@ pub enum Question {
     EndLogin,
     EndOtherLogins,
     WebAddress,
+    Services,
+    SetService,
+    TryKey,
     Accounts,
     ChangeAccount,
     LoginOptions,
@@ -316,6 +332,10 @@ impl FakeServer {
             stands_still_after: Default::default(),
             standing_still: Default::default(),
             text_services: Default::default(),
+            services_by_host: Default::default(),
+            own_services: Default::default(),
+            shared_services: Default::default(),
+            key_answer: Cell::new(KeyTestResult::Works),
             texts: Default::default(),
             terms: Default::default(),
             browser: watch::Sender::new(None),
@@ -337,6 +357,7 @@ impl FakeServer {
             removed: Default::default(),
             recorded: Default::default(),
             mark: Default::default(),
+            changed_services: Default::default(),
             changed_accounts: Default::default(),
             asked_for: Default::default(),
             ordered: Default::default(),
@@ -613,6 +634,18 @@ impl FakeServer {
             false => Err(Failure::Refused(ErrorCode::Forbidden)),
         })?;
         answer()
+    }
+
+    /// Those of everybody are for administrators.
+    fn for_services<T>(
+        &self,
+        of: ServicesOf,
+        answer: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        match of {
+            ServicesOf::Own => self.for_account(answer),
+            ServicesOf::Everybody => self.for_admin(answer),
+        }
     }
 
     /// What decides about the recordings of a meeting. The role comes with the login, or with the session.
@@ -900,7 +933,16 @@ impl FakeServer {
     fn find_meeting(&self, room: &RoomId) -> Result<Meeting, Failure> {
         let meetings = self.meetings.borrow();
         let found = meetings.iter().find(|meeting| meeting.room_id == *room);
-        found.cloned().ok_or(Failure::Refused(ErrorCode::Forbidden))
+        let found = found.map(|meeting| self.with_what_it_can_have(meeting));
+        found.ok_or(Failure::Refused(ErrorCode::Forbidden))
+    }
+
+    /// Whether it gets texts is worked out for every answer.
+    fn with_what_it_can_have(&self, meeting: &Meeting) -> Meeting {
+        Meeting {
+            texts: self.has_texts(&meeting.room_id),
+            ..meeting.clone()
+        }
     }
 
     fn change_own_meeting(&self, change: impl FnOnce(&mut MeetingControl)) {
@@ -1178,6 +1220,34 @@ impl Backend for FakeServer {
         self.reply(Question::WebAddress, || Ok(address("")))
     }
 
+    fn services(&self, of: ServicesOf) -> Reply<ServiceSettings> {
+        self.reply(Question::Services, || {
+            self.for_services(of, || Ok(self.settings_of(of)))
+        })
+    }
+
+    fn set_service(
+        &self,
+        of: ServicesOf,
+        change: ServiceChange,
+        by: Password,
+    ) -> Reply<ServiceSettings> {
+        self.changed_services
+            .borrow_mut()
+            .push((of, change.clone()));
+        self.reply(Question::SetService, || {
+            self.for_services(of, || {
+                self.for_secrets(|| self.change_service(of, &change, &by))
+            })
+        })
+    }
+
+    fn try_key(&self, of: ServicesOf, kind: ServiceKind) -> Reply<KeyTestResult> {
+        self.reply(Question::TryKey, || {
+            self.for_services(of, || self.try_saved(of, kind))
+        })
+    }
+
     fn accounts(&self) -> Reply<Vec<ManagedAccount>> {
         self.reply(Question::Accounts, || {
             self.for_admin(|| {
@@ -1305,7 +1375,11 @@ impl Backend for FakeServer {
             self.for_account(|| {
                 let meetings = self.meetings.borrow();
                 Ok(MeetingList {
-                    meetings: meetings.iter().take(count).cloned().collect(),
+                    meetings: meetings
+                        .iter()
+                        .take(count)
+                        .map(|meeting| self.with_what_it_can_have(meeting))
+                        .collect(),
                     more: meetings.len() > count,
                 })
             })
@@ -1737,6 +1811,7 @@ pub fn meeting(id: &str, title: &str, role: Role, guest_entry: GuestEntry) -> Me
         host,
         recording_access: RecordingAccess::Hosts,
         people_inside: 0,
+        texts: false,
         control: role.can_manage_entry().then(|| MeetingControl {
             guest_entry,
             invited: Vec::new(),

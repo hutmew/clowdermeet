@@ -1,5 +1,5 @@
 //! The speech services and the one for summaries as a small HTTP server of our own on 127.0.0.1. `SPEECH_URL` and
-//! `SUMMARY_URL` lead here. It passes nothing on.
+//! `SUMMARY_URL` lead here, and so does `Addresses` for what is set on a page. It passes nothing on.
 //!
 //! - It is strict: what the page of a service asks for and is not there, or is there and wrong, is 400 with a complaint for
 //!   the test.
@@ -8,7 +8,7 @@
 //!   the providers of models.
 //! - It can misbehave. Its messages repeat what it was sent then, as those of a real service can.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::f64::consts::TAU;
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use clowdermeet_server::transcripts::Addresses;
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
@@ -114,6 +115,10 @@ pub enum Wanted {
     Deleting,
     /// Of Azure.
     AzureTranscript,
+    /// Whether a key works: ElevenLabs is asked for a transcript that is not there.
+    Trying,
+    /// The same, and Azure is asked for a list.
+    AzureTrying,
     /// Of whoever has a model, and so is the next one.
     CountingTokens,
     Summary,
@@ -151,6 +156,13 @@ impl Asked {
 
     pub fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap()
+    }
+
+    /// The one that it was sent with, in whichever header.
+    pub fn key(&self) -> String {
+        let key = KEYS.iter().find_map(|name| self.headers.get(*name));
+        let key = key.unwrap().to_str().unwrap();
+        key.trim_start_matches("Bearer ").to_owned()
     }
 }
 
@@ -205,8 +217,8 @@ struct Notes {
     asked: Mutex<Vec<Asked>>,
     /// Some for a certain kind of request, others for whatever comes.
     next: Mutex<VecDeque<(Option<Wanted>, Misbehaviour)>>,
-    /// The transcripts that nobody has had deleted.
-    kept: Mutex<BTreeSet<String>>,
+    /// The transcripts that nobody has had deleted, each with the key that it was made with.
+    kept: Mutex<BTreeMap<String, String>>,
 }
 
 pub struct PretendServices {
@@ -221,6 +233,14 @@ impl Drop for PretendServices {
         self.serving.abort();
     }
 }
+
+/// For what is set on a page, in a test without these services: nobody is there. So a made-up key and the sound of a test
+/// go to no real service, whatever a test forgets.
+pub fn nowhere() -> Addresses {
+    Addresses::read(|_| Some(NOWHERE.to_owned())).unwrap()
+}
+
+pub const NOWHERE: &str = "http://127.0.0.1:1";
 
 impl PretendServices {
     pub async fn start() -> Self {
@@ -257,9 +277,16 @@ impl PretendServices {
         self.notes.asked.lock().unwrap().clone()
     }
 
+    /// The keys of all requests of this kind, in the order in which they came.
+    pub fn keys(&self, wanted: Wanted) -> Vec<String> {
+        let asked = self.asked().into_iter();
+        let these = asked.filter(|asked| asked.wanted == wanted);
+        these.map(|asked| asked.key()).collect()
+    }
+
     /// The ids of the transcripts that ElevenLabs would still have.
     pub fn kept(&self) -> Vec<String> {
-        self.notes.kept.lock().unwrap().iter().cloned().collect()
+        self.notes.kept.lock().unwrap().keys().cloned().collect()
     }
 }
 
@@ -271,6 +298,8 @@ enum Order {
         terms: Vec<String>,
     },
     Deleting(String),
+    Reading(String),
+    Listing,
     Model {
         model: String,
         /// How many tokens it has. Here each letter is one.
@@ -284,7 +313,8 @@ impl Order {
     fn echo(&self) -> String {
         match self {
             Self::Speech { terms, .. } => terms.join(" "),
-            Self::Deleting(id) => id.clone(),
+            Self::Deleting(id) | Self::Reading(id) => id.clone(),
+            Self::Listing => "the list".into(),
             Self::Model { question, .. } => question.words(),
         }
     }
@@ -303,6 +333,8 @@ async fn answer(
     let (wanted, provider) = match (method.as_str(), path) {
         ("POST", "/v1/speech-to-text") => (Wanted::Transcript, None),
         ("DELETE", _) if path.starts_with(TRANSCRIPTS) => (Wanted::Deleting, None),
+        ("GET", _) if path.starts_with(TRANSCRIPTS) => (Wanted::Trying, None),
+        ("GET", "/speechtotext/transcriptions") => (Wanted::AzureTrying, None),
         ("POST", "/speechtotext/transcriptions:transcribe") => (Wanted::AzureTranscript, None),
         ("POST", "/v1/messages/count_tokens") => (Wanted::CountingTokens, Some(Anthropic)),
         ("POST", "/v1/messages") => (Wanted::Summary, Some(Anthropic)),
@@ -334,6 +366,19 @@ async fn answer(
             has_key(&headers, "xi-api-key").map(|()| Order::Deleting(id.to_owned()))
         }
         Wanted::AzureTranscript => for_azure(&uri, &headers, &body),
+        Wanted::Trying => {
+            let id = uri.path().strip_prefix(TRANSCRIPTS).unwrap_or_default();
+            // Nobody has to read a real one to know whether a key works.
+            let has_key = |()| has_key(&headers, "xi-api-key");
+            let asked = is(id == "none", "a transcript that could be there").and_then(has_key);
+            asked.map(|()| Order::Reading(id.to_owned()))
+        }
+        Wanted::AzureTrying => {
+            let is_short = uri.query() == Some("top=1&api-version=2025-10-15");
+            let has_key = |()| has_key(&headers, "ocp-apim-subscription-key");
+            let listed = is(is_short, "another list").and_then(has_key);
+            listed.map(|()| Order::Listing)
+        }
         Wanted::CountingTokens | Wanted::Summary => {
             let counts = wanted == Wanted::CountingTokens;
             match provider.unwrap() {
@@ -389,8 +434,10 @@ async fn answer(
         }
         Some(Misbehaviour::OutOfMoney) => {
             let code = match (wanted, provider) {
-                (Wanted::Transcript | Wanted::Deleting, _) => "insufficient_credits",
-                (Wanted::AzureTranscript, _) => "QuotaViolation",
+                (Wanted::Transcript | Wanted::Deleting | Wanted::Trying, _) => {
+                    "insufficient_credits"
+                }
+                (Wanted::AzureTranscript | Wanted::AzureTrying, _) => "QuotaViolation",
                 (_, Some(OpenAi)) => "credit_balance_exhausted",
                 (_, Some(Google)) => "quota_exceeded",
                 _ => "enforced_spend_limit_reached",
@@ -418,19 +465,28 @@ async fn answer(
             heard, length_ms, ..
         } if wanted == Wanted::Transcript => {
             let id = format!("transcription-{number}");
-            notes.kept.lock().unwrap().insert(id.clone());
+            let key = notes.asked.lock().unwrap()[number].key();
+            notes.kept.lock().unwrap().insert(id.clone(), key);
             of_elevenlabs(heard, *length_ms, &id).to_string()
         }
         Order::Speech {
             heard, length_ms, ..
         } => of_azure(heard, *length_ms).to_string(),
-        Order::Deleting(id) => match notes.kept.lock().unwrap().remove(id) {
-            true => json!({"message": "Delete completed successfully."}).to_string(),
-            false => {
+        Order::Deleting(id) => {
+            let key = notes.asked.lock().unwrap()[number].key();
+            let mut kept = notes.kept.lock().unwrap();
+            // For another account it looks as if there were none.
+            if kept.get(id) != Some(&key) {
                 let code = Some("transcript_not_found");
                 return refusal(wanted, provider, 404, code, &echo);
             }
-        },
+            kept.remove(id);
+            json!({"message": "Delete completed successfully."}).to_string()
+        }
+        Order::Reading(_) => {
+            return refusal(wanted, provider, 404, Some("transcript_not_found"), &echo);
+        }
+        Order::Listing => json!({ "values": [] }).to_string(),
         Order::Model { tokens, .. } if wanted == Wanted::CountingTokens => {
             let counted = match provider.unwrap() {
                 Anthropic => json!({ "input_tokens": tokens }),
@@ -546,7 +602,7 @@ fn refusal(
         Wanted::Transcript | Wanted::Deleting if status == 422 => {
             json!({"detail": [{"loc": ["body", "file"], "msg": message, "type": "value_error"}]})
         }
-        Wanted::Transcript | Wanted::Deleting => {
+        Wanted::Transcript | Wanted::Deleting | Wanted::Trying => {
             let (kind, of_kind) = match status {
                 401 => ("authentication_error", "invalid_api_key"),
                 402 => ("payment_required", "insufficient_credits"),
@@ -562,7 +618,7 @@ fn refusal(
                 "param": null
             }})
         }
-        Wanted::AzureTranscript | Wanted::Nothing => {
+        Wanted::AzureTranscript | Wanted::AzureTrying | Wanted::Nothing => {
             let of_status = match status {
                 401 => "Unauthorized",
                 403 => "Forbidden",
@@ -606,15 +662,17 @@ fn is(right: bool, complaint: impl Into<String>) -> Result<(), String> {
     }
 }
 
+/// The headers in which the services want a key, each in one of them.
+const KEYS: [&str; 5] = [
+    "xi-api-key",
+    "ocp-apim-subscription-key",
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+];
+
 /// The key stands in this header and in no other one.
 fn has_key(headers: &HeaderMap, name: &str) -> Result<(), String> {
-    const KEYS: [&str; 5] = [
-        "xi-api-key",
-        "ocp-apim-subscription-key",
-        "authorization",
-        "x-api-key",
-        "x-goog-api-key",
-    ];
     let key = headers.get(name).and_then(|key| key.to_str().ok());
     is(
         key.is_some_and(|key| !key.is_empty()),

@@ -84,7 +84,8 @@ impl RecordingState {
 #[ts(export_to = "protocol.ts")]
 pub struct RecordingList {
     pub recordings: Vec<RecordingSummary>,
-    /// Null on a server that makes no transcripts. Some from before can be there all the same.
+    /// Those of the meeting's host at this moment. Null: no transcripts are made for it now. Some from before can be
+    /// there all the same.
     pub text_services: Option<TextServices>,
 }
 

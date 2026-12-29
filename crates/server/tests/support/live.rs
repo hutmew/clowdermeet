@@ -30,6 +30,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::database::new_database;
 pub use super::people::*;
+use super::services::nowhere;
 
 #[path = "../../../recorder/tests/support/mod.rs"]
 pub mod sound;
@@ -74,6 +75,9 @@ impl Stack {
             session_ttl: Duration::from_secs(600),
             mail: None,
             texts: None,
+            summaries: None,
+            keys_secret: self.recordings_dir.join("keys.secret"),
+            addresses: nowhere(),
             trusted_proxies: TrustedProxies::default(),
             contact: None,
             timing: Timing::default(),

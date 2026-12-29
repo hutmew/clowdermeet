@@ -54,11 +54,11 @@ export function useFocusOnMount<T extends HTMLElement>() {
 }
 
 /**
- * For a form that is one step of several, or stands in a dialog: its first field has the focus when it comes. With a
- * problem the focus goes to the field that has `aria-invalid`, or else to the first one again. A `Landing` around the
- * form leaves it there. Another step needs another `key`. An object that is made anew each time brings the focus back
- * also when the same thing is wrong once more. What stands in a field of one line can be typed over at once. In one of
- * several lines the next letter comes after it.
+ * For a form that is one step of several, or stands in a dialog: its first field has the focus when it comes, which is
+ * the chosen one if the form begins with a choice. With a problem the focus goes to the field that has `aria-invalid`,
+ * or else to the first one again. A `Landing` around the form leaves it there. Another step needs another `key`. An
+ * object that is made anew each time brings the focus back also when the same thing is wrong once more. What stands in a
+ * field of one line can be typed over at once. In one of several lines the next letter comes after it.
  */
 export function useFormFocus(problem?: string | object | null) {
   const form = useRef<HTMLFormElement>(null);
@@ -66,7 +66,9 @@ export function useFormFocus(problem?: string | object | null) {
   useEffect(() => {
     if (isOpen.current && !problem) return;
     isOpen.current = true;
-    const all = form.current?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input:not([hidden]), textarea");
+    const all = form.current?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      "input:not([hidden], [type=radio]:not(:checked)), textarea",
+    );
     const fields = [...(all ?? [])];
     const field = fields.find((input) => input.ariaInvalid === "true") ?? fields[0];
     field?.focus();

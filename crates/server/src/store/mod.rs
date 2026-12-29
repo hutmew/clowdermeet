@@ -3,9 +3,9 @@
 //!
 //! `accounts.rs` has everything about accounts and logins, `registering.rs` how people make one and prove an address,
 //! `meetings.rs` everything about rooms and the people in them, `entry.rs` guests who ask to come in, `recordings.rs`
-//! recordings, and `transcripts.rs` what was said in them. `texts.rs` has what a list of recordings says about that. The
-//! tables are in `migrations/`. A file there never changes once a database has it. A
-//! change is a new file, named after the time at which it was written.
+//! recordings, and `transcripts.rs` what was said in them. `texts.rs` has what a list of recordings says about that, and
+//! `services.rs` the services that people have set for it. The tables are in `migrations/`. A file there never changes
+//! once a database has it. A change is a new file, named after the time at which it was written.
 //!
 //! Three rules keep changes that meet each other apart:
 //! - Whatever changes a room, or lets somebody into it, first locks the row of the room. Every later statement
@@ -24,6 +24,7 @@ mod entry;
 mod meetings;
 mod recordings;
 pub mod registering;
+mod services;
 mod texts;
 pub mod transcripts;
 
@@ -46,6 +47,7 @@ pub use meetings::{
     Arrival, Inviting, ListRefusal, MeetingRow, Member, NewRoom, Refusal, RemovalRefusal,
 };
 pub use recordings::{Recorded, Unfinished};
+pub use services::{NotSaved, SavedService, Whose};
 pub use texts::TextView;
 
 use crate::accounts::address;

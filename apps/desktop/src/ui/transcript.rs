@@ -286,7 +286,10 @@ impl Reading {
     fn why(&self, about: Kind, reason: TextFailure, again_at: Option<UnixMillis>) -> String {
         let now = UnixMillis::from((self.shared.outside.now)());
         let again = again_text(again_at, now);
-        reason_text(about, reason, self.services.as_ref(), again.as_deref())
+        let texts = self.recording.as_ref().map(|recording| &recording.texts);
+        let by_host = texts.is_some_and(|texts| about.is_by_host(texts));
+        let services = self.services.as_ref();
+        reason_text(about, reason, services, by_host, again.as_deref())
     }
 
     /// For a button that asks nothing first. `wanted` is what it has made, and by which services as far as this person

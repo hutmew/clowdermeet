@@ -12,7 +12,7 @@ const stack = new Stack("with", 18180);
 try {
   await stack.startMedia();
   if (withServer) {
-    await stack.useServices();
+    await stack.useServices({ speech: "elevenlabs", summary: "anthropic" });
     await stack.startServer();
   }
   // A command that makes accounts needs the same program. This server sends no mail. A test that wants one that does

@@ -37,7 +37,6 @@ export type MeetingState =
       kind: "settings";
       meeting: Meeting;
       control: MeetingControl;
-      texts: boolean;
       actions: SettingsActions;
       problem: SettingsProblem | null;
       newLink: NewLink | null;
@@ -167,7 +166,6 @@ export function useMeeting(roomId: RoomId, { toFailure = toApiFailure, news }: O
     kind: "settings",
     meeting,
     control,
-    texts: options?.texts ?? false,
     problem,
     newLink: newLink && { ...newLink, onConfirm: () => void makeNewLink(), onCancel: () => setNewLink(null) },
     actions: {

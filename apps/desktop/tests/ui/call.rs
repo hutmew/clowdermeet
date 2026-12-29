@@ -1817,7 +1817,7 @@ fn the_access_in_the_call_covers_the_texts_where_there_are_some(cx: &mut TestApp
         server.set_text_services(has_texts.then(services));
         let (window, _mac) = open_call(cx, &server);
         // As long as nobody has asked for them, nothing is asked about them.
-        assert_eq!(server.times(Question::LoginOptions), 0);
+        assert_eq!(server.times(Question::Meeting), 0);
         click(cx, window, "people");
         click(cx, window, "records-tab");
         let expected = match has_texts {

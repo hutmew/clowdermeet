@@ -200,6 +200,32 @@ describe("the pretend services", () => {
     assert.match(await complaintAbout(forget()), /nobody has kept/);
   });
 
+  it("say whether a key works, without making anything", async () => {
+    const before = services.asked.length;
+    const tryAt = (path: string, headers: Record<string, string>) => fetch(services.url + path, { headers });
+    const none = "/v1/speech-to-text/transcripts/none";
+    const list = "/speechtotext/transcriptions?top=1&api-version=2025-10-15";
+    // Nobody has this one, and whoever may know that has a key that works.
+    assert.equal((await tryAt(none, ofElevenLabs)).status, 404);
+    assert.match(await complaintAbout(tryAt(none, { "xi-api-key": keys.azure })), /^another key/);
+    const listed = await tryAt(list, { "ocp-apim-subscription-key": keys.azure });
+    assert.deepEqual([listed.status, await listed.json()], [200, { values: [] }]);
+    assert.match(await complaintAbout(tryAt(list, ofElevenLabs)), /^no key/);
+    assert.match(await complaintAbout(tryAt(list.replace("top=1", "top=100"), ofElevenLabs)), /^no such address/);
+    // A question without lines is for those who have a model.
+    const empty = '<terms>\n</terms>\n<transcript title="" length="0:00:00">\n</transcript>\n\n上の発言録を要約してください。';
+    assert.equal((await claude("/count_tokens", { messages: [{ role: "user", content: empty }] })).status, 200);
+    services.misbehave("trying", { status: 401 });
+    assert.equal((await tryAt(none, ofElevenLabs)).status, 401);
+    const asked = services.asked.slice(before).filter(({ complaint }) => !complaint);
+    assert.deepEqual(asked.map(({ service, wanted, status }) => `${service}: ${wanted} ${status}`), [
+      "elevenlabs: trying 404",
+      "azure: trying 200",
+      "anthropic: counting 200",
+      "elevenlabs: trying 401",
+    ]);
+  });
+
   it("sum up the lines that they get", async () => {
     assert.deepEqual(await (await claude("/count_tokens")).json(), { input_tokens: [...`要約${question}`].length });
     const events = (await (await claude("", whole)).text()).matchAll(/^data: (.*)$/gm);

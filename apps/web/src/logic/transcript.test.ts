@@ -300,8 +300,9 @@ describe("the row in the list", () => {
 });
 
 describe("why something has failed", () => {
+  const ofServer = { speech_by_host: false, summary_by_host: false };
   const why = (reason: TextFailure, about: "transcript" | "summary" = "transcript") =>
-    reasonText({ reason, again_at: null }, about, both);
+    reasonText({ reason, again_at: null }, about, both, ofServer);
 
   test.each<[TextFailure, string, "again" | "anew" | null]>([
     [
@@ -320,7 +321,7 @@ describe("why something has failed", () => {
       "このサーバーが使うサービスが変わったため、続きを作れません。新しく作ることはできます。",
       "anew",
     ],
-    ["no_service", "このサーバーでは、今は発言録を作れません。", null],
+    ["no_service", "このミーティングでは、今は発言録を作れません。", null],
     ["files_missing", "この録画の音声ファイルが見つかりません。", null],
     ["internal", "サーバーで問題が起きました。もう一度お試しください。", "again"],
   ])("%s", (reason, text, button) => {
@@ -330,7 +331,7 @@ describe("why something has failed", () => {
 
   test("a summary has reasons of its own, and the name of its own service", () => {
     expect(why("service_limit", "summary")).toMatch(/^Anthropicの残高か/);
-    expect(why("no_service", "summary")).toBe("このサーバーでは、今は要約を作れません。");
+    expect(why("no_service", "summary")).toBe("このミーティングでは、今は要約を作れません。");
     expect(why("too_long", "summary")).toBe("発言録が長すぎるため、要約を作れません。");
     expect(why("declined", "summary")).toBe("Anthropicが、この内容の要約を断りました。");
     expect([wayOn.too_long, wayOn.declined]).toEqual([null, "again"]);
@@ -338,13 +339,37 @@ describe("why something has failed", () => {
 
   test("without a service there is none to name", () => {
     const failed = { reason: "service_limit", again_at: null } as const;
-    expect(reasonText(failed, "transcript", null)).toBe(why("no_service"));
-    expect(reasonText(failed, "summary", { speech, summary: null })).toBe(why("no_service", "summary"));
+    expect(reasonText(failed, "transcript", null, ofServer)).toBe(why("no_service"));
+    expect(reasonText(failed, "summary", { speech, summary: null }, ofServer)).toBe(why("no_service", "summary"));
+  });
+
+  test("with a key of the host only the host can do something about it", () => {
+    const own = (reason: TextFailure, about: "transcript" | "summary" = "transcript") =>
+      reasonText({ reason, again_at: null }, about, both, {
+        speech_by_host: about === "transcript",
+        summary_by_host: about === "summary",
+      });
+    expect(own("service_refused")).toBe(
+      "ElevenLabsが、ホストの保存した API キーを受け付けませんでした。ホストが「設定」で確認してください。",
+    );
+    expect(own("service_limit", "summary")).toBe(
+      "Anthropicの残高か利用枠が足りません。API キーを保存したホストが、Anthropicで確認してください。",
+    );
+    expect(own("service_changed")).toBe(
+      "ホストが使うサービスが変わったため、続きを作れません。新しく作ることはできます。",
+    );
+    for (const reason of ["service_unavailable", "no_service", "internal"] as const) {
+      expect(own(reason)).toBe(why(reason));
+    }
+    // The one says nothing about the other.
+    const onlySpeech = { speech_by_host: true, summary_by_host: false };
+    const refused = { reason: "service_refused", again_at: null } as const;
+    expect(reasonText(refused, "summary", both, onlySpeech)).toBe(why("service_refused", "summary"));
   });
 
   test("a day's limit says until when, as long as that is to come", () => {
     const now = at(2026, 12, 28, 21, 5);
-    const limit = (again_at: number | null) => reasonText({ reason: "daily_limit", again_at }, "transcript", both, now);
+    const limit = (again_at: number | null) => reasonText({ reason: "daily_limit", again_at }, "transcript", both, ofServer, now);
     const until = (when: string) =>
       `このサーバーで1日に作れる量に達しました。${when}を過ぎてから、もう一度お試しください。`;
     const over = "このサーバーで1日に作れる量に達したため、途中で止まりました。もう一度お試しください。";

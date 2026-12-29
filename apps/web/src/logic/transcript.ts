@@ -207,21 +207,30 @@ export function rowButtons({ transcript }: Pick<RowOf, "transcript">, { controls
 
 type Failed = { reason: TextFailure; again_at: UnixMillis | null };
 
-/** Why, with the name of the service that it is about. */
+/** Whether each service of today is one that the host has set. */
+type ByHost = Pick<RecordingTexts, "speech_by_host" | "summary_by_host">;
+
+/** Why, with the name of the service that it is about, and with who can do something about it. */
 export function reasonText(
   { reason, again_at }: Failed,
   about: "transcript" | "summary",
   services: TextServices | null,
+  { speech_by_host, summary_by_host }: ByHost,
   now = Date.now(),
 ): string {
   const text = textFailureMessage;
   const service = about === "summary" ? services?.summary : services?.speech;
+  const byHost = about === "summary" ? summary_by_host : speech_by_host;
   if (!service || reason === "no_service") {
     return about === "summary" ? text.no_summary_service : text.no_speech_service;
   }
   switch (reason) {
     case "service_refused":
+      return text[byHost ? "host_refused" : reason](service.name);
     case "service_limit":
+      return text[byHost ? "host_limit" : reason](service.name);
+    case "service_changed":
+      return text[byHost ? "host_changed" : reason];
     case "service_unavailable":
     case "declined":
       return text[reason](service.name);

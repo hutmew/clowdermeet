@@ -10,6 +10,8 @@ export const pages = {
   create: "/new",
   settings: "/settings",
   accounts: "/accounts",
+  /** What administrators set for the whole server. */
+  server: "/server",
   password: "/password",
   /** For making an account. The secret of a link for it stands behind the #, and is taken out at once. */
   register: "/register",

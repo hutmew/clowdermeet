@@ -12,8 +12,8 @@ use clowdermeet_protocol::{
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Role, SharedString, Subscription,
-    Task, TestSupportExt as _, Window, div, px,
+    AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Role, SharedString,
+    Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 
 use super::account::parts::{BELOW, list_card, row, top, with_account};
@@ -90,7 +90,7 @@ enum About {
 }
 
 /// Something to know about what stands beside it.
-fn note(id: &'static str, text: impl Into<SharedString>) -> AnyElement {
+pub(super) fn note(id: impl Into<ElementId>, text: impl Into<SharedString>) -> AnyElement {
     let text = text.into();
     helper(text.clone())
         .id(id)

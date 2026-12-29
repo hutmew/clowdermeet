@@ -11,6 +11,7 @@ import { Line } from "./lib/line.ts";
 import { allAreTold, Files, gather, heardBetween, logins, notices, recordings } from "./lib/meeting.ts";
 import { codeIn } from "./lib/mail.ts";
 import { DesktopPerson, newLogin, WebPerson } from "./lib/people.ts";
+import { keys } from "./lib/services.ts";
 import { chordHertz, fullTime } from "./lib/signal.ts";
 import { run, sleep, Stack, until } from "./lib/stack.ts";
 import { isMade, linesIn, makeTranscript, makeTranscriptAgain, stateOf, transcriptOf } from "./lib/transcript.ts";
@@ -80,8 +81,9 @@ function isWhole(files: Files, from: number, to: number) {
 
 describe("something breaks during a recording", () => {
   before(async () => {
-    // The other tests have the other providers of models.
-    ({ host, coHost, desktop, link, cable } = await gather(stack, "openai"));
+    // The other tests have the other providers of models. In the quick one the .env sets the services, and in the one for
+    // parity the host does.
+    ({ host, coHost, desktop, link, cable } = await gather(stack, { speech: "elevenlabs", summary: "openai" }));
   }, { timeout: 180_000 });
 
   after(() => stack.stop());
@@ -514,6 +516,22 @@ describe("something breaks during a recording", () => {
     await sleep(10_000);
     assert.deepEqual(services.sent, sent);
     assert.deepEqual(services.complaints, []);
+  });
+
+  it("the keys that somebody has typed on a page are nowhere to be read", async () => {
+    const secret = join(stack.folder, "keys.secret");
+    assert.equal(statSync(secret).mode & 0o777, 0o600, "nobody else reads the file that opens them");
+    const container = await stack.container("postgres");
+    const dump = ["pg_dump", "--username", "clowdermeet", "--inserts", "clowdermeet"];
+    const { stdout: database } = await run("docker", ["exec", container, ...dump], { maxBuffer: 1e9 });
+    const log = readFileSync(join(stack.folder, "server.log"), "utf8");
+    for (const [what, text] of [["the database", database], ["the log", log]] as const) {
+      assert.ok(text.includes("elevenlabs"), `${what} knows the service`);
+      for (const key of [keys.elevenlabs, keys.openai]) {
+        // Bytes stand in hexadecimal digits there.
+        for (const written of [key, Buffer.from(key).toString("hex")]) assert.ok(!text.includes(written), what);
+      }
+    }
   });
 
   it("everybody got the mails that they should have, and no other", () => {

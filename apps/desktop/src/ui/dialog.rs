@@ -168,6 +168,9 @@ impl Sheet {
     }
 }
 
+/// Between the parts of a form in a dialog.
+pub const BETWEEN: gpui_kit::Pixels = px(20.);
+
 /// The word of most questions for not doing it.
 pub const LEAVE: &str = "やめる";
 

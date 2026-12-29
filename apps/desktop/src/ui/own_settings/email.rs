@@ -19,7 +19,7 @@ use crate::ui::account::parts::{MOST_EMAIL, Send, TextField};
 use crate::ui::account::view::way;
 use crate::ui::button::Button;
 use crate::ui::choice::{helper, part};
-use crate::ui::dialog::{Opened, Sheet, problem_in, said};
+use crate::ui::dialog::{BETWEEN, Opened, Sheet, problem_in, said};
 use crate::ui::icon::Icon;
 use crate::ui::page::problem;
 use crate::ui::parts::tag;
@@ -565,9 +565,6 @@ pub(super) fn below(password: Entity<PasswordField>, forgotten: Button) -> Div {
         .child(password)
         .child(forgotten)
 }
-
-/// Between the parts of a form in a dialog.
-const BETWEEN: gpui_kit::Pixels = px(20.);
 
 /// Takes the proof to the server, with the code from the mail if there was one. The new state of the account counts also
 /// if somebody has closed the dialog before the answer comes.

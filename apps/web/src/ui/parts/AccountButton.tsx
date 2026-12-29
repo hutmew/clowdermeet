@@ -17,7 +17,10 @@ export function AccountButton({ name, isAdmin, open, onOpen, onLogout }: Account
   const button = useRef<HTMLButtonElement>(null);
   const label = `アカウント：${name}`;
   const items: MenuItem[] = [{ icon: "settings", label: "設定", href: pages.settings, sameTab: true }];
-  if (isAdmin) items.push({ icon: "users", label: "アカウント管理", href: pages.accounts, sameTab: true });
+  if (isAdmin) {
+    items.push({ icon: "users", label: "アカウント管理", href: pages.accounts, sameTab: true });
+    items.push({ icon: "stage", label: "サーバーの設定", href: pages.server, sameTab: true });
+  }
   items.push({ icon: "right", label: "ログアウト", onSelect: onLogout });
   return (
     <>

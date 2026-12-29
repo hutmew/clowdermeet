@@ -18,17 +18,16 @@ import {
 
 const { people } = samples;
 
-type Changes = Partial<Pick<Parameters<typeof MeetingView>[0], "texts" | "created" | "newLink" | "problem">> &
+type Changes = Partial<Pick<Parameters<typeof MeetingView>[0], "created" | "newLink" | "problem">> &
   Partial<Meeting> & { control?: MeetingControl };
 
-const page = ({ texts = false, created = false, newLink = null, problem = null, ...changes }: Changes = {}) => {
+const page = ({ created = false, newLink = null, problem = null, ...changes }: Changes = {}) => {
   const shown = meeting(changes);
   return (
     <MeetingView
       account={account(shown.role === "host" ? {} : { name: people.B })}
       meeting={shown}
       control={changes.control ?? control()}
-      texts={texts}
       actions={actions}
       created={created}
       newLink={newLink}

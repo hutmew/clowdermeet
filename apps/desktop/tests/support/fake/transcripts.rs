@@ -6,11 +6,11 @@
 use std::collections::HashSet;
 
 use clowdermeet_desktop::api::Failure;
-use clowdermeet_desktop::backend::{TextFile, TextsOf};
+use clowdermeet_desktop::backend::{ServicesOf, TextFile, TextsOf};
 use clowdermeet_protocol::{
     Corrected, Correction, CorrectionRequest, Decision, ErrorCode, Hole, LineId, MAX_CORRECTIONS,
     MAX_LINE_LENGTH, MakeTranscriptRequest, Making, MakingState, Mention, NextAction,
-    ParticipantId, RecordingId, RecordingSummary, RecordingTexts, Role, Speaker, Summary,
+    ParticipantId, RecordingId, RecordingSummary, RecordingTexts, Role, RoomId, Speaker, Summary,
     SummaryState, TextFailure, TextOrder, TextService, TextServices, Topic, Transcript,
     TranscriptLine, TranscriptState, UnixMillis, clean_terms,
 };
@@ -101,8 +101,13 @@ impl Order {
 }
 
 impl Texts {
-    /// `controls` for the host and the co-hosts.
-    fn seen_by(&self, today: Option<&TextServices>, controls: bool) -> RecordingTexts {
+    /// `controls` for the host and the co-hosts. `by_host` if those of today are the host's own.
+    fn seen_by(
+        &self,
+        today: Option<&TextServices>,
+        by_host: bool,
+        controls: bool,
+    ) -> RecordingTexts {
         let speech = today.map(|today| &today.speech);
         let summary = today.and_then(|today| today.summary.as_ref());
         let was_told = |told: bool, service: Option<&TextService>| {
@@ -115,6 +120,8 @@ impl Texts {
         RecordingTexts {
             told_speech: was_told(self.told_speech, speech),
             told_summary: was_told(self.told_summary, summary),
+            speech_by_host: controls && by_host && speech.is_some(),
+            summary_by_host: controls && by_host && summary.is_some(),
             transcript: self.transcript(speech, controls),
             summary: self.summary(summary, controls),
             version: version.unwrap_or_default(),
@@ -218,10 +225,20 @@ impl FakeServer {
         self.call.send_modify(|call| call.text_services = services);
     }
 
-    /// Whether `login_options` says that there are texts.
-    pub(super) fn has_texts(&self) -> bool {
+    /// Whether this meeting can have texts: its host has the services for it, or there are some from before.
+    pub(super) fn has_texts(&self, of: &RoomId) -> bool {
         let texts = self.texts.borrow();
-        self.text_services.borrow().is_some() || texts.values().any(|one| one.written.is_some())
+        let has_some = *of == room() && texts.values().any(|one| one.written.is_some());
+        // 参加者B has set nothing for their own meetings.
+        let is_own = self.meetings.borrow().iter().any(|meeting| {
+            let is_host = meeting.role == Role::Host;
+            meeting.room_id == *of && is_host
+        });
+        let of = match is_own {
+            true => ServicesOf::Own,
+            false => ServicesOf::Everybody,
+        };
+        has_some || self.settings_of(of).ready
     }
 
     /// As the host sees them.
@@ -329,7 +346,8 @@ impl FakeServer {
     fn texts_for(&self, recording: &RecordingId, controls: bool) -> RecordingTexts {
         let texts = self.texts.borrow().get(recording).cloned();
         let today = self.text_services.borrow();
-        texts.unwrap_or_default().seen_by(today.as_ref(), controls)
+        let texts = texts.unwrap_or_default();
+        texts.seen_by(today.as_ref(), self.services_by_host.get(), controls)
     }
 
     /// As it stands in the list, for somebody with this role.

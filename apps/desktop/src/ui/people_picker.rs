@@ -266,12 +266,6 @@ impl Keep {
         }
     }
 
-    /// Whether this server has transcripts, see `LoginOptions.texts`. False until it has said so.
-    pub fn has_texts(&self, cx: &App) -> bool {
-        let offered = self.address.read(cx).offered.as_ref();
-        offered.is_some_and(|offered| offered.texts)
-    }
-
     /// For the keyboard when what had it goes away: to where people are added. `count` is how many are on the list by
     /// then, and `has_others` whether there is somebody left to choose.
     pub fn go_on(&self, count: usize, has_others: bool, window: &mut Window, cx: &mut App) {

@@ -10,7 +10,7 @@ import { Notice } from "../parts/Notice";
 import { Outside } from "../parts/Outside";
 import { MeetingSettings, NewLinkQuestion, type NewLink } from "./MeetingSettings";
 
-type Props = Pick<ComponentProps<typeof MeetingSettings>, "texts" | "actions" | "problem"> & {
+type Props = Pick<ComponentProps<typeof MeetingSettings>, "actions" | "problem"> & {
   account: AccountMenu;
   meeting: Meeting;
   /** `meeting.control`. Whoever does not get it sees `PageState kind="forbidden"` instead of this page. */

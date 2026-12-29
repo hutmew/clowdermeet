@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MailServer } from "./mail.ts";
-import { keys, PretendServices, type SpeechService, type SummaryService } from "./services.ts";
+import { keys, PretendServices, type Services } from "./services.ts";
 
 export const root = fileURLToPath(new URL("../..", import.meta.url));
 export const run = promisify(execFile);
@@ -100,13 +100,12 @@ export class Stack {
   readonly folder: string;
   readonly recordings: string;
   server: ChildProcess | null = null;
-  /** Our server knows it if it was started with `start`, and until `withoutMailAndTexts`. */
+  /** Our server knows it if it was started with `start`, and until `withoutMail`. */
   readonly mail = new MailServer();
   sendsMail = false;
-  /** The same for these, or if it was started after `useServices`. */
+  /** Our server always knows where they are. It asks those that its .env sets, or those that somebody sets on a page. */
   readonly services = new PretendServices();
-  private speech: SpeechService | null = null;
-  private summary: SummaryService = "anthropic";
+  private inEnv: Services | null = null;
   private port: number;
   private claim: Server | null = null;
   private readonly project: string;
@@ -177,17 +176,26 @@ export class Stack {
 
   /** The same for transcripts and summaries: without this a run could ask a real service, with the key of whoever runs it. */
   private get textSettings() {
-    const url = this.speech ? this.services.url : "";
+    const { url } = this.services;
+    const { speech, summary } = this.inEnv ?? {};
     return {
-      SPEECH_SERVICE: this.speech ?? "",
-      SPEECH_KEY: this.speech ? keys[this.speech] : "",
-      SPEECH_URL: url,
+      SPEECH_SERVICE: speech ?? "",
+      SPEECH_KEY: speech ? keys[speech] : "",
+      SPEECH_URL: speech ? url : "",
       SPEECH_HOURS_PER_DAY: "",
-      SUMMARY_SERVICE: this.speech ? this.summary : "",
-      SUMMARY_KEY: this.speech ? keys[this.summary] : "",
+      SUMMARY_SERVICE: summary ?? "",
+      SUMMARY_KEY: summary ? keys[summary] : "",
       SUMMARY_MODEL: "",
-      SUMMARY_URL: url,
+      SUMMARY_URL: summary ? url : "",
       SUMMARY_TOKENS_PER_DAY: "",
+      // For what is set on a page.
+      SPEECH_URL_ELEVENLABS: url,
+      SPEECH_URL_AZURE: url,
+      SUMMARY_URL_ANTHROPIC: url,
+      SUMMARY_URL_OPENAI: url,
+      SUMMARY_URL_GOOGLE: url,
+      // Beside the .env, which is in `folder`.
+      KEYS_SECRET_FILE: "",
     };
   }
 
@@ -209,17 +217,20 @@ export class Stack {
     return compose;
   }
 
-  /** With a server that sends mail to `mail`, and has transcripts and summaries made by `services`. */
-  async start(speech?: SpeechService, summary?: SummaryService) {
-    await Promise.all([this.startMedia(), this.mail.start(), this.useServices(speech, summary)]);
+  /**
+   * With a server that sends mail to `mail`. Its .env sets `inEnv` for transcripts and summaries. Without that nobody
+   * makes any before somebody sets them on a page.
+   */
+  async start(inEnv: Services | null = null) {
+    await Promise.all([this.startMedia(), this.mail.start(), this.useServices(inEnv)]);
     this.sendsMail = true;
     await this.startServer();
   }
 
   /** Our server knows them from its next start on. */
-  async useServices(speech: SpeechService = "elevenlabs", summary: SummaryService = "anthropic") {
+  async useServices(inEnv: Services | null) {
     await this.services.start();
-    [this.speech, this.summary] = [speech, summary];
+    this.inEnv = inEnv;
   }
 
   /** Everything but the server. */
@@ -242,11 +253,10 @@ export class Stack {
     await this.answers(this.server, `${this.api}/api/invites/none`);
   }
 
-  /** Another start, after which it sends no mail any more and makes no transcripts. */
-  async withoutMailAndTexts() {
+  /** Another start, after which it sends no mail any more. */
+  async withoutMail() {
     await this.endServer("SIGTERM");
     this.sendsMail = false;
-    this.speech = null;
     await this.startServer();
   }
 
@@ -366,6 +376,7 @@ export class Stack {
       transcripts: ["asked_at", "again_at"],
       summaries: ["made_at", "again_at"],
       service_leftovers: ["since"],
+      service_settings: ["saved_at"],
     };
     const older = Object.entries(dates).map(([table, columns]) => {
       const changes = columns.map((column) => `${column} = ${column} - interval '1 day'`);

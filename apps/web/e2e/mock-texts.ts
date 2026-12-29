@@ -147,6 +147,8 @@ export class MockTexts {
   tooOften: number | null = null;
   /** What a real server would have sent for, the last one at the end. None that was refused is here. */
   readonly orders: { recording: RecordingId; what: "transcript" | "again" | "summary"; asked: object }[] = [];
+  /** The two of today are those of the host, and not of the whole server. */
+  byHost = false;
   private today: TextServices | null = null;
   private readonly recordings = new Map<RecordingId, Texts>();
   /** What each meeting has kept from the dialog. */
@@ -308,6 +310,8 @@ export class MockTexts {
     return {
       told_speech: wasTold(told?.speech, speech),
       told_summary: wasTold(told?.summary, summarizer),
+      speech_by_host: controls && speech != null && this.byHost,
+      summary_by_host: controls && summarizer != null && this.byHost,
       transcript: this.transcriptState(texts, controls),
       summary: this.summaryState(texts, controls),
       version: main?.written ? `${main.id}-${main.revision}-${summary?.content?.made_at ?? ""}` : "",

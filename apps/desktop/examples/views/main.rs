@@ -3,9 +3,9 @@
 //!     cargo run -p clowdermeet-desktop --example views -- DIRECTORY [--size WIDTHxHEIGHT] [--part PART] [NAME...]
 //!
 //! Each view gives `NAME.png` and `NAME.json` with the boxes that were painted, in points. Without names all of them are
-//! drawn, or those of one part: `parts`, `pages`, `register`, `account`, `entry`, `records`, `transcript` or `call`. Each part has a
-//! file, and for a new view that gets a line in its list. The names are those of the web client where it has the same
-//! view.
+//! drawn, or those of one part: `parts`, `pages`, `register`, `account`, `services`, `entry`, `records`, `transcript`
+//! or `call`. Each part has a file, and for a new view that gets a line in its list. The names are those of the web
+//! client where it has the same view.
 //!
 //! This file has what all parts share: what a view begins with, and what can happen in it before the picture is taken.
 
@@ -16,6 +16,7 @@ mod pages;
 mod parts;
 mod records;
 mod register;
+mod services;
 mod transcript;
 
 use std::cell::Cell;
@@ -114,12 +115,13 @@ struct Part {
     views: Vec<(&'static str, Change)>,
 }
 
-fn parts() -> [(&'static str, Part); 9] {
+fn parts() -> [(&'static str, Part); 10] {
     [
         ("parts", parts::part()),
         ("pages", pages::part()),
         ("register", register::part()),
         ("account", account::part()),
+        ("services", services::part()),
         ("entry", entry::part()),
         ("records", records::part()),
         ("transcript", transcript::part()),

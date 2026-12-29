@@ -125,7 +125,7 @@ find target -path '*livekit_webrtc*' -name LICENSE.md
 
 ### AWS-LC
 
-rustls が使う暗号の部品です。`aws-lc-sys` のクレートがソースコードを含み、サーバーのビルドのときに組み込みます。BoringSSL と OpenSSL から分かれたもので、部分ごとに ISC、Apache-2.0、MIT、BSD-3-Clause が付いています。
+rustls が使う暗号の部品です。サーバーは、画面で保存された API キーの暗号化にも使います。`aws-lc-sys` のクレートがソースコードを含み、サーバーのビルドのときに組み込みます。BoringSSL と OpenSSL から分かれたもので、部分ごとに ISC、Apache-2.0、MIT、BSD-3-Clause が付いています。
 
 - 全部の著作権表示とライセンス文は、クレートの `LICENSE` にあります。サーバーのバイナリを渡すときは、このファイルを付けてください。
 - 中の Jitter Entropy は、BSD-3-Clause と GPL-2.0 から選べます。AWS-LC は BSD-3-Clause を選んで配っています。

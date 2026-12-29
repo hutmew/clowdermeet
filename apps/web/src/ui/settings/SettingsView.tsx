@@ -51,6 +51,8 @@ type Props = {
     changed: boolean;
     onSave: () => void;
   };
+  /** Which ones make the texts of the own meetings: `Services`. */
+  services: ReactNode;
   logins: {
     /** The present one among them. */
     list: LoginEntry[];
@@ -65,7 +67,7 @@ type Props = {
 };
 
 /** What somebody can change about their own account. */
-export function SettingsView({ account, name, email, password, logins, dialog }: Props) {
+export function SettingsView({ account, name, email, password, services, logins, dialog }: Props) {
   const heading = useFocusOnMount<HTMLHeadingElement>();
   return (
     <Outside beside={<AccountButton {...account} />}>
@@ -78,6 +80,7 @@ export function SettingsView({ account, name, email, password, logins, dialog }:
         </div>
         <Profile {...name} email={email} />
         <Password {...password} email={email.address} />
+        {services}
         <Logins {...logins} />
       </main>
       {logins.question && (

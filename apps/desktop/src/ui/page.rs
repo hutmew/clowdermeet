@@ -351,7 +351,7 @@ pub fn problem(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl 
 }
 
 /// Good to know, and no reason to interrupt anybody.
-pub fn hint(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
+pub fn hint(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
     let text = text.into();
     notice(text.clone(), Tone::Calm)
         .id(id)

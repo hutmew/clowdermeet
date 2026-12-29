@@ -10,7 +10,7 @@ use clowdermeet_protocol::{
 };
 
 use super::{
-    FakeServer, SERVER_CLOCK, address, person, proper_address, proper_name, proper_password,
+    FakeServer, SERVER_CLOCK, address, person, proper_address, proper_name, proper_password, room,
 };
 
 /// A mail with a code. The first code is 00000001, and each one after it is one more.
@@ -74,7 +74,7 @@ impl FakeServer {
             },
             mail,
             contact: self.contact.borrow().clone(),
-            texts: self.has_texts(),
+            texts: self.has_texts(&room()),
         }
     }
 
@@ -139,7 +139,7 @@ impl FakeServer {
         self.begin(email, WhatFor::NewEmail)
     }
 
-    fn check_password(&self, password: &Password) -> Result<(), Failure> {
+    pub(super) fn check_password(&self, password: &Password) -> Result<(), Failure> {
         match password.0 == *self.password.borrow() {
             true => Ok(()),
             false => Err(Failure::Refused(ErrorCode::LoginFailed)),

@@ -8,6 +8,7 @@ use sqlx::PgConnection;
 
 use super::meetings::{bind_invitations, lock_addresses};
 use super::registering::{end_proofs, end_registration_links, end_resets, give_address, is_taken};
+use super::services::forget_services;
 use super::{Store, again, from_text, hash, new_id, new_token, to_text};
 
 /// How many browsers and apps an account knows at most. Each of them has its own count of wrong passwords, and an open
@@ -746,6 +747,8 @@ impl Store {
             .await?;
             if disabled == Some(true) {
                 shut_out(&mut change, account).await?;
+                // Nobody could take them back any more, and a meeting of this account would go on using them.
+                forget_services(&mut change, account).await?;
             } else if is_admin == Some(false) {
                 end_registration_links(&mut change, account).await?;
             }

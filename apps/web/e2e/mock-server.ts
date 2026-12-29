@@ -55,7 +55,9 @@ import type {
   Role,
   RoomMetadata,
   SetPasswordRequest,
+  SpeechChange,
   StartRecordingRequest,
+  SummaryChange,
   TextOrder,
   TextServices,
   UpdateAccountRequest,
@@ -66,6 +68,7 @@ import { canRemove } from "../src/logic/roles";
 import { signToken } from "../../../scripts/livekit-token.mjs";
 import { account, Accounts, label, managed, person, Refusal, secret, text, type Login, type StoredAccount } from "./mock-accounts";
 import { Registering } from "./mock-registering";
+import { MockServices } from "./mock-services";
 import { MockTexts } from "./mock-texts";
 import { API_PORT, SIGNAL_PROXY_PORT, WEB_ORIGIN } from "./ports";
 
@@ -158,6 +161,7 @@ type Answer = { status?: number; body?: unknown; cookies?: string[] };
 
 const statusOf: Record<ErrorCode, number> = {
   invalid_request: 400,
+  key_of_another: 400,
   weak_password: 400,
   code_wrong: 400,
   unauthorized: 401,
@@ -180,6 +184,7 @@ const statusOf: Record<ErrorCode, number> = {
   internal: 500,
   unavailable: 503,
   mail_unavailable: 503,
+  secret_unreadable: 503,
 };
 
 const second = 1000;
@@ -297,6 +302,8 @@ export class MockServer {
   registering!: Registering;
   /** All transcripts and summaries, and what the services do about them. See `useServices`. */
   texts!: MockTexts;
+  /** What people have set for the texts on the pages for that. */
+  services!: MockServices;
   livekitUrl = LIVEKIT_URL;
   refuseRecording = false;
   /** A stop is then answered with `stopping`, and the video is added by `finishVideo`. */
@@ -319,6 +326,7 @@ export class MockServer {
   private forgetAccounts() {
     this.accounts = new Accounts(() => this.now());
     this.registering = new Registering(this.accounts, () => this.now(), (account) => this.bindInvitations(account));
+    this.services = new MockServices(() => this.texts.services);
   }
 
   /** As it is at the beginning of every test: nobody has an account, there are no meetings, and no service for texts. */
@@ -640,6 +648,14 @@ export class MockServer {
         accounts.endOthers(mine);
         void this.keepRoles();
         return {};
+      case "GET account/text-services":
+        return { body: this.services.settings(mine.account) };
+      case "PUT account/text-services/speech":
+      case "PUT account/text-services/summary":
+        return this.changeServices(mine.account, mine.account, path[2]!, body);
+      case "POST account/text-services/speech/test":
+      case "POST account/text-services/summary/test":
+        return { body: this.services.try(mine.account, path[2]) };
       case "POST app-logins":
         if (!question.byCookie) throw new Refusal("login_required");
         return { body: { code: accounts.approve(mine, (body as AppLoginRequest).challenge) } };
@@ -650,7 +666,8 @@ export class MockServer {
       return {};
     }
 
-    if (!["accounts", "registering", "registration-links"].includes(path[0]!)) throw new Refusal("not_found");
+    const forAdmins = ["accounts", "registering", "registration-links", "text-services"];
+    if (!forAdmins.includes(path[0]!)) throw new Refusal("not_found");
     if (!mine.account.is_admin) throw new Refusal("forbidden");
     switch (`${method} ${path.join("/")}`) {
       case "GET accounts":
@@ -664,6 +681,14 @@ export class MockServer {
         return { body: { links: registering.listLinks() } };
       case "POST registration-links":
         return { body: registering.makeLink(mine.account, (body as NewRegistrationLink).max_uses) };
+      case "GET text-services":
+        return { body: this.services.settings(null) };
+      case "PUT text-services/speech":
+      case "PUT text-services/summary":
+        return this.changeServices(mine.account, null, path[1]!, body);
+      case "POST text-services/speech/test":
+      case "POST text-services/summary/test":
+        return { body: this.services.try(null, path[1]) };
     }
     if (method === "DELETE" && path[0] === "registration-links") {
       registering.endLink(path[1]!);
@@ -673,6 +698,13 @@ export class MockServer {
     if (method !== "PUT" || !chosen) throw new Refusal("not_found");
     this.changeAccount(mine.account, chosen, body as UpdateAccountRequest);
     return { body: managed(chosen) };
+  }
+
+  /** By whoever knows the password of the own account. */
+  private changeServices(by: StoredAccount, owner: StoredAccount | null, kind: string, body: unknown): Answer {
+    const change = body as SpeechChange | SummaryChange;
+    const checkPassword = () => void this.accounts.checkPassword(by.email, change.current_password);
+    return { body: this.services.change(owner, kind as "speech" | "summary", change, checkPassword) };
   }
 
   /** By an administrator, and only what is there. */
@@ -690,6 +722,7 @@ export class MockServer {
     });
     if (disabled) {
       this.accounts.shutOut(account);
+      this.services.forget(account);
       this.registering.endProofsOf(account);
     }
     if (disabled || is_admin === false) this.registering.endLinksOf(account);
@@ -735,6 +768,7 @@ export class MockServer {
       role,
       host: person(room.owner),
       recording_access: room.recording_access,
+      texts: this.texts.areThere() || this.services.settings(room.owner).ready,
       people_inside: room.people_inside,
       control: isHostOrCoHost(role)
         ? {

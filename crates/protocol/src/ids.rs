@@ -114,6 +114,10 @@ secret!(
     RequestToken
 );
 secret!(
+    /// Of an account with a speech service or with whoever has a model. It goes to the server and never comes back.
+    ServiceKey
+);
+secret!(
     /// What the page `/app-login` hands to the desktop app. Good for a minute, for one use, and only together
     /// with the `AppLoginVerifier`.
     AppLoginCode

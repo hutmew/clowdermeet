@@ -42,6 +42,8 @@ pub mod register;
 pub mod returning;
 pub mod room;
 pub mod secret;
+pub mod server;
+pub mod services;
 mod settings;
 pub mod shared;
 mod space;
@@ -220,6 +222,7 @@ impl AppView {
             }
             Go::Settings => self.open_gate(Wanted::Settings, window, cx),
             Go::Accounts => self.open_gate(Wanted::Accounts, window, cx),
+            Go::Server => self.open_gate(Wanted::Server, window, cx),
             // Every other page has a `Gate` around it, which does not let these three out.
             Go::Register { .. } => self.open_aside(First::Register, cx),
             Go::Forgot { .. } => self.open_aside(First::Forgot, cx),

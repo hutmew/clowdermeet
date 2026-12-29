@@ -33,6 +33,7 @@ use super::texts::TextView;
 use super::{Store, again, new_id, to_text};
 use crate::transcripts::cutting::{Parcel, Piece};
 use crate::transcripts::lines::Line;
+use crate::transcripts::speech::KeyMark;
 use crate::transcripts::summary::Talk;
 use crate::transcripts::{Today, speech};
 
@@ -83,11 +84,25 @@ impl fmt::Debug for TranscriptOrder<'_> {
     }
 }
 
+/// Who has made the meeting. None for one from before there were accounts.
+pub type Host = Option<AccountId>;
+
+/// What is being made at this moment, so that something else comes next.
+#[derive(Clone, Debug, Default)]
+pub struct Busy {
+    /// Ids of transcripts.
+    pub transcripts: Vec<String>,
+    /// Each host has one at a time.
+    pub hosts: Vec<String>,
+}
+
 /// A transcript that is `waiting` or `working`.
 #[derive(Clone)]
 pub struct TranscriptJob {
     pub id: String,
     pub recording: RecordingId,
+    /// Whose services make it, unless the whole server has some.
+    pub host: Host,
     /// The id of the service that was asked for. No other one gets anything of it.
     pub speech: String,
     pub terms: Vec<String>,
@@ -183,6 +198,8 @@ pub struct SummaryJob {
     /// The id of its transcript.
     pub transcript: String,
     pub recording: RecordingId,
+    /// As in `TranscriptJob`.
+    pub host: Host,
     /// Which order it is. An answer to another one is thrown away.
     pub asked: String,
     /// The id of the service that was asked for.
@@ -678,19 +695,28 @@ async fn end_summary(change: &mut PgConnection, transcript: &str) -> sqlx::Resul
 
 // What the worker does for a transcript.
 impl Store {
-    /// The oldest one that is not done.
-    pub async fn next_transcript(&self) -> sqlx::Result<Option<TranscriptJob>> {
+    /// The oldest one that is not done, besides those that are being made and what else their hosts have.
+    pub async fn next_transcript(&self, busy: &Busy) -> sqlx::Result<Option<TranscriptJob>> {
         let row = sqlx::query(
-            "select id, recording_id, speech, terms, asked_by, readable or replaces is not null as can_be_read,
-                    exists (select from transcript_speakers where transcript_id = id) as is_planned
-             from transcripts where state in ('waiting', 'working') order by asked_at, id limit 1",
+            "select transcripts.id, recording_id, owner_id, speech, transcripts.terms, asked_by,
+                    readable or replaces is not null as can_be_read,
+                    exists (select from transcript_speakers where transcript_id = transcripts.id) as is_planned
+             from transcripts
+             join recordings on recordings.id = recording_id
+             join rooms on rooms.id = room_id
+             where state in ('waiting', 'working') and transcripts.id <> all ($1)
+                 and (owner_id is null or owner_id <> all ($2))
+             order by asked_at, transcripts.id limit 1",
         );
+        let row = row.bind(&busy.transcripts).bind(&busy.hosts);
         let row = row.fetch_optional(&self.0).await?;
         let job = |row: PgRow| {
             let asked_by: Option<String> = row.try_get("asked_by")?;
+            let host: Option<String> = row.try_get("owner_id")?;
             Ok(TranscriptJob {
                 id: row.try_get("id")?,
                 recording: RecordingId(row.try_get("recording_id")?),
+                host: host.map(AccountId),
                 speech: row.try_get("speech")?,
                 terms: json(&row, "terms")?.unwrap_or_default(),
                 asked_by: asked_by.map(AccountId),
@@ -983,25 +1009,34 @@ async fn what_it_lacks(
 
 // What the worker does for a summary.
 impl Store {
-    /// The one that is waiting for the oldest transcript.
-    pub async fn next_summary(&self) -> sqlx::Result<Option<SummaryJob>> {
-        let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
-            "select transcript_id, recording_id, asked, service, summaries.asked_by
-             from summaries join transcripts on id = transcript_id
-             where summaries.state = 'waiting' order by asked_at, id limit 1",
-        )
-        .fetch_optional(&self.0)
-        .await?;
-        let job = |(transcript, recording, asked, service, asked_by): (_, _, _, _, Option<_>)| {
-            SummaryJob {
-                transcript,
-                recording: RecordingId(recording),
-                asked,
-                service,
+    /// The one that is waiting for the oldest transcript, besides those that are being made and what else their hosts
+    /// have.
+    pub async fn next_summary(&self, busy: &Busy) -> sqlx::Result<Option<SummaryJob>> {
+        let row = sqlx::query(
+            "select transcript_id, recording_id, owner_id, asked, service, summaries.asked_by
+             from summaries
+             join transcripts on transcripts.id = transcript_id
+             join recordings on recordings.id = recording_id
+             join rooms on rooms.id = room_id
+             where summaries.state = 'waiting' and transcript_id <> all ($1)
+                 and (owner_id is null or owner_id <> all ($2))
+             order by asked_at, transcript_id limit 1",
+        );
+        let row = row.bind(&busy.transcripts).bind(&busy.hosts);
+        let row = row.fetch_optional(&self.0).await?;
+        let job = |row: PgRow| {
+            let asked_by: Option<String> = row.try_get("asked_by")?;
+            let host: Option<String> = row.try_get("owner_id")?;
+            Ok(SummaryJob {
+                transcript: row.try_get("transcript_id")?,
+                recording: RecordingId(row.try_get("recording_id")?),
+                host: host.map(AccountId),
+                asked: row.try_get("asked")?,
+                service: row.try_get("service")?,
                 asked_by: asked_by.map(AccountId),
-            }
+            })
         };
-        Ok(row.map(job))
+        row.map(job).transpose()
     }
 
     /// False once somebody has stopped or deleted it, also if another one was ordered since.
@@ -1169,21 +1204,46 @@ impl Store {
         Ok(())
     }
 
-    /// Before anything else is done with an answer: the service still keeps something of it.
-    pub async fn note_leftover(&self, service: &str, id: &str) -> sqlx::Result<()> {
-        let note =
-            "insert into service_leftovers (service, id) values ($1, $2) on conflict do nothing";
+    /// Before anything else is done with an answer: the service still keeps something of it. Only this key of this owner
+    /// can delete it, that of an account or, with None, that of the whole server.
+    pub async fn note_leftover(
+        &self,
+        service: &str,
+        id: &str,
+        owner: Option<&AccountId>,
+        made_with: KeyMark,
+    ) -> sqlx::Result<()> {
+        let note = "insert into service_leftovers (service, id, account_id, made_with) values ($1, $2, $3, $4)
+            on conflict do nothing";
         let note = sqlx::query(note).bind(service).bind(id);
-        note.execute(&self.0).await?;
+        note.bind(owner.map(|account| &account.0))
+            .bind(made_with)
+            .execute(&self.0)
+            .await?;
         Ok(())
     }
 
-    /// What this service still keeps although we have it. Each time in another order, so that a few that it never
-    /// deletes do not keep it from the others.
-    pub async fn leftovers(&self, service: &str) -> sqlx::Result<Vec<String>> {
-        let query = "select id from service_leftovers where service = $1 order by random()";
-        let query = sqlx::query_scalar(query).bind(service);
-        query.fetch_all(&self.0).await
+    /// With whose keys something was made that a service still keeps.
+    pub async fn owners_of_leftovers(&self) -> sqlx::Result<Vec<Option<AccountId>>> {
+        let query = "select distinct account_id from service_leftovers";
+        let owners: Vec<Option<String>> = sqlx::query_scalar(query).fetch_all(&self.0).await?;
+        Ok(owners.into_iter().map(|id| id.map(AccountId)).collect())
+    }
+
+    /// What this service still keeps of that although we have it, each with the mark of the key that it was made with.
+    /// Each time in another order, so that a few that it never deletes do not keep it from the others.
+    pub async fn leftovers(
+        &self,
+        service: &str,
+        owner: Option<&AccountId>,
+    ) -> sqlx::Result<Vec<(String, Option<Vec<u8>>)>> {
+        let query = "select id, made_with from service_leftovers
+            where service = $1 and account_id is not distinct from $2 order by random()";
+        let query = sqlx::query_as(query).bind(service);
+        query
+            .bind(owner.map(|account| &account.0))
+            .fetch_all(&self.0)
+            .await
     }
 
     pub async fn leftover_is_gone(&self, service: &str, id: &str) -> sqlx::Result<()> {
@@ -1222,6 +1282,7 @@ mod tests {
         let job = TranscriptJob {
             id: "t1".into(),
             recording: id(),
+            host: None,
             speech: "elevenlabs".into(),
             terms: said.to_vec(),
             asked_by: None,

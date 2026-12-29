@@ -94,6 +94,22 @@ impl Store {
         Ok(())
     }
 
+    /// Takes out of the recording that runs in this room what is not in `told`. Nothing is added.
+    pub async fn was_told_only(&self, room: &RoomId, told: Today) -> sqlx::Result<()> {
+        sqlx::query(
+            "update recordings
+             set told_speech = case when told_speech = $2 then told_speech end,
+                 told_summary = case when told_summary = $3 then told_summary end
+             where room_id = $1 and ended_at is null",
+        )
+        .bind(&room.0)
+        .bind(told.speech.and_then(Service::named))
+        .bind(told.summary.and_then(Service::named))
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
     pub async fn add_video_job(
         &self,
         recording: &RecordingId,

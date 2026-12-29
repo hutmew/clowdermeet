@@ -22,6 +22,16 @@ export type SpeechService = "elevenlabs" | "azure";
 /** Whose model writes the summaries. */
 export type SummaryService = "anthropic" | "openai" | "google";
 export type Service = SpeechService | SummaryService;
+/** Which one makes the transcripts and which one the summaries, for a server or for somebody. */
+export type Services = { speech: SpeechService; summary: SummaryService };
+/** What people read. */
+export const serviceNames: Record<Service, string> = {
+  elevenlabs: "ElevenLabs",
+  azure: "Microsoft Azure",
+  anthropic: "Anthropic",
+  openai: "OpenAI",
+  google: "Google",
+};
 /** Each takes its own and no other one, so a key that goes to the wrong service is noticed. */
 export const keys: Record<Service, string> = {
   elevenlabs: "elevenlabs-of-the-tests",
@@ -32,9 +42,16 @@ export const keys: Record<Service, string> = {
 };
 /** The models that our server asks for. */
 const [scribe, maiTranscribe] = ["scribe_v3", "MAI-Transcribe-2.5"];
-const [opus, sol, helium] = ["claude-opus-5-6", "gpt-6.2-sol", "gemini-helium"];
+export const [opus, sol, helium] = ["claude-opus-5-6", "gpt-6.2-sol", "gemini-helium"];
 
-export type Wanted = "transcript" | "deleting" | "counting" | "summary";
+export type Wanted =
+  | "transcript"
+  | "deleting"
+  /** Whether a key works. ElevenLabs is asked for a transcript that nobody has, and Azure for a list. */
+  | "trying"
+  /** For this, whoever has a model counts a question without lines. */
+  | "counting"
+  | "summary";
 /** What it does with one request in place of its answer. Null: nothing but answering. */
 export type Misbehaviour =
   | { status: number }
@@ -75,9 +92,15 @@ export class PretendServices {
   /** The transcripts that nobody has had deleted. */
   readonly kept = new Set<string>();
   private server: Server | null = null;
-  private readonly next: Record<Wanted, Misbehaviour[]> = { transcript: [], deleting: [], counting: [], summary: [] };
+  private readonly next: Record<Wanted, Misbehaviour[]> = {
+    transcript: [],
+    deleting: [],
+    trying: [],
+    counting: [],
+    summary: [],
+  };
 
-  /** For SPEECH_URL and SUMMARY_URL. */
+  /** For all variables that say where a service is. Before the first start nobody is there. */
   get url() {
     return `http://127.0.0.1:${this.port}`;
   }
@@ -140,6 +163,8 @@ export class PretendServices {
       response.end(body, () => (asked.status = status));
     };
     let answer: () => string;
+    /** Of the answer, if nothing is wrong. */
+    let status = 200;
     try {
       const body = Buffer.concat(parts);
       must(service !== null, `no such address: ${address}`);
@@ -150,6 +175,11 @@ export class PretendServices {
           this.kept.delete(id);
           return JSON.stringify({ message: "Delete completed successfully." });
         };
+      } else if (wanted === "trying") {
+        const isThere = service === "azure";
+        if (!isThere) status = 404;
+        const missing = { type: "not_found", code: "transcript_not_found", message: "Nobody has this one." };
+        answer = () => JSON.stringify(isThere ? { values: [] } : { detail: missing });
       } else if (wanted === "transcript") {
         const read = service === "elevenlabs" ? forElevenLabs : forAzure;
         const { samples, terms, write } = await read(headers, body);
@@ -174,16 +204,18 @@ export class PretendServices {
     if (how && typeof how === "object") return say(how.status, JSON.stringify({ error: { message: "not now" } }));
     const text = answer();
     const type = service === "anthropic" && wanted === "summary" ? "text/event-stream" : "application/json";
-    if (how !== "half an answer") return say(200, text, type);
+    if (how !== "half an answer") return say(status, text, type);
     // The first half has to be on its way before the connection ends.
-    response.writeHead(200, { "content-type": type });
+    response.writeHead(status, { "content-type": type });
     response.write(text.slice(0, text.length / 2), () => setTimeout(() => response.destroy(), 50));
   }
 }
 
 const addresses: Record<string, [Service, Wanted]> = {
   "POST /v1/speech-to-text": ["elevenlabs", "transcript"],
+  "GET /v1/speech-to-text/transcripts/none": ["elevenlabs", "trying"],
   "POST /speechtotext/transcriptions:transcribe?api-version=2025-10-15": ["azure", "transcript"],
+  "GET /speechtotext/transcriptions?top=1&api-version=2025-10-15": ["azure", "trying"],
   "POST /v1/messages/count_tokens": ["anthropic", "counting"],
   "POST /v1/messages": ["anthropic", "summary"],
   "POST /v1/responses/input_tokens": ["openai", "counting"],

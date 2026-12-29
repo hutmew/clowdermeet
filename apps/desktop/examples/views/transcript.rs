@@ -286,7 +286,7 @@ fn without_summary(view: &mut View) {
         .change_texts(SAMPLE, |texts| texts.summary = None);
 }
 
-fn only_speech() -> TextServices {
+pub fn only_speech() -> TextServices {
     TextServices {
         summary: None,
         ..services()

@@ -6,13 +6,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
-use clowdermeet_server::transcripts::TextSettings;
 use clowdermeet_server::transcripts::asking::ServiceFailure;
 use clowdermeet_server::transcripts::settings::{SpeechService, SummaryService};
-use clowdermeet_server::transcripts::speech::{Sound, Speech, Word, Written};
+use clowdermeet_server::transcripts::speech::{KeyMark, Sound, Speech, Word, Written};
 use clowdermeet_server::transcripts::summary::{
     Answered, Draft, DraftTopic, Summarizer, SummaryFailure, Talk, Units,
 };
+use clowdermeet_server::transcripts::{SummarySettings, TextSettings};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use tokio::sync::watch;
@@ -205,6 +205,14 @@ impl Speech for FakeSpeech {
         }
         .boxed()
     }
+
+    fn try_key(&self) -> BoxFuture<'_, Result<(), ServiceFailure>> {
+        async { Ok(()) }.boxed()
+    }
+
+    fn mark(&self, _kept: &str) -> KeyMark {
+        [0; 32]
+    }
 }
 
 type SummaryAnswer =
@@ -222,8 +230,7 @@ pub struct FakeSummarizer {
 }
 
 impl FakeSummarizer {
-    pub fn instead_of(settings: Option<&TextSettings>) -> Self {
-        let settings = settings.and_then(|settings| settings.summary.as_ref());
+    pub fn instead_of(settings: Option<&SummarySettings>) -> Self {
         Self {
             service: settings.map_or(SummaryService::Anthropic, |settings| settings.service),
             gate: Gate::default(),

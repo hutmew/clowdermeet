@@ -14,6 +14,8 @@ const recording: RecordingSummary = {
   texts: {
     told_speech: false,
     told_summary: false,
+    speech_by_host: false,
+    summary_by_host: false,
     transcript: { status: "none" },
     summary: { status: "none" },
     version: "",

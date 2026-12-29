@@ -754,8 +754,49 @@ async fn the_program_does_not_start_with_a_setting_for_transcripts_that_cannot_w
             "{variable}={value}: {said}"
         );
     }
+    // The same without speech, for what people set on a page, and for summaries alone.
+    for (variable, value) in [
+        ("SPEECH_URL_ELEVENLABS", "http://letmein.example.com"),
+        ("SPEECH_URL_AZURE", "https://api.elevenlabs.io"),
+        ("SUMMARY_URL_ANTHROPIC", "letmein"),
+        ("SUMMARY_URL_OPENAI", "https://api.anthropic.com"),
+        ("SUMMARY_URL_GOOGLE", "https://letmein.example.com/?a=b"),
+        ("SUMMARY_KEY", "letmein letmein"),
+    ] {
+        let variables = [("WEB_ORIGIN", "http://localhost"), (variable, value)];
+        let said = why_it_ends(program(folder.path(), &database, &variables)).await;
+        assert!(
+            said.contains(&format!("{variable} ")) && !said.contains("letmein"),
+            "{variable}={value}: {said}"
+        );
+    }
     // Nothing was locked or opened before.
     assert!(!folder.path().join("recordings").exists());
+}
+
+/// The recordings are open to the container that records the pictures, and the web client is open to everybody.
+#[tokio::test]
+async fn the_secret_for_the_keys_is_not_where_others_can_read_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let database = new_database().await;
+    std::fs::create_dir(folder.path().join("web")).unwrap();
+    std::os::unix::fs::symlink("web", folder.path().join("elsewhere")).unwrap();
+    for file in [
+        "recordings/keys.secret",
+        "web/keys.secret",
+        "web/assets/../keys.secret",
+        "elsewhere/keys.secret",
+    ] {
+        let variables = [
+            ("WEB_ORIGIN", "http://localhost"),
+            ("KEYS_SECRET_FILE", file),
+        ];
+        let said = why_it_ends(program(folder.path(), &database, &variables)).await;
+        assert!(
+            said.contains("KEYS_SECRET_FILE cannot be in RECORDINGS_DIR"),
+            "{file}: {said}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -784,13 +825,32 @@ async fn the_program_says_whether_it_makes_transcripts() {
         ("SUMMARY_URL", "http://127.0.0.1:1"),
     ];
     let another = [&speech[..], &another].concat();
+    let only_summary = [
+        ("SUMMARY_KEY", "letmein"),
+        ("SUMMARY_URL", "http://127.0.0.1:1"),
+    ];
+    // The key is what turns the summaries of .env on, and without it the rest says nothing.
+    let left_of_summary = [("SUMMARY_MODEL", "claude-sonnet-5-6")];
     tokio::join!(
+        starts_and_says(
+            &left_of_summary,
+            "SUMMARY_MODEL is set, but SUMMARY_KEY is not. Without it .env sets no service for summaries",
+        ),
+        starts_and_says(
+            &[],
+            "An administrator can set a service on the page /server"
+        ),
+        starts_and_says(&only_summary, nothing),
+        starts_and_says(
+            &only_summary,
+            "summaries by anthropic with claude-opus-5-6, up to 2500000 tokens a day, for everybody who has transcripts",
+        ),
         starts_and_says(&[], nothing),
         starts_and_says(&left, nothing),
         starts_and_says(&left, "SPEECH_KEY is set, but SPEECH_SERVICE is not"),
         starts_and_says(
             &speech,
-            "transcripts by azure, up to 20 hours of audio a day; no summaries, because SUMMARY_KEY is not set",
+            "transcripts by azure, up to 20 hours of audio a day; no service for summaries in .env, because SUMMARY_KEY is not set",
         ),
         starts_and_says(
             &summary,

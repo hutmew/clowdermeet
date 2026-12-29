@@ -16,7 +16,7 @@ use crate::ui::shared::Shared;
 use crate::ui::space::Space;
 use crate::ui::theme::{self, Typed as _};
 use crate::ui::words::account::{
-    self as words, ACCOUNTS, LOG_IN, LOG_OUT, OTHER_ACCOUNT, SETTINGS, logged_in_as,
+    self as words, ACCOUNTS, LOG_IN, LOG_OUT, OTHER_ACCOUNT, SERVER, SETTINGS, logged_in_as,
 };
 
 /// What somebody can do about the login where they are.
@@ -111,10 +111,15 @@ pub fn account_menu(shared: &Shared, go: &OnGo, space: Space, cx: &App) -> AnyEl
         Choice::new(id, icon, words, move |_, cx| go(to.clone(), cx))
     };
     let is_admin = login.account().is_some_and(|account| account.is_admin);
-    let accounts = is_admin.then(|| choice("accounts", Icon::People, ACCOUNTS, Go::Accounts));
+    let for_admin = is_admin.then(|| {
+        [
+            choice("accounts", Icon::People, ACCOUNTS, Go::Accounts),
+            choice("server", Icon::Stage, SERVER, Go::Server),
+        ]
+    });
     let choices = [choice("settings", Icon::Settings, SETTINGS, Go::Settings)]
         .into_iter()
-        .chain(accounts)
+        .chain(for_admin.into_iter().flatten())
         .chain([choice("logout", Icon::Right, LOG_OUT, Go::LogOut)])
         .collect();
     let skin = Skin {

@@ -1,13 +1,16 @@
-//! Makes the transcripts and the summaries that people have asked for, one of each at a time for the whole server.
+//! Makes the transcripts and the summaries that people have asked for. With a setting for the whole server that is one of
+//! each at a time. Where every host has their own it is one of each for a host, so that nobody waits for a service with
+//! which somebody else has trouble, and `LANES` at most.
 //!
 //! What is to be done stands in the database and nowhere else, so a server that starts again goes on where it was. Only
 //! the parcels that were under way are sent again.
 //!
 //! - **Only the service that was asked for gets anything** (`Worker::speech_for`, `Worker::summarizer_for`). It is looked up
-//!   there for each request, and nowhere else.
+//!   there for each request, and nowhere else. So work that has begun goes on when the setting changes as long as it is
+//!   the same service, with the key of that moment, and otherwise ends before the next request.
 //! - **All waiting is here.** A service gets one request and says how it ended. What follows from that is in `parcel` and
 //!   `summary`.
-//! - **Each request is counted before it is sent,** against the limit of the day.
+//! - **Each request is counted before it is sent,** against the limit of the day, if the whole server pays for it.
 //! - Each parcel, each plan and each summary runs in a task of its own. A crash in one ends its transcript or its summary,
 //!   and the worker goes on with the next.
 //! - Whoever stops or deletes something waits for nothing. What is under way then goes on behind the back of the worker
@@ -15,30 +18,32 @@
 //!
 //! Nothing that a service has said in words gets into the log, and no name, title or term.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use clowdermeet_protocol::{AccountId, RecordingFile, TextFailure};
 use clowdermeet_recorder::{AudioFile, read_manifest};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::{JoinSet, spawn_blocking};
+use tokio::task::{Id, JoinSet, spawn_blocking};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{error, info, warn};
 
 use super::asking::ServiceFailure;
 use super::cutting::{Piece, place, plan, sound_of};
 use super::lines::lines;
+use super::sources::{Chosen, Owner, Sources};
 use super::speech::Speech;
 use super::summary::{
     Answered, MAX_INPUT_TOKENS, MAX_TOKENS, Summarizer, SummaryFailure, TOKEN_OUT, Talk, checked,
 };
-use super::{Services, TextSettings, TextTiming, Today};
+use super::{Kind, TextTiming, Today};
 use crate::Config;
 use crate::http::is_away;
 use crate::store::transcripts::{
-    Completed, Day, Lost, OpenParcel, Person, Request, SummaryJob, TranscriptJob, Voice, people_of,
+    Busy, Completed, Day, Host, Lost, OpenParcel, Person, Request, SummaryJob, TranscriptJob,
+    Voice, people_of,
 };
 use crate::store::{Store, TextView};
 
@@ -50,19 +55,19 @@ const REFUSED: usize = 3;
 const FORGETTING: Duration = Duration::from_secs(30);
 /// So many texts in a row that it has not deleted: then it is not the texts, and the rest waits for the next time.
 const NOT_FORGOTTEN: usize = 3;
+/// So many hosts have something made at the same moment, of each kind. It takes memory for the audio.
+const LANES: usize = 4;
 
 pub struct Worker {
     store: Store,
-    services: Services,
+    sources: Arc<Sources>,
     recordings_dir: PathBuf,
-    /// For the limits of the day.
-    settings: Option<TextSettings>,
     timing: TextTiming,
     /// Told whenever somebody has ordered, stopped or deleted something.
     changes: watch::Sender<()>,
-    /// So many parcels the speech service may have at the same moment. Those of a transcript that somebody has deleted
-    /// count until they are answered.
-    at_once: Arc<Semaphore>,
+    /// So many parcels a speech service may have at the same moment from one key. Those of a transcript that somebody
+    /// has deleted count until they are answered.
+    at_once: Mutex<HashMap<(Owner, &'static str), Arc<Semaphore>>>,
 }
 
 /// Why something ends that was to be made.
@@ -88,6 +93,45 @@ struct Try {
     before: usize,
 }
 
+/// What is being made at this moment, one for each task.
+struct Running<T> {
+    tasks: JoinSet<T>,
+    jobs: HashMap<Id, (String, Host)>,
+}
+
+impl<T: 'static> Running<T> {
+    fn new() -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            jobs: HashMap::new(),
+        }
+    }
+
+    fn busy(&self) -> Busy {
+        let (transcripts, hosts): (Vec<_>, Vec<_>) = self.jobs.values().cloned().unzip();
+        let hosts = hosts.into_iter().flatten().map(|host| host.0);
+        Busy {
+            transcripts,
+            hosts: hosts.collect(),
+        }
+    }
+
+    /// Of the next one that ends. Waits for ever if there is none.
+    async fn next(&mut self) -> Option<T> {
+        match self.tasks.join_next_with_id().await {
+            Some(Ok((id, ended))) => {
+                self.jobs.remove(&id);
+                Some(ended)
+            }
+            Some(Err(error)) => {
+                self.jobs.remove(&error.id());
+                None
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// A summary that is there, for the log.
 struct Made {
     model: String,
@@ -96,16 +140,14 @@ struct Made {
 }
 
 impl Worker {
-    pub fn new(config: &Config, store: Store, services: Services) -> Arc<Self> {
-        let at_once = services.speech.as_ref().map(|speech| speech.at_once());
+    pub fn new(config: &Config, store: Store, sources: Arc<Sources>) -> Arc<Self> {
         Arc::new(Self {
             store,
-            services,
+            sources,
             recordings_dir: config.recordings_dir.clone(),
-            settings: config.texts.clone(),
             timing: config.timing.texts,
             changes: watch::Sender::new(()),
-            at_once: Arc::new(Semaphore::new(at_once.unwrap_or(1).max(1))),
+            at_once: Mutex::default(),
         })
     }
 
@@ -120,23 +162,53 @@ impl Worker {
         self.changes.send_replace(());
     }
 
-    /// The one that was asked for, if it is still the one of today. People were told about that one and no other, so
-    /// nobody else gets anything.
-    fn speech_for(&self, job: &TranscriptJob) -> Result<&Arc<dyn Speech>, End> {
-        match &self.services.speech {
-            Some(speech) if speech.id() == job.speech => Ok(speech),
+    /// The one that was asked for, if it is still the one of this moment for this host. People were told about that one
+    /// and no other, so nobody else gets anything.
+    async fn speech_for(&self, job: &TranscriptJob) -> Result<(Arc<dyn Speech>, Chosen), End> {
+        let chosen = self.chosen_for(&job.host).await?;
+        match &chosen.speech {
+            Some(speech) if speech.id() == job.speech => Ok((speech.clone(), chosen)),
             Some(_) => Err(End::Failed(TextFailure::ServiceChanged)),
             None => Err(End::Failed(TextFailure::NoService)),
         }
     }
 
     /// The same for a summary.
-    fn summarizer_for(&self, job: &SummaryJob) -> Result<&Arc<dyn Summarizer>, End> {
-        match &self.services.summarizer {
-            Some(summarizer) if summarizer.id() == job.service => Ok(summarizer),
+    async fn summarizer_for(&self, job: &SummaryJob) -> Result<(Arc<dyn Summarizer>, Chosen), End> {
+        let chosen = self.chosen_for(&job.host).await?;
+        match &chosen.summarizer {
+            Some(summarizer) if summarizer.id() == job.service => Ok((summarizer.clone(), chosen)),
             Some(_) => Err(End::Failed(TextFailure::ServiceChanged)),
             None => Err(End::Failed(TextFailure::NoService)),
         }
+    }
+
+    async fn chosen_for(&self, host: &Host) -> Result<Chosen, End> {
+        match host {
+            Some(host) => self.ask(|| self.sources.of_host(host)).await,
+            None => self.ask(|| self.sources.of_server()).await,
+        }
+    }
+
+    /// The places that this key has at this service.
+    fn places(&self, speech: &dyn Speech, chosen: &Chosen) -> Arc<Semaphore> {
+        let mut places = (self.at_once.lock()).expect("nothing panics while holding the places");
+        // Those that nobody holds are all free, and would be made anew as they are.
+        places.retain(|_, places| Arc::strong_count(places) > 1);
+        let of_this = (chosen.speech_owner.clone(), speech.id());
+        let places = places.entry(of_this);
+        places
+            .or_insert_with(|| Arc::new(Semaphore::new(speech.at_once().max(1))))
+            .clone()
+    }
+
+    /// Whether there is room for one more besides these.
+    async fn has_room<T: 'static>(&self, kind: Kind, running: &Running<T>) -> Result<bool, End> {
+        Ok(match running.jobs.len() {
+            0 => true,
+            LANES.. => false,
+            _ => !self.ask(|| self.sources.is_shared(kind)).await?,
+        })
     }
 
     /// Asks the database until it answers. While it is away the work waits for it. Whatever else is wrong ends the work,
@@ -225,27 +297,55 @@ impl Worker {
     async fn transcripts(self: &Arc<Self>) {
         let mut changes = self.changes.subscribe();
         let mut left = JoinSet::new();
+        let mut running = Running::new();
         loop {
             while left.try_join_next().is_some() {}
-            match self.ask(|| self.store.next_transcript()).await {
+            // Before the question, so that whatever changes from now on is news for that transcript too.
+            changes.mark_unchanged();
+            let next = match self.has_room(Kind::Speech, &running).await {
+                Ok(true) => {
+                    let busy = running.busy();
+                    self.ask(|| self.store.next_transcript(&busy)).await
+                }
+                Ok(false) => Ok(None),
+                Err(end) => Err(end),
+            };
+            match next {
                 Ok(Some(job)) => {
-                    let begun = Instant::now();
-                    let job = Arc::new(job);
-                    let mut requests = JoinSet::new();
-                    let made = self.transcript(&job, &mut changes, &mut requests).await;
-                    leave(requests, &mut left);
-                    if let Err(End::Failed(reason)) = made {
-                        self.note(|| self.store.fail_transcript(&job.id, reason))
-                            .await;
+                    let of_this = (job.id.clone(), job.host.clone());
+                    let (worker, changes) = (self.clone(), changes.clone());
+                    let task = (running.tasks).spawn(worker.whole_transcript(job, changes));
+                    running.jobs.insert(task.id(), of_this);
+                }
+                Ok(None) => tokio::select! {
+                    _ = changes.changed() => {}
+                    requests = running.next() => {
+                        if let Some(requests) = requests {
+                            leave(requests, &mut left);
+                        }
                     }
-                    self.say_transcript(&job, made, begun).await;
-                }
-                Ok(None) => {
-                    let _ = changes.changed().await;
-                }
+                },
                 Err(_) => sleep(self.longest_wait()).await,
             }
         }
+    }
+
+    /// From its first request to the line in the log. Returns what is still under way then.
+    async fn whole_transcript(
+        self: Arc<Self>,
+        job: TranscriptJob,
+        mut changes: watch::Receiver<()>,
+    ) -> JoinSet<Result<Answer, End>> {
+        let begun = Instant::now();
+        let job = Arc::new(job);
+        let mut requests = JoinSet::new();
+        let made = self.transcript(&job, &mut changes, &mut requests).await;
+        if let Err(End::Failed(reason)) = made {
+            self.note(|| self.store.fail_transcript(&job.id, reason))
+                .await;
+        }
+        self.say_transcript(&job, made, begun).await;
+        requests
     }
 
     /// One line for whoever runs the server. By whom it was ordered is what they need if the limit of the day is reached.
@@ -275,7 +375,9 @@ impl Worker {
         changes: &mut watch::Receiver<()>,
         requests: &mut JoinSet<Result<Answer, End>>,
     ) -> Result<(), End> {
-        let at_once = self.speech_for(job)?.at_once().max(1);
+        let (speech, chosen) = self.speech_for(job).await?;
+        let at_once = speech.at_once().max(1);
+        let places = self.places(&*speech, &chosen);
         apart(self.clone().plan(job.clone())).await?;
         let open = self.ask(|| self.store.open_parcels(&job.id)).await?;
         let first = |parcel| Try { parcel, before: 0 };
@@ -297,7 +399,7 @@ impl Worker {
             let has_place = !open.is_empty() && requests.len() + later.len() < at_once;
             let next = later.iter().map(|(at, _)| *at).min();
             let ended = tokio::select! {
-                permit = self.at_once.clone().acquire_owned(), if has_place => {
+                permit = places.clone().acquire_owned(), if has_place => {
                     let permit = permit.expect("nobody closes it");
                     if let Some(one) = open.pop_front() {
                         requests.spawn(self.clone().parcel(job.clone(), one, permit));
@@ -448,10 +550,10 @@ impl Worker {
         if !self.ask(|| self.store.is_being_made(&job.id)).await? {
             return Err(End::Unwanted);
         }
-        let speech = self.speech_for(&job)?;
-        let day = match speech.outside() {
-            true => Some(self.count_speech(parcel.length_ms).await?),
-            false => None,
+        let (speech, chosen) = self.speech_for(&job).await?;
+        let day = match chosen.hours_per_day.filter(|_| speech.outside()) {
+            Some(hours) => Some(self.count_speech(parcel.length_ms, hours).await?),
+            None => None,
         };
         let patience = self.timing.patience.unwrap_or(speech.patience());
         let answer = timeout(patience, speech.write(sound, &job.terms)).await;
@@ -460,7 +562,10 @@ impl Worker {
                 if let Some(kept) = written.kept {
                     // The service has it whatever becomes of the lines, so this comes before them and on its own. If the
                     // database refuses even that, the service is asked this once.
-                    let _ = (self.ask(|| self.store.note_leftover(speech.id(), &kept))).await;
+                    let (service, owner) = (speech.id(), chosen.speech_owner.as_ref());
+                    let mark = speech.mark(&kept);
+                    let note = || self.store.note_leftover(service, &kept, owner, mark);
+                    let _ = self.ask(note).await;
                     let (worker, speech) = (self.clone(), speech.clone());
                     // Nobody waits for that. What does not work now is tried again from time to time.
                     tokio::spawn(async move {
@@ -500,8 +605,7 @@ impl Worker {
         }
     }
 
-    async fn count_speech(&self, length_ms: u32) -> Result<Day, End> {
-        let hours = (self.settings.as_ref()).map_or(0, |settings| settings.hours_per_day);
+    async fn count_speech(&self, length_ms: u32, hours: u32) -> Result<Day, End> {
         let limit_ms = u64::from(hours) * 3_600_000;
         let day = self.ask(|| self.store.count_speech(length_ms, limit_ms));
         day.await?.ok_or(End::Failed(TextFailure::DailyLimit))
@@ -540,40 +644,68 @@ impl Worker {
     async fn summaries(self: &Arc<Self>) {
         let mut changes = self.changes.subscribe();
         let mut left = JoinSet::new();
+        let mut running = Running::new();
         loop {
             while left.try_join_next().is_some() {}
-            match self.ask(|| self.store.next_summary()).await {
+            // As with the transcripts.
+            changes.mark_unchanged();
+            let next = match self.has_room(Kind::Summary, &running).await {
+                Ok(true) => {
+                    let busy = running.busy();
+                    self.ask(|| self.store.next_summary(&busy)).await
+                }
+                Ok(false) => Ok(None),
+                Err(end) => Err(end),
+            };
+            match next {
                 Ok(Some(job)) => {
-                    let begun = Instant::now();
-                    let mut request = JoinSet::new();
-                    request.spawn(self.clone().summary(job.clone()));
-                    let made = loop {
-                        tokio::select! {
-                            Some(ended) = request.join_next() => {
-                                // As in `apart`.
-                                break ended.unwrap_or(Err(End::Failed(TextFailure::Internal)));
-                            }
-                            _ = changes.changed() => {
-                                match self.ask(|| self.store.is_awaited(&job)).await {
-                                    Ok(true) => {}
-                                    Ok(false) => break Err(End::Unwanted),
-                                    Err(end) => break Err(end),
-                                }
-                            }
+                    let of_this = (job.transcript.clone(), job.host.clone());
+                    let (worker, changes) = (self.clone(), changes.clone());
+                    let task = (running.tasks).spawn(worker.whole_summary(job, changes));
+                    running.jobs.insert(task.id(), of_this);
+                }
+                Ok(None) => tokio::select! {
+                    _ = changes.changed() => {}
+                    request = running.next() => {
+                        if let Some(request) = request {
+                            leave(request, &mut left);
                         }
-                    };
-                    leave(request, &mut left);
-                    if let Err(End::Failed(reason)) = made {
-                        self.note(|| self.store.fail_summary(&job, reason)).await;
                     }
-                    say_summary(&job, made, begun);
-                }
-                Ok(None) => {
-                    let _ = changes.changed().await;
-                }
+                },
                 Err(_) => sleep(self.longest_wait()).await,
             }
         }
+    }
+
+    /// From its first request to the line in the log. Returns what is still under way then.
+    async fn whole_summary(
+        self: Arc<Self>,
+        job: SummaryJob,
+        mut changes: watch::Receiver<()>,
+    ) -> JoinSet<Result<Made, End>> {
+        let begun = Instant::now();
+        let mut request = JoinSet::new();
+        request.spawn(self.clone().summary(job.clone()));
+        let made = loop {
+            tokio::select! {
+                Some(ended) = request.join_next() => {
+                    // As in `apart`.
+                    break ended.unwrap_or(Err(End::Failed(TextFailure::Internal)));
+                }
+                _ = changes.changed() => {
+                    match self.ask(|| self.store.is_awaited(&job)).await {
+                        Ok(true) => {}
+                        Ok(false) => break Err(End::Unwanted),
+                        Err(end) => break Err(end),
+                    }
+                }
+            }
+        };
+        if let Err(End::Failed(reason)) = made {
+            self.note(|| self.store.fail_summary(&job, reason)).await;
+        }
+        say_summary(&job, made, begun);
+        request
     }
 
     /// Asks until there is one, or until it makes no sense to go on.
@@ -643,7 +775,7 @@ impl Worker {
         talk: &Talk,
         max_tokens: u32,
     ) -> Result<(Result<Answered, SummaryFailure>, u64), End> {
-        let summarizer = self.summarizer_for(job)?;
+        let (summarizer, chosen) = self.summarizer_for(job).await?;
         let patience = self.timing.patience.unwrap_or(summarizer.patience());
         let tokens = match timeout(patience, summarizer.count(talk)).await {
             Ok(Ok(tokens)) => tokens,
@@ -667,9 +799,9 @@ impl Worker {
             Request::Unwanted => return Err(End::Unwanted),
         }
         let most = tokens + TOKEN_OUT * u64::from(max_tokens);
-        let day = match summarizer.outside() {
-            true => Some(self.reserve_units(most).await?),
-            false => None,
+        let day = match chosen.tokens_per_day.filter(|_| summarizer.outside()) {
+            Some(limit) => Some(self.reserve_units(most, limit).await?),
+            None => None,
         };
         let answer = timeout(patience, summarizer.summarize(talk, max_tokens)).await;
         let silence = (Err(SummaryFailure::Service(SILENCE)), None);
@@ -687,12 +819,7 @@ impl Worker {
         Ok((answer, billed.unwrap_or(0)))
     }
 
-    async fn reserve_units(&self, units: u64) -> Result<Day, End> {
-        let summary = self
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.summary.as_ref());
-        let limit = summary.map_or(0, |settings| settings.tokens_per_day);
+    async fn reserve_units(&self, units: u64, limit: u64) -> Result<Day, End> {
         let day = self.ask(|| self.store.reserve_units(units, limit));
         day.await?.ok_or(End::Failed(TextFailure::DailyLimit))
     }
@@ -716,9 +843,9 @@ fn say_summary(job: &SummaryJob, made: Result<Made, End>, begun: Instant) {
 
 // What the speech service still keeps although we have it.
 impl Worker {
-    /// One round of it. Has the speech service of today delete what it still keeps, and gives up what is too old.
-    /// Another service does not know the ids, so what it keeps waits until it is set again. The log gets one line, however
-    /// many are left.
+    /// One round of it. Has the speech service of each key delete what it still keeps, and gives up what is too old.
+    /// Another service does not know the ids, nor does the same one with another key, so what is kept there waits until
+    /// that setting is there again. The log gets one line for a key, however many are left.
     pub async fn forget_leftovers(&self) {
         match self.store.give_leftovers_up().await {
             Ok(0) => {}
@@ -728,20 +855,68 @@ impl Worker {
             ),
             Err(error) => warn!(%error, "cannot give up what a speech service keeps"),
         }
-        let Some(speech) = &self.services.speech else {
-            return;
-        };
-        let leftovers = match self.store.leftovers(speech.id()).await {
-            Ok(leftovers) => leftovers,
-            Err(error) => {
-                warn!(%error, "cannot read what a speech service keeps");
-                return;
+        if let Err(error) = self.forget_all().await {
+            warn!(%error, "cannot read what a speech service keeps");
+        }
+    }
+
+    async fn forget_all(&self) -> sqlx::Result<()> {
+        for owner in self.store.owners_of_leftovers().await? {
+            let Some(speech) = self.sources.speech_of(&owner).await? else {
+                continue;
+            };
+            let left = self.forget_made_with(&*speech, &owner).await?;
+            if left > 0 {
+                let service = speech.id();
+                warn!(
+                    service,
+                    left,
+                    "a speech service has not deleted some texts yet, so it is asked again in an hour"
+                );
             }
-        };
+        }
+        Ok(())
+    }
+
+    /// The last round for a key that somebody has removed or replaced. Whoever has done that does not wait for it, and
+    /// afterwards nobody has the key any more.
+    pub fn forget_with_the_last_key(self: &Arc<Self>, speech: Arc<dyn Speech>, owner: Owner) {
+        let worker = self.clone();
+        tokio::spawn(async move {
+            match worker.forget_made_with(&*speech, &owner).await {
+                Ok(0) => {}
+                Ok(left) => {
+                    let service = speech.id();
+                    warn!(
+                        service,
+                        left,
+                        "a speech service has not deleted some texts, and the key that they were made with is gone. \
+                         Only whoever has the account there can delete them now"
+                    );
+                }
+                Err(error) => warn!(%error, "cannot read what a speech service keeps"),
+            }
+        });
+    }
+
+    /// Has the service delete what it still keeps of this owner and was made with this key. Says how many are left.
+    async fn forget_made_with(&self, speech: &dyn Speech, owner: &Owner) -> sqlx::Result<usize> {
+        // Those that say nothing were made with a key of `.env`, when there was no other place for one.
+        let is_older = owner.is_none() && self.sources.is_in_env(Kind::Speech);
+        let leftovers = self.store.leftovers(speech.id(), owner.as_ref()).await?;
+        let of_this_key = leftovers.into_iter().filter(|(kept, made_with)| {
+            let made_with = made_with.as_ref();
+            made_with.map_or(is_older, |mark| **mark == speech.mark(kept))
+        });
+        let these = of_this_key.map(|(kept, _)| kept).collect();
+        Ok(self.forget_these(speech, these).await)
+    }
+
+    async fn forget_these(&self, speech: &dyn Speech, leftovers: Vec<String>) -> usize {
         let mut left = leftovers.len();
         let mut failures = 0;
         for kept in leftovers {
-            match self.forget(&**speech, &kept).await {
+            match self.forget(speech, &kept).await {
                 true => {
                     left -= 1;
                     failures = 0;
@@ -752,14 +927,7 @@ impl Worker {
                 break;
             }
         }
-        if left > 0 {
-            let service = speech.id();
-            warn!(
-                service,
-                left,
-                "a speech service has not deleted some texts yet, so it is asked again in an hour"
-            );
-        }
+        left
     }
 
     /// False if the service has not deleted it. Then it is still there for the next round.

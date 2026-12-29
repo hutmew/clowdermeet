@@ -246,11 +246,15 @@ fn reasons() -> Vec<Line> {
     // Whichever kind it is about, its own service has to be named.
     let transcript = |reason, again| {
         let services = services("${service}", "the other one");
-        reason_text(Kind::Transcript, reason, Some(&services), again)
+        reason_text(Kind::Transcript, reason, Some(&services), false, again)
     };
     let summary = |reason| {
         let services = services("the other one", "${service}");
-        reason_text(Kind::Summary, reason, Some(&services), None)
+        reason_text(Kind::Summary, reason, Some(&services), false, None)
+    };
+    let of_host = |reason| {
+        let services = services("${service}", "the other one");
+        reason_text(Kind::Transcript, reason, Some(&services), true, None)
     };
     vec![
         (
@@ -260,6 +264,18 @@ fn reasons() -> Vec<Line> {
         (
             "textFailureMessage.service_limit",
             summary(TextFailure::ServiceLimit),
+        ),
+        (
+            "textFailureMessage.host_refused",
+            of_host(TextFailure::ServiceRefused),
+        ),
+        (
+            "textFailureMessage.host_limit",
+            of_host(TextFailure::ServiceLimit),
+        ),
+        (
+            "textFailureMessage.host_changed",
+            of_host(TextFailure::ServiceChanged),
         ),
         (
             "textFailureMessage.service_unavailable",

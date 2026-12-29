@@ -10,8 +10,10 @@ use std::time::Duration;
 use axum::body::Bytes;
 use clowdermeet_protocol::clean_terms;
 use futures_util::future::BoxFuture;
+use sha2::{Digest, Sha256};
 
 use super::asking::ServiceFailure;
+use super::settings::Key;
 
 /// One person's speech: 16 kHz, one channel, 16 bit, little endian.
 #[derive(Clone, PartialEq, Eq)]
@@ -72,6 +74,25 @@ pub trait Speech: Send + Sync {
 
     /// Has the service delete what it still keeps. Also well if it has nothing.
     fn forget<'a>(&'a self, kept: &'a str) -> BoxFuture<'a, Result<(), ServiceFailure>>;
+
+    /// Whether it takes the key for speech, by asking something that it has no price for. Nothing is written down.
+    fn try_key(&self) -> BoxFuture<'_, Result<(), ServiceFailure>>;
+
+    /// With which key this was made that the service keeps: see [`mark_of`].
+    fn mark(&self, kept: &str) -> KeyMark;
+}
+
+/// By which a key is known again, and nothing else is known of it.
+pub type KeyMark = [u8; 32];
+
+/// Only the key with which something was made can have it deleted. The service answers any other one that it has nothing
+/// of that, and that would look as if it were deleted.
+///
+/// This is a hash, as the database has them of our own tokens: a key is as long and as random as those. The id is in it
+/// too, so that nobody sees which of them were made with the same key.
+pub(super) fn mark_of(key: &Key, kept: &str) -> KeyMark {
+    let text = format!("clowdermeet leftover 1\n{kept}\n{}", key.expose());
+    Sha256::digest(text).into()
 }
 
 /// More of them make one of the services bill at least 20 seconds for each request.
@@ -134,6 +155,15 @@ mod tests {
             (&*sent[59], &*sent[60], &*sent[99]),
             ("参加者59", "定例", "言葉38")
         );
+    }
+
+    #[test]
+    fn a_key_is_known_again_only_for_the_same_id() {
+        let [one, other] = ["sk_0123456789abcdef", "sk_0123456789abcdeg"];
+        let mark = |key: &str, kept| mark_of(&Key::new(key.to_owned()), kept);
+        assert_eq!(mark(one, "a"), mark(one, "a"));
+        assert_ne!(mark(one, "a"), mark(other, "a"));
+        assert_ne!(mark(one, "a"), mark(one, "b"));
     }
 
     #[test]

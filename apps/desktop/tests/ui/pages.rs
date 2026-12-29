@@ -1334,16 +1334,18 @@ fn the_access_covers_the_texts_where_there_are_some(cx: &mut TestAppContext) {
             assert_eq!(hint.as_ref(), Some(&expected), "{page}");
         }
     }
-    // A service that is gone leaves what it has made.
+    // A service that is gone leaves what it has made. A new meeting has nothing from before.
     let server = FakeServer::new(Role::Host);
     server.set_text_services(Some(services()));
     server.has_transcript("recording");
     server.set_text_services(None);
-    let (window, _mac) = open_home(cx, &server);
-    click(cx, window, "new-meeting");
-    click(cx, window, "recording-access-everyone");
-    let hint = label(cx, window, "recording-access-hint").unwrap();
-    assert!(hint.ends_with(TEXTS), "{hint}");
+    for (page, has_texts) in [("settings-room", true), ("new-meeting", false)] {
+        let (window, _mac) = open_home(cx, &server);
+        click(cx, window, page);
+        click(cx, window, "recording-access-everyone");
+        let hint = label(cx, window, "recording-access-hint").unwrap();
+        assert_eq!(hint.ends_with(TEXTS), has_texts, "{page}: {hint}");
+    }
 }
 
 #[gpui_kit::test]

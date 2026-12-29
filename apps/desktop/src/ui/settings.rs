@@ -578,7 +578,7 @@ impl Render for MeetingSettings {
             match may_change_all {
                 true => recording_access(
                     meeting.recording_access,
-                    self.keep.has_texts(cx),
+                    meeting.texts,
                     Rc::new(move |access: RecordingAccess, window, cx| {
                         settings.update(cx, |this, cx| {
                             this.change(MeetingChange::RecordingAccess(access), window, cx);

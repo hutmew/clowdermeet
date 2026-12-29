@@ -39,7 +39,7 @@ export const accessName: Record<RecordingAccess, string> = {
   everyone: "参加者全員",
 };
 
-/** What "everyone" means. `texts` is what it means on a server that has some, see `LoginOptions.texts`. */
+/** What "everyone" means. `texts` is what it means where recordings get some, see `Meeting.texts`. */
 const accessHints = {
   recordings: "参加した人は、このミーティングのすべての録画を見たり保存したりできます。",
   texts: "発言録と要約があれば、それも読めます。",
@@ -412,6 +412,88 @@ export const accountsText = {
     "このサーバーはメールを送れないため、パスワードを忘れた人は、自分では再設定できません。サーバーのコマンド password-link で、本人に渡すリンクを作れます。",
 };
 
+/**
+ * The two services that make the texts of recordings: for the own meetings in the settings, and for all meetings on the
+ * page of the server. They are called as in the README.
+ */
+export const servicesText = {
+  title: "発言録と要約のサービス",
+  speech: "音声を文章にするサービス",
+  summary: "要約を作るサービス",
+  /** What the card is for. */
+  own: "ここで両方のサービスを設定すると、自分がホストのミーティングの録画から、発言録と要約を作れます。作るときは、録画した音声や発言の文章がそのサービスへ送られます。料金は、API キーのアカウントにかかります。",
+  server:
+    "ここで設定したサービスは、このサーバーのすべてのミーティングで使います。それぞれの人は変更できません。設定しないサービスは、それぞれの人が自分の「設定」で決められます。発言録と要約には、両方のサービスが要ります。",
+  keys: "API キーはこのサーバーに保存されます。サーバーを運用する人は、読むことができます。",
+  none: "設定していません。",
+  // What is known of a setting. They stand in one line.
+  ending: (ending: string) => `API キーの末尾 ${ending}`,
+  resourceName: (name: string) => `リソース ${name}`,
+  modelName: (name: string) => `モデル ${name}`,
+  hoursPerDay: (hours: string) => `1日${hours}時間まで`,
+  tokensPerDay: (tokens: string) => `1日${tokens}トークンまで`,
+  /** Nobody can change it here. */
+  fixed: "このサーバー全体で設定されているため、変更できません。",
+  fixedInEnv:
+    "サーバーの .env で設定されているため、ここでは変更できません。変えるには、.env を書き直して、サーバーを起動し直してください。",
+  unused: (service: string) => `保存してある ${service} の設定は、今は使われません。`,
+  lost: "保存した API キーを開けなくなりました。「変更」で、もう一度入力してください。",
+  /** For the own meetings, below the two, as long as only one of them is set. */
+  needsBoth: "発言録と要約は、もう一方のサービスも設定すると作れます。",
+  otherModel: (service: string) =>
+    `モデルの名前が ${service} のもののようです。このままでは、要約を作れないことがあります。`,
+  set: "設定する",
+  change: "変更",
+  test: "試す",
+  testing: "試しています…",
+  remove: "削除",
+  /** The name of a button for those who do not see which of the two it belongs to. */
+  buttonOf: (part: string, button: string) => `${part}：${button}`,
+  // What came of trying a key.
+  works: (service: string) => `${service} でこの API キーを使えます。`,
+  refusedSpeech: (service: string) =>
+    `${service} が受け付けませんでした。API キーと、キーに許可した操作を確認してください。`,
+  refusedSummary: (service: string) => `${service} が受け付けませんでした。API キーとモデルを確認してください。`,
+  usedUp: (service: string) => `${service} の残高か利用枠が足りません。`,
+  unanswered: (service: string) =>
+    `${service} から、確かめられる返事がありませんでした。しばらく待ってから、もう一度お試しください。`,
+  unansweredResource: (service: string) =>
+    `${service} から、確かめられる返事がありませんでした。リソースの名前を確認するか、しばらく待ってから、もう一度お試しください。`,
+  // The dialog.
+  service: "サービス",
+  resource: "リソースの名前",
+  resourceHint: "リソースのアドレス https://名前.cognitiveservices.azure.com の、「名前」のところです。",
+  model: "モデル",
+  modelHint: "空のときは、このサーバーが選んだモデルを使います。",
+  key: "API キー",
+  keep: (ending: string) => `空のときは、保存してある末尾 ${ending} のキーを使い続けます。`,
+  showKey: "API キーを表示",
+  hideKey: "API キーを隠す",
+  hours: "1日に送る音声の上限（時間）",
+  hoursHint: "1から1000まで。空のときは20時間です。",
+  tokens: "1日の要約に使うトークンの上限",
+  tokensHint: "100万から10億まで。返事の分は5倍に数えます。空のときは250万です。",
+  save: "保存する",
+  saved: "サービスを保存しました。",
+  // What is wrong in it.
+  wrongResource: "リソースの名前を確認してください。アドレスではなく、名前だけを半角で入力します。",
+  wrongModel: "モデルの名前を確認してください。半角で、空白を入れずに入力します。",
+  wrongKey: "API キーを確認してください。16文字以上で、半角の英数字と記号だけです。",
+  wrongHours: "上限は、1から1000までの整数にしてください。",
+  wrongTokens: "上限は、1,000,000から1,000,000,000までの整数にしてください。",
+  /** Somebody has set it for the whole server while the dialog was open. */
+  tooLate: "このサーバー全体で設定されたため、保存できませんでした。",
+  // Before a setting is removed.
+  removeTitle: "サービスの設定を削除",
+  removeConfirm: "削除する",
+  removeQuestion: (service: string) =>
+    `${service} の API キーと設定を、このサーバーから消します。できている発言録と要約は残ります。削除しますか？`,
+  /** What else it means, if it is in use. */
+  thenNone: "作りかけの分は止まり、もう一度設定するまで、新しいものは作れません。",
+  thenOwn: "これからは、それぞれの人が自分の「設定」で決めたサービスを使います。作りかけの分は、止まることがあります。",
+  removed: "サービスの設定を削除しました。",
+};
+
 /** Letting the desktop app in to an account. */
 export const appLoginText = {
   question: (name: string) => `この Mac の clowdermeet アプリに、${name}さんとしてログインすることを許可しますか？`,
@@ -653,11 +735,17 @@ export const textFailureMessage = {
     `${service}が、このサーバーの設定を受け付けませんでした。サーバーの管理者に連絡してください。`,
   service_limit: (service: string) =>
     `${service}の残高か利用枠が足りません。サーバーの管理者に連絡してください。`,
+  /** With a key of the host. No administrator can do anything about that one. */
+  host_refused: (service: string) =>
+    `${service}が、ホストの保存した API キーを受け付けませんでした。ホストが「設定」で確認してください。`,
+  host_limit: (service: string) =>
+    `${service}の残高か利用枠が足りません。API キーを保存したホストが、${service}で確認してください。`,
   service_unavailable: (service: string) =>
     `${service}を利用できませんでした。しばらく待ってから、もう一度お試しください。`,
   service_changed: "このサーバーが使うサービスが変わったため、続きを作れません。新しく作ることはできます。",
-  no_speech_service: "このサーバーでは、今は発言録を作れません。",
-  no_summary_service: "このサーバーでは、今は要約を作れません。",
+  host_changed: "ホストが使うサービスが変わったため、続きを作れません。新しく作ることはできます。",
+  no_speech_service: "このミーティングでは、今は発言録を作れません。",
+  no_summary_service: "このミーティングでは、今は要約を作れません。",
   daily_limit: (when: string) =>
     `このサーバーで1日に作れる量に達しました。${when}を過ぎてから、もう一度お試しください。`,
   daily_limit_over: "このサーバーで1日に作れる量に達したため、途中で止まりました。もう一度お試しください。",
@@ -682,6 +770,8 @@ export function apiMessage(failure: ApiFailure): string {
       return "ログインしてください。";
     case "login_failed":
       return "メールアドレスかパスワードが違います。";
+    case "key_of_another":
+      return "この API キーは、ほかのサービスのもののようです。サービスとキーを確認してください。";
     case "too_many_attempts":
       return "ログインの試行が続いたため、今は受け付けていません。1分ほど待ってからお試しください。続くときは、サーバーの管理者に連絡してください。";
     case "code_wrong":
@@ -702,6 +792,8 @@ export function apiMessage(failure: ApiFailure): string {
       return tooOften[waitOf(failure.waitSeconds)];
     case "mail_unavailable":
       return "サーバーが今メールを送れません。しばらく待ってから、もう一度お試しください。続くときは、サーバーの管理者に連絡してください。";
+    case "secret_unreadable":
+      return "サーバーにある、API キーを守るためのファイルを読めないため、保存できません。サーバーを運用する人に連絡してください。";
     case "must_ask":
       return entryText.mustAsk;
     case "entry_closed":

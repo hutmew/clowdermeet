@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use super::database::{self, new_database};
 use super::fakes::Server;
-use super::services::PretendServices;
+use super::services::{NOWHERE, PretendServices};
 
 /// Runs in this folder and ends with the test.
 ///
@@ -28,7 +28,7 @@ pub fn program_in(folder: &Path) -> Command {
 }
 
 /// The settings of transcripts and summaries.
-const OF_TEXTS: [&str; 9] = [
+const OF_TEXTS: [&str; 15] = [
     "SPEECH_SERVICE",
     "SPEECH_KEY",
     "SPEECH_URL",
@@ -38,6 +38,21 @@ const OF_TEXTS: [&str; 9] = [
     "SUMMARY_MODEL",
     "SUMMARY_URL",
     "SUMMARY_TOKENS_PER_DAY",
+    "SPEECH_URL_ELEVENLABS",
+    "SPEECH_URL_AZURE",
+    "SUMMARY_URL_ANTHROPIC",
+    "SUMMARY_URL_OPENAI",
+    "SUMMARY_URL_GOOGLE",
+    "KEYS_SECRET_FILE",
+];
+
+/// Where the services are for what is set on a page.
+const ADDRESSES: [&str; 5] = [
+    "SPEECH_URL_ELEVENLABS",
+    "SPEECH_URL_AZURE",
+    "SUMMARY_URL_ANTHROPIC",
+    "SUMMARY_URL_OPENAI",
+    "SUMMARY_URL_GOOGLE",
 ];
 
 /// The whole server with a database of its own, these variables, and no media server.
@@ -55,6 +70,7 @@ pub async fn running_server(folder: &Path, variables: &[(&str, &str)]) -> Child 
         .env("LIVEKIT_API_SECRET", "secret")
         .env("EGRESS_RECORDINGS_DIR", "/recordings")
         .env("EGRESS_PAGE_URL", "http://127.0.0.1:1/egress/")
+        .envs(ADDRESSES.map(|name| (name, NOWHERE)))
         .envs(variables.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

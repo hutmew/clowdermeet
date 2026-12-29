@@ -22,6 +22,7 @@ pub fn pages(web_dir: &Path) -> Router<Arc<App>> {
         "/meetings/{room_id}/recordings/{recording_id}",
         "/settings",
         "/accounts",
+        "/server",
         "/password",
         "/register",
         "/forgot",

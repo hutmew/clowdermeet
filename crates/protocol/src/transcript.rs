@@ -23,13 +23,13 @@ pub const MAX_CORRECTIONS: usize = 200;
 /// How many letters a line can have.
 pub const MAX_LINE_LENGTH: usize = 500;
 
-/// What makes texts on this server.
+/// What makes the texts of a meeting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "protocol.ts")]
 pub struct TextServices {
     /// Gets the audio of those who speak, the names of the people and of the meeting, and the terms.
     pub speech: TextService,
-    /// Gets the lines with the names, the title and the terms. Null: this server makes no summaries.
+    /// Gets the lines with the names, the title and the terms. Null: no summaries are made.
     pub summary: Option<TextService>,
 }
 
@@ -51,6 +51,14 @@ pub struct RecordingTexts {
     pub told_speech: bool,
     /// The same for the lines and the summary service of today.
     pub told_summary: bool,
+    /// Whether the speech service of today is one that the host has set, with a key of their own. Then only the host can
+    /// put right what is wrong with the key. False if it is set for the whole server, and for everybody but the host and
+    /// the co-hosts.
+    #[serde(default)]
+    pub speech_by_host: bool,
+    /// The same for the summary service of today.
+    #[serde(default)]
+    pub summary_by_host: bool,
     pub transcript: TranscriptState,
     pub summary: SummaryState,
     /// Another one whenever there are other lines or another summary. A client then asks for the transcript again. Empty
@@ -135,16 +143,17 @@ pub enum SummaryState {
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "protocol.ts")]
 pub enum TextFailure {
-    /// The service does not take this server's setting.
+    /// The service does not take what is set for it, such as the key.
     ServiceRefused,
     /// The account with the service is out of money or over a limit.
     ServiceLimit,
     ServiceUnavailable,
-    /// The server has another service now than the one that was asked for.
+    /// The meeting has another service now than the one that was asked for.
     ServiceChanged,
-    /// The server has none any more.
+    /// It has none any more.
     NoService,
-    /// This server's own limit for one day. Only with this one there is `again_at`: when the next day begins.
+    /// This server's own limit for one day, which only a setting for the whole server has. Only with this one there is
+    /// `again_at`: when the next day begins.
     DailyLimit,
     FilesMissing,
     /// Only a summary: more lines than one request may have.
@@ -161,7 +170,7 @@ pub struct Transcript {
     pub room_title: String,
     /// With its `texts`. Its files have the mix that the lines are played from.
     pub recording: RecordingSummary,
-    /// Null on a server that makes no transcripts.
+    /// As in `RecordingList`.
     pub text_services: Option<TextServices>,
     /// What the field for names and terms begins with. Empty for whoever cannot make a transcript.
     pub terms: Vec<String>,

@@ -8,8 +8,8 @@
 //!   before somebody comes in and after a setting was changed (`announce`).
 //! - `http::require` tells `media` what somebody may do, and `store::Store` what the host has set.
 //! - `http` has what the routes of all parts need.
-//! - `transcripts::Services` is what people are told about before anything of theirs leaves this server: in a link, in
-//!   the media room, and in the list of recordings.
+//! - `transcripts::Sources` says which services make the texts of a meeting. People are told about them before anything of
+//!   theirs leaves this server: in a link, in the media room, and in the list of recordings.
 //!
 //! `registering`, `mail` and `limits` are how people make an account and prove an address on their own: the routes, the
 //! mails with the codes, and how often somebody may have one.
@@ -56,7 +56,7 @@ use mail::texts::Texts;
 use mail::{MailSettings, Mailer, Post};
 use media::backends::{AudioRecorder, MediaServer, VideoRecorder};
 use passwords::Passwords;
-use transcripts::{Services, TextSettings, Worker};
+use transcripts::{Addresses, Services, Sources, SummarySettings, TextSettings, Worker};
 
 const CLEAN_UP_EVERY: Duration = Duration::from_secs(3600);
 
@@ -87,6 +87,7 @@ pub async fn serve(
     let cleaning = tokio::spawn(clean_up(app.clone()));
     let forgetting = tokio::spawn(forget_leftovers(app.clone()));
     let keeping_roles = tokio::spawn(roles::keep_roles(app.clone()));
+    app.sources.look_at_keys().await;
     let making_texts = tokio::spawn(app.worker.clone().run());
     shutdown.await;
     cleaning.abort();
@@ -181,8 +182,15 @@ pub struct Config {
     pub session_ttl: Duration,
     /// None: this server sends no mail.
     pub mail: Option<MailSettings>,
-    /// None: this server makes no transcripts.
+    /// What `.env` says about transcripts, and about summaries with them. It counts for the whole server. None: people
+    /// can set what they use on a page.
     pub texts: Option<TextSettings>,
+    /// What `.env` says about summaries if it says nothing about transcripts.
+    pub summaries: Option<SummarySettings>,
+    /// The file with the secret that seals the keys which people save on a page. The server makes it when it is needed.
+    pub keys_secret: PathBuf,
+    /// Where the services are for those keys.
+    pub addresses: Addresses,
     pub trusted_proxies: TrustedProxies,
     /// One line for people who need help. Everybody who opens the server can read it.
     pub contact: Option<String>,
@@ -204,7 +212,7 @@ pub struct App {
     /// None on a server without mail.
     post: Option<Post>,
     pub texts: Texts,
-    services: Services,
+    sources: Arc<Sources>,
     worker: Arc<Worker>,
     limits: Limits,
     app_codes: accounts::AppCodes,
@@ -216,7 +224,7 @@ pub struct App {
 
 impl App {
     /// `mailer` is what `Config::mail` describes, and there if that is. The same holds for `services` and
-    /// `Config::texts`.
+    /// `Config::texts`, or `Config::summaries`.
     pub fn new(
         config: Config,
         store: Store,
@@ -227,11 +235,18 @@ impl App {
         services: Services,
     ) -> Arc<Self> {
         let recorders = (audio, video);
-        let control = Control::new(&config, media.clone(), recorders, store.clone(), &services);
+        let sources = Arc::new(Sources::new(&config, store.clone(), services));
+        let control = Control::new(
+            &config,
+            media.clone(),
+            recorders,
+            store.clone(),
+            sources.clone(),
+        );
         Arc::new(Self {
             control,
-            worker: Worker::new(&config, store.clone(), services.clone()),
-            services,
+            worker: Worker::new(&config, store.clone(), sources.clone()),
+            sources,
             passwords: Passwords::new(config.timing.password_patience),
             limits: Limits::new(mailer.is_some()),
             post: mailer.map(|mailer| Post::new(mailer, config.timing.mail)),

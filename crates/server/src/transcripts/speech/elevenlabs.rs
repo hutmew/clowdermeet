@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use super::{Sound, Speech, Word, Written};
+use super::{KeyMark, Sound, Speech, Word, Written, mark_of};
 use crate::transcripts::asking::{Errors, ServiceFailure, client};
 use crate::transcripts::settings::{Key, TextSettings};
 
@@ -97,6 +97,23 @@ impl ElevenLabs {
     }
 }
 
+/// Nobody has a transcript with this id.
+const NO_TRANSCRIPT: &str = "none";
+
+impl ElevenLabs {
+    /// Asks for a transcript that is not there. Its page about keys names another request, the list of the models, but a
+    /// key can be made for speech alone, and that list says nothing about speech.
+    async fn key_works(&self) -> Result<(), ServiceFailure> {
+        let request = (self.client).get(self.address(&["transcripts", NO_TRANSCRIPT]));
+        let request = request.header(KEY, self.key.expose());
+        let reply = ERRORS.sent(request.timeout(self.patience)).await?;
+        match reply.status {
+            StatusCode::NOT_FOUND => Ok(()),
+            _ => ERRORS.body(reply).map(drop),
+        }
+    }
+}
+
 /// Out of `{"detail": {"type": …, "code": …}}`. Its page about 400 and 401 has errors with nothing but a `status`, and a
 /// quota that is used up is one of them. For a form that does not fit, `detail` is a list.
 fn codes(error: &Value) -> Vec<&str> {
@@ -174,6 +191,14 @@ impl Speech for ElevenLabs {
 
     fn forget<'a>(&'a self, kept: &'a str) -> BoxFuture<'a, Result<(), ServiceFailure>> {
         self.delete(kept).boxed()
+    }
+
+    fn try_key(&self) -> BoxFuture<'_, Result<(), ServiceFailure>> {
+        self.key_works().boxed()
+    }
+
+    fn mark(&self, kept: &str) -> KeyMark {
+        mark_of(&self.key, kept)
     }
 }
 

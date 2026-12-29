@@ -19,7 +19,7 @@ const listening = { ...ai, participant: { state: "listen" as const } };
 const today = {
   ai: null,
   records: sampleFiles(),
-  access: { value: "hosts", onChange: nothing },
+  access: { room: "sample", value: "hosts", onChange: nothing },
   guestLink: { onCopy: nothing, byHand: null },
   settings: { onOpen: nothing, dialog: null },
   remove: { onAsk: nothing, question: null },
@@ -75,7 +75,6 @@ const settings = (role: "host" | "co_host") => ({
       kind: "settings" as const,
       meeting: meeting({ role }),
       control: control({ invited: [invited(people.B, true), invited(people.G)] }),
-      texts: false,
       actions: settingsActions,
       problem: null,
       newLink: null,

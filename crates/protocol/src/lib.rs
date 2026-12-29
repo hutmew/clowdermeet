@@ -77,6 +77,16 @@
 //! | `DELETE /registration-links/{id}` | administrator | | 204, also if it is gone | 401 L, 403 |
 //! | `GET /accounts` | administrator | | [`AccountList`] | 401 L, 403 |
 //! | `PUT /accounts/{account_id}` | administrator | [`UpdateAccountRequest`] | [`ManagedAccount`]. Only what is sent is changed | 401 L, 403, 400 also for `is_admin: true` without the password of whoever asks, 401 `login_failed` and 429 `too_many_attempts` for that password, 404, 409 for stopping oneself and for giving the own role away |
+//! | `GET /account/text-services` | logged in | | [`ServiceSettings`], what counts for the own meetings | 401 L |
+//! | `PUT /account/text-services/speech` | logged in | [`SpeechChange`] | [`ServiceSettings`] | 401 L, 400, 400 `key_of_another`, 401 `login_failed` and 429 `too_many_attempts` for the password, 409 for a new one while speech is set for the whole server, 503 `secret_unreadable` |
+//! | `PUT /account/text-services/summary` | logged in | [`SummaryChange`] | [`ServiceSettings`] | the same |
+//! | `POST /account/text-services/speech/test` | logged in | | [`KeyTest`] of the key that is saved | 401 L, 404 if none is saved that can be opened, 429 `too_often` |
+//! | `POST /account/text-services/summary/test` | logged in | | the same | the same |
+//! | `GET /text-services` | administrator | | [`ServiceSettings`], what counts for the whole server | 401 L, 403 |
+//! | `PUT /text-services/speech` | administrator | [`SpeechChange`] | [`ServiceSettings`] | 403, and the same as for the own ones. 409 while `.env` sets speech |
+//! | `PUT /text-services/summary` | administrator | [`SummaryChange`] | [`ServiceSettings`] | the same |
+//! | `POST /text-services/speech/test` | administrator | | [`KeyTest`] of the key that is saved | 403, and the same as for the own ones |
+//! | `POST /text-services/summary/test` | administrator | | the same | the same |
 //! | `GET /web-address` | everybody | | [`WebAddress`] | |
 //! | `POST /app-logins` | logged in, in a browser | [`AppLoginRequest`] | [`AppLoginApproval`] | 401 L, 400 |
 //! | `POST /app-logins/token` | who has code and verifier | [`AppLoginTokenRequest`] | [`AppLoginResponse`], no cookie | 404 |
@@ -141,6 +151,10 @@
 //!   again and finds there what has happened.
 //! - An order for a text can be 429 `too_often`: an account has 30 in an hour, all three kinds together. How much is sent
 //!   to the services in a day has a limit of its own, and what reaches it stops with [`TextFailure::DailyLimit`].
+//! - Which services make the texts of a meeting is asked anew each time: what is set for the whole server, or else what
+//!   the host of the meeting has set, whoever presses the button. A meeting whose host lacks one of the two kinds has no
+//!   texts. [`Meeting`], [`InviteInfo`], [`RoomMetadata`], [`RecordingList`] and [`Transcript`] say what counts there at
+//!   this moment. The limits of a day hold for what is set for the whole server, and never for an own key.
 //! - `names_services` in [`JoinRequest`] and [`RejoinRequest`] is the word of a client that it shows people to whom their
 //!   audio and what they say may go. A client from before does not send it, and then a recording with this person in it
 //!   counts as not announced. The body of `rejoin` can be missing for the same reason.
@@ -199,6 +213,7 @@ mod manifest;
 mod recording;
 mod registering;
 mod room;
+mod services;
 mod transcript;
 pub mod typescript;
 pub mod unseen;
@@ -219,7 +234,7 @@ pub use ids::{
     AccountId, AppLoginCode, AppLoginVerifier, DeviceMark, EntryRequestId, InviteToken, InvitedId,
     LineId, LivekitToken, LoginId, LoginToken, MailCode, ParticipantId, Password,
     PasswordLinkToken, ProofToken, RecordingId, RegistrationLinkId, RegistrationLinkToken,
-    RequestToken, RoomId, SessionToken, UnixMillis,
+    RequestToken, RoomId, ServiceKey, SessionToken, UnixMillis,
 };
 pub use manifest::{AudioTrack, CompositeVideo, Gap, RecordingManifest};
 pub use recording::{
@@ -239,6 +254,13 @@ pub use room::{
     InvitedSetting, JoinRequest, JoinResponse, LinkReplaced, MAX_CO_HOSTS, MAX_INVITED, Meeting,
     MeetingControl, MeetingList, ParticipantAttributes, RecordingAccess, RecordingAccessSetting,
     RejoinRequest, RemovalRequest, Role, RoomMetadata,
+};
+pub use services::{
+    Ending, FixedSpeech, FixedSummary, HOURS_PER_DAY, KEY_LENGTH, KeyTest, KeyTestResult,
+    MAX_HOURS_PER_DAY, MAX_MODEL_LENGTH, MAX_TOKENS_PER_DAY, MIN_TOKENS_PER_DAY, NewSpeech,
+    NewSummary, SavedSpeech, SavedSummary, ServiceSettings, SpeechChange, SpeechService,
+    SpeechSetting, SummaryChange, SummaryService, SummarySetting, TOKENS_PER_DAY, is_key, is_model,
+    is_resource,
 };
 pub use transcript::{
     Corrected, Correction, CorrectionRequest, Decision, Hole, MAX_CORRECTIONS, MAX_LINE_LENGTH,

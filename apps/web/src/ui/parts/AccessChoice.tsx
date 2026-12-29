@@ -4,7 +4,7 @@ import { Segments } from "./Segments";
 
 type Props = {
   value: RecordingAccess;
-  /** Whether this server has texts of recordings, or makes some: `LoginOptions.texts`. False as long as nobody knows. */
+  /** Whether the recordings of this meeting have texts, or can get some: `Meeting.texts`. False as long as nobody knows. */
   texts: boolean;
   onChange: (access: RecordingAccess) => void;
 };

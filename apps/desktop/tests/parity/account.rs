@@ -28,6 +28,8 @@ fn failures() -> Vec<Line> {
         AddressNotAllowed => "apiMessage.address_not_allowed",
         AddressTaken => "apiMessage.address_taken",
         MailUnavailable => "apiMessage.mail_unavailable",
+        KeyOfAnother => "apiMessage.key_of_another",
+        SecretUnreadable => "apiMessage.secret_unreadable",
         InvalidRequest => "apiMessage.invalid_request",
         WeakPassword => "apiMessage.weak_password",
         Unauthorized => "apiMessage.unauthorized",
@@ -63,6 +65,8 @@ fn failures() -> Vec<Line> {
         AddressNotAllowed,
         AddressTaken,
         MailUnavailable,
+        KeyOfAnother,
+        SecretUnreadable,
         Internal,
         Unavailable,
     ];

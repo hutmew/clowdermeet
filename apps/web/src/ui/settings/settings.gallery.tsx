@@ -4,6 +4,7 @@ import type { LoginEntry } from "../../generated/protocol";
 import { apiMessage, emailText, passwordText, tooOften } from "../../logic/messages";
 import { account } from "../meeting/sample";
 import { Dialog } from "../parts/Dialog";
+import { own } from "../services/services.gallery";
 import { EmailCodeForm, NewEmailForm } from "./EmailForms";
 import { SettingsView } from "./SettingsView";
 
@@ -26,12 +27,13 @@ const phone = login(2, "Safari / iPhone", 3);
 const ownEmail = "a@example.com";
 
 type Changes = Pick<Props, "dialog"> & {
+  services?: Props["services"];
   name?: Partial<Props["name"]>;
   email?: Partial<Props["email"]>;
   password?: Partial<Props["password"]>;
   logins?: Partial<Props["logins"]>;
 };
-const settings = ({ name, email, password, logins, dialog }: Changes = {}) => (
+const settings = ({ name, email, password, services = own.nothing, logins, dialog }: Changes = {}) => (
   <SettingsView
     account={account()}
     name={{
@@ -63,6 +65,7 @@ const settings = ({ name, email, password, logins, dialog }: Changes = {}) => (
       onSave: nothing,
       ...password,
     }}
+    services={services}
     logins={{
       list: [here, app, phone],
       problem: null,
@@ -108,6 +111,9 @@ const many = Array.from({ length: 12 }, (_, i) =>
 );
 const typed = { current: "x".repeat(16), next: "x".repeat(16) };
 const unproven = { proven: false };
+
+const showServices = () =>
+  document.querySelector("[role=group]")?.closest("section")?.scrollIntoView({ block: "center" });
 
 export const views: GalleryViews = {
   settings: { node: settings(), addition: true },
@@ -155,6 +161,11 @@ export const views: GalleryViews = {
     node: settings({ email: { ...unproven, mail: false }, dialog: newEmail({ mail: false }) }),
     addition: true,
   },
+  "settings-services": { node: settings({ services: own.saved }), after: showServices, addition: true },
+  "settings-services-fixed": { node: settings({ services: own.fixed }), after: showServices, addition: true },
+  "settings-services-key": { node: settings({ services: own.key }), addition: true },
+  "settings-services-password": { node: settings({ services: own.password }), addition: true },
+  "settings-services-remove": { node: settings({ services: own.remove }), addition: true },
   "settings-end-others": {
     node: settings({ logins: { question: { busy: false, problem: null, onConfirm: nothing, onCancel: nothing } } }),
     addition: true,

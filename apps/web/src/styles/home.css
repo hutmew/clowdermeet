@@ -84,6 +84,11 @@
   right: 5px;
 }
 
+/* A key, which is no password for the browser. See KeyField.tsx. */
+.secret .dots {
+  -webkit-text-security: disc;
+}
+
 /* The people whom a meeting has on its list. The eighth one shows that there are more. */
 .invited {
   max-height: 474px;

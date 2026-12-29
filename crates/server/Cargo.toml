@@ -16,6 +16,8 @@ anthropic = { version = "=0.5.0", default-features = false, features = ["reqwest
 anyhow.workspace = true
 argon2 = "0.6"
 async-trait = "0.1"
+# The cipher for the keys that people save. rustls brings it along anyway.
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["alloc", "aws-lc-sys"] }
 axum.workspace = true
 dotenvy.workspace = true
 futures-util.workspace = true

@@ -205,6 +205,12 @@ const WITH_PASSWORD: [Answer<'_>; 10] = {
     const P: Answer<'_> = (401, "login_failed");
     [P, P, P, P, P, P, LOGIN, P, LOGIN, LOGIN]
 };
+const ADMIN_WITH_PASSWORD: [Answer<'_>; 10] = {
+    const P: Answer<'_> = (401, "login_failed");
+    [NO, NO, NO, NO, NO, P, LOGIN, NO, LOGIN, LOGIN]
+};
+const ADMIN_WITHOUT_KEY: [Answer<'_>; 10] =
+    [NO, NO, NO, NO, NO, NOT_FOUND, LOGIN, NO, LOGIN, LOGIN];
 const RECORDING: [Answer<'_>; 10] = [OK, OK, NO, NO, NO, NO, NO, OK, NO, NOBODY];
 const RECORDING_OPEN: [Answer<'_>; 10] = [OK, OK, OK, NO, NO, NO, OK, OK, NO, NOBODY];
 
@@ -222,6 +228,24 @@ const TABLE: &[Row] = &[
     ),
     ("POST /account/email", "another address", WITH_PASSWORD),
     ("PUT /account/email", "", OF_ANOTHER),
+    ("GET /account/text-services", "", LOGGED_IN),
+    // Here `.env` sets both kinds. What somebody has saved they can remove all the same.
+    ("PUT /account/text-services/speech", "setting", {
+        const C: Answer<'_> = CONFLICT;
+        [C, C, C, C, C, C, LOGIN, C, LOGIN, LOGIN]
+    }),
+    (
+        "PUT /account/text-services/speech",
+        "removing",
+        WITH_PASSWORD,
+    ),
+    (
+        "PUT /account/text-services/summary",
+        "removing",
+        WITH_PASSWORD,
+    ),
+    ("POST /account/text-services/speech/test", "", OF_ANOTHER),
+    ("POST /account/text-services/summary/test", "", OF_ANOTHER),
     ("GET /people", "", LOGGED_IN),
     ("GET /rooms", "", LOGGED_IN),
     ("POST /rooms", "", LOGGED_IN),
@@ -231,11 +255,21 @@ const TABLE: &[Row] = &[
     (
         "PUT /accounts/{account_id}",
         "giving the role with a wrong password",
-        {
-            const P: Answer<'_> = (401, "login_failed");
-            [NO, NO, NO, NO, NO, P, LOGIN, NO, LOGIN, LOGIN]
-        },
+        ADMIN_WITH_PASSWORD,
     ),
+    ("GET /text-services", "", ADMIN),
+    ("PUT /text-services/speech", "setting", {
+        const C: Answer<'_> = CONFLICT;
+        [NO, NO, NO, NO, NO, C, LOGIN, NO, LOGIN, LOGIN]
+    }),
+    ("PUT /text-services/speech", "removing", ADMIN_WITH_PASSWORD),
+    (
+        "PUT /text-services/summary",
+        "removing",
+        ADMIN_WITH_PASSWORD,
+    ),
+    ("POST /text-services/speech/test", "", ADMIN_WITHOUT_KEY),
+    ("POST /text-services/summary/test", "", ADMIN_WITHOUT_KEY),
     ("GET /registering", "", ADMIN),
     ("PUT /registering", "", ADMIN),
     ("GET /registration-links", "", ADMIN),
@@ -721,6 +755,18 @@ impl Stage {
                 "taking the role" => json!({"is_admin": false}),
                 _ => json!({"is_admin": true, "current_password": "none"}),
             }),
+            "PUT /account/text-services/speech"
+            | "PUT /account/text-services/summary"
+            | "PUT /text-services/speech"
+            | "PUT /text-services/summary" => {
+                let setting = match *case {
+                    "setting" => json!({
+                        "service": "elevenlabs", "resource": null, "key": "0123456789abcdef", "hours_per_day": null,
+                    }),
+                    _ => json!(null),
+                };
+                Some(json!({"setting": setting, "current_password": "none"}))
+            }
             "GET /login" => None,
             "POST /registration-links/read" => Some(json!({"link": "made up"})),
             "POST /registrations" => Some(match *case {

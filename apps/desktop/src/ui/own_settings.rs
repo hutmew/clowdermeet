@@ -1,8 +1,9 @@
-//! What somebody changes about their own account: the name, the address, the password, and where they are logged in.
+//! What somebody changes about their own account: the name, the address, the password, the services for the texts of their
+//! meetings, and where they are logged in.
 
 mod email;
 
-use clowdermeet_protocol::{Account, ErrorCode, LoginEntry, LoginId, LoginKind};
+use clowdermeet_protocol::{Account, ErrorCode, LoginEntry, LoginId, LoginKind, ServiceSettings};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, SharedString, Subscription,
@@ -21,12 +22,14 @@ use super::icon::{self, Icon};
 use super::page::{Page, column, hint, problem};
 use super::parts::tag;
 use super::secret::{PasswordEvent, PasswordField, is_too_short};
+use super::services::Services;
 use super::shared::Shared;
 use super::space::Space;
 use super::theme::{self, Type};
 use super::words::account::{NAME_IS_SEEN, SETTINGS, own as words};
 use super::{Go, page_state};
 use crate::api::Failure;
+use crate::backend::ServicesOf;
 use email::{OwnEmail, below, forgotten};
 
 pub struct OwnSettings {
@@ -40,6 +43,8 @@ pub struct OwnSettings {
     /// None if passwords are not typed into the app.
     password: Option<NewPassword>,
     password_problem: Option<SharedString>,
+    /// None until the page is here.
+    services: Option<(Entity<Services>, Subscription)>,
     logins_problem: Option<SharedString>,
     /// The buttons that end the login in their line. The keyboard goes on from a line that has gone.
     enders: Enders<LoginId>,
@@ -98,6 +103,7 @@ impl OwnSettings {
             renaming: false,
             name_problem: None,
             password_problem: None,
+            services: None,
             logins_problem: None,
             enders: Enders::default(),
             others: cx.focus_handle(),
@@ -113,7 +119,9 @@ impl OwnSettings {
     /// What is there stays there until the answer comes, and also if none comes.
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backend = &self.shared.backend;
-        let answer = with_account(&**backend, backend.logins());
+        let (logins, services) = (backend.logins(), backend.services(ServicesOf::Own));
+        let both = Box::pin(async move { Ok((logins.await?, services.await?)) });
+        let answer = with_account(&**backend, both);
         self.asking = cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let _ = this.update_in(cx, |this, window, cx| this.answered(answer, window, cx));
@@ -129,12 +137,12 @@ impl OwnSettings {
 
     fn answered(
         &mut self,
-        answer: Result<(Account, Vec<LoginEntry>), Failure>,
+        answer: Result<(Account, (Vec<LoginEntry>, ServiceSettings)), Failure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match answer {
-            Ok((account, logins)) => {
+            Ok((account, (logins, services))) => {
                 if !matches!(self.content, Content::Here(_)) {
                     // Nobody has seen the field yet.
                     self.name.update(cx, |field, cx| {
@@ -142,6 +150,7 @@ impl OwnSettings {
                     });
                 }
                 self.take_account(account, cx);
+                self.show_services(services, window, cx);
                 self.show(logins, window, cx);
             }
             Err(failure) => {
@@ -152,6 +161,22 @@ impl OwnSettings {
             }
         }
         cx.notify();
+    }
+
+    fn show_services(
+        &mut self,
+        settings: ServiceSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((services, _)) = &self.services {
+            return services.update(cx, |services, cx| services.show(settings, window, cx));
+        }
+        let shared = self.shared.clone();
+        let services = cx.new(|cx| Services::new(ServicesOf::Own, settings, shared, cx));
+        // Its dialog is drawn by the page.
+        let changes = cx.observe(&services, |_, _, cx| cx.notify());
+        self.services = Some((services, changes));
     }
 
     fn show(&mut self, logins: Vec<LoginEntry>, window: &mut Window, cx: &mut Context<Self>) {
@@ -548,15 +573,22 @@ impl Render for OwnSettings {
                 .child(top(SETTINGS, &self.page, space))
                 .child(self.page.form(window, self.render_profile(cx)))
                 .child(self.page.form(window, self.render_password(cx)))
+                .children(self.services.as_ref().map(|(services, _)| {
+                    self.page
+                        .form(window, [services.clone().into_any_element()])
+                }))
                 .child(self.render_logins(logins, space, window, cx))
                 .into_any_element(),
         };
+        let services = self.services.as_ref();
+        let services_dialog = services.and_then(|(services, _)| services.read(cx).dialog());
         let account = self.page.account(space, cx);
         self.page
             .render("settings-page", account, content, window, cx)
             .track_focus(&self.page.focus)
             .children(self.render_question(window, cx))
             .children(self.email.dialog())
+            .children(services_dialog)
     }
 }
 

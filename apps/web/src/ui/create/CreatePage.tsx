@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { createRoom } from "../../api";
+import { useEffect, useState } from "react";
+import { createRoom, getOwnServices } from "../../api";
 import type { InvitedPerson, KnownPerson } from "../../generated/protocol";
 import { apiMessage, meetingText } from "../../logic/messages";
 import { pages } from "../../logic/pages";
@@ -19,6 +19,7 @@ export function CreatePage({ login }: { login: Login }) {
   const [error, setError] = useState<string | null>(null);
   const { invited } = draft;
   const options = useLoginOptions();
+  const texts = useOwnTexts();
   const people = usePeople(true, login.toFailure);
   const address = useAddress({ invited, ownEmail: login.account.email, people });
 
@@ -79,10 +80,19 @@ export function CreatePage({ login }: { login: Login }) {
         onRemove: (id) => setInvited(invited.filter((one) => one.id !== id)),
         onCoHost: (id, co_host) => setInvited(invited.map((one) => (one.id === id ? { ...one, co_host } : one))),
       }}
-      texts={options?.texts ?? false}
+      texts={texts}
       creating={creating}
       error={error}
       onCreate={() => void create()}
     />
   );
+}
+
+/** Whether the recordings of the own meetings get texts. False as long as nobody knows. */
+function useOwnTexts(): boolean {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    getOwnServices().then((settings) => setReady(settings.ready), () => {});
+  }, []);
+  return ready;
 }

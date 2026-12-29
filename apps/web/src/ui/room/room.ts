@@ -5,6 +5,7 @@ import type {
   RecordingAccess,
   RecordingMode,
   RecordingState,
+  RoomId,
 } from "../../generated/protocol";
 import type { Person } from "../../media";
 import type { AiRoom } from "../ai/ai";
@@ -61,6 +62,7 @@ export type RoomViewProps = {
 };
 
 export type Access = {
+  room: RoomId;
   value: RecordingAccess;
   /** Absent for co-hosts, who can only read it. */
   onChange?: (access: RecordingAccess) => void;

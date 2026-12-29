@@ -21,6 +21,7 @@ pub mod call;
 pub mod entry;
 pub mod records;
 pub mod registering;
+pub mod services;
 pub mod transcript;
 
 pub struct Pair {
@@ -51,6 +52,7 @@ pub fn pairs() -> &'static [Pair] {
             records::pairs(),
             call::pairs(),
             transcript::pairs(),
+            services::pairs(),
         ];
         let lines = parts.into_iter().flatten();
         lines.map(|(name, app)| pair(name, app)).collect()

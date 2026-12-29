@@ -4,6 +4,7 @@ import {
   codeOf,
   endLogin,
   endOtherLogins,
+  getOwnServices,
   listLogins,
   startNewEmail,
   updateOwnAccount,
@@ -16,14 +17,20 @@ import { readNewEmail } from "../../logic/proof";
 import type { Login } from "../login/LoginGate";
 import { PageState } from "../parts/PageState";
 import { useSay } from "../parts/Toast";
+import { Services } from "../services/Services";
 import { useLoaded } from "../useLoaded";
 import { useLoginOptions } from "../useLoginOptions";
 import { EmailDialog, type Sent } from "./EmailDialog";
 import { SettingsView } from "./SettingsView";
 
+async function load() {
+  const [{ logins }, services] = await Promise.all([listLogins(), getOwnServices()]);
+  return { logins, services };
+}
+
 /** What somebody changes about their own account. */
 export function SettingsPage({ login }: { login: Login }) {
-  const { state, refresh } = useLoaded(async () => (await listLogins()).logins, login.toFailure);
+  const { state, refresh, change } = useLoaded(load, login.toFailure);
   const name = useName(login);
   const { dialog, ...email } = useEmail(login);
   const password = usePassword(login, refresh);
@@ -35,7 +42,16 @@ export function SettingsPage({ login }: { login: Login }) {
       name={name}
       email={email}
       password={password}
-      logins={{ list: state.value, ...logins }}
+      services={
+        <Services
+          login={login}
+          shared={false}
+          settings={state.value.services}
+          onChange={(services) => change((all) => ({ ...all, services }))}
+          refresh={() => void refresh()}
+        />
+      }
+      logins={{ list: state.value.logins, ...logins }}
       dialog={dialog}
     />
   );

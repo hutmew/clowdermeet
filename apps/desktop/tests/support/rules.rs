@@ -4,14 +4,14 @@
 use clowdermeet_desktop::api::Failure;
 use clowdermeet_desktop::backend::{
     AccountChange, Backend, FileOf, MeetingChange, RecordingRequest, RecordingsOf, RoomAccess,
-    TextsOf,
+    ServiceChange, ServiceKind, ServicesOf, TextsOf,
 };
 use clowdermeet_desktop::call::Choices;
 use clowdermeet_protocol::{
     AccountId, Correction, CorrectionRequest, EntryAnswer, EntryDecision, ErrorCode, GuestEntry,
-    InviteToken, InvitedId, LineId, LoginId, MakeTranscriptRequest, ParticipantId, Password,
-    RecordingAccess, RecordingId, RemovalRequest, RequestToken, Role, RoomId, SessionToken,
-    TextOrder, TextService, TextServices,
+    InviteToken, InvitedId, LineId, LoginId, MakeTranscriptRequest, NewSpeech, ParticipantId,
+    Password, RecordingAccess, RecordingId, RemovalRequest, RequestToken, Role, RoomId,
+    SessionToken, SpeechService, TextOrder, TextService, TextServices,
 };
 
 /// Somebody in the call of a meeting whose guest entry is `ask`. It is not being recorded.
@@ -30,6 +30,7 @@ impl Seat<'_> {
         self.about_the_meeting().await;
         self.about_the_account().await;
         self.about_the_accounts().await;
+        self.about_services().await;
         self.about_recordings().await;
         self.about_texts().await;
         self.about_coming_in().await;
@@ -159,6 +160,41 @@ impl Seat<'_> {
             .backend
             .change_account(nobody, AccountChange::Stop, None);
         self.expect("stopping nobody", stopping.await, unknown);
+    }
+
+    /// Everybody has their own, and those of the whole server are for administrators.
+    async fn about_services(&self) {
+        let account = self.backend.account().await;
+        for of in [ServicesOf::Own, ServicesOf::Everybody] {
+            let for_them = |otherwise| match &account {
+                Err(_) => Some(ErrorCode::LoginRequired),
+                Ok(account) if of == ServicesOf::Everybody && !account.is_admin => {
+                    Some(ErrorCode::Forbidden)
+                }
+                Ok(_) => otherwise,
+            };
+            let services = self.backend.services(of).await;
+            self.expect((of, "the services"), services, for_them(None));
+            let wrong = || Password("not the password of anybody".into());
+            // Only Azure has resources.
+            let new = NewSpeech {
+                service: SpeechService::ElevenLabs,
+                resource: Some("elsewhere".into()),
+                key: None,
+                hours_per_day: None,
+            };
+            let change = ServiceChange::Speech(Some(new));
+            let setting = self.backend.set_service(of, change, wrong()).await;
+            let invalid = for_them(Some(ErrorCode::InvalidRequest));
+            self.expect((of, "a setting that makes no sense"), setting, invalid);
+            let change = ServiceChange::Speech(None);
+            let removing = self.backend.set_service(of, change, wrong()).await;
+            let refused = for_them(Some(ErrorCode::LoginFailed));
+            self.expect((of, "a password that is wrong"), removing, refused);
+            let trying = self.backend.try_key(of, ServiceKind::Summary).await;
+            let missing = for_them(Some(ErrorCode::NotFound));
+            self.expect((of, "a key that nobody has saved"), trying, missing);
+        }
     }
 
     /// Only the hosts may see them.

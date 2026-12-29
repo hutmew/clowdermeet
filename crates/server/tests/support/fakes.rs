@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use super::database::new_database;
 use super::mail::code_in;
 pub use super::people::*;
+use super::services::nowhere;
 pub use super::texts::*;
 
 pub const KEY: &str = "test-key";
@@ -511,7 +512,8 @@ pub struct Server {
     pub video: Arc<FakeVideo>,
     /// Nothing comes here if `Config::mail` is None.
     pub mail: Arc<FakeMail>,
-    /// The same with `Config::texts`. They are the services that it names, and new ones after each start.
+    /// The same with `Config::texts` and `Config::summaries`. They are the services that those name, and new ones after
+    /// each start. What is set on a page has real clients, see `support::services`.
     pub speech: Arc<FakeSpeech>,
     pub summarizer: Arc<FakeSummarizer>,
     pub dir: Arc<TempDir>,
@@ -572,6 +574,9 @@ pub async fn start(change: impl FnOnce(&mut Config), database: String) -> Server
             from_name: "clowdermeet".into(),
         }),
         texts: None,
+        summaries: None,
+        keys_secret: dir.path().join("keys.secret"),
+        addresses: nowhere(),
         trusted_proxies: TrustedProxies::default(),
         contact: None,
         timing: Timing {
@@ -635,12 +640,15 @@ async fn start_with(
     let mail = Arc::new(FakeMail::default());
     let has_mail = config.mail.is_some();
     let speech = Arc::new(FakeSpeech::instead_of(config.texts.as_ref()));
-    let summarizer = Arc::new(FakeSummarizer::instead_of(config.texts.as_ref()));
+    let summary = config
+        .texts
+        .as_ref()
+        .and_then(|texts| texts.summary.as_ref());
+    let summary = summary.or(config.summaries.as_ref());
+    let summarizer = Arc::new(FakeSummarizer::instead_of(summary));
     let services = Services {
         speech: (config.texts.as_ref()).map(|_| speech.clone() as _),
-        summarizer: (config.texts.as_ref())
-            .and_then(|texts| texts.summary.as_ref())
-            .map(|_| summarizer.clone() as _),
+        summarizer: summary.map(|_| summarizer.clone() as _),
     };
     let app = App::new(
         config.clone(),

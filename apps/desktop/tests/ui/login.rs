@@ -1,8 +1,9 @@
 //! Logging in and out, also over the page before joining and during a call. Making an account or a new password, the own
-//! settings and the administration of the accounts have files of their own.
+//! settings, the services for texts and the administration of the accounts have files of their own.
 
 mod accounts;
 mod register;
+mod services;
 mod settings;
 
 use clowdermeet_desktop::api::Failure;

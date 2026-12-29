@@ -68,9 +68,10 @@ impl Failure {
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         let status = match self.0.code {
-            ErrorCode::InvalidRequest | ErrorCode::WeakPassword | ErrorCode::CodeWrong => {
-                StatusCode::BAD_REQUEST
-            }
+            ErrorCode::InvalidRequest
+            | ErrorCode::WeakPassword
+            | ErrorCode::KeyOfAnother
+            | ErrorCode::CodeWrong => StatusCode::BAD_REQUEST,
             ErrorCode::Unauthorized | ErrorCode::LoginRequired | ErrorCode::LoginFailed => {
                 StatusCode::UNAUTHORIZED
             }
@@ -87,7 +88,9 @@ impl IntoResponse for Failure {
             ErrorCode::CodeOver => StatusCode::GONE,
             ErrorCode::TooManyAttempts | ErrorCode::TooOften => StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Unavailable | ErrorCode::MailUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Unavailable | ErrorCode::MailUnavailable | ErrorCode::SecretUnreadable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         };
         (status, Json(self.0)).into_response()
     }

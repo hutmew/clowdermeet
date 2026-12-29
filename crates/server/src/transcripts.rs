@@ -1,27 +1,34 @@
 //! What people have said in a recording, as text, and a summary of it. This server hears nothing itself: it finds where
 //! somebody speaks, sends that to a speech service, and has a model write the summary.
 //!
-//! - `settings` reads which services the operator has chosen.
+//! - `settings` reads which services the operator has chosen in `.env`. `sources` says which ones a meeting uses: those,
+//!   or what administrators or its host have saved on a page. `choosing` has the routes of those pages, and `keeping` seals
+//!   the keys.
 //! - `speech` and `summary` are the seams to the services. A file for each service is below them, and `asking` is what
 //!   those files have in common.
 //! - `cutting` finds where somebody speaks and packs it into parcels, `lines` makes lines out of the words that come
 //!   back, `file` writes the text file.
-//! - `worker` does the work, one recording at a time. It owns all waiting and trying again.
+//! - `worker` does the work, one recording of a host at a time. It owns all waiting and trying again.
 //! - `routes` has the routes, and `store/transcripts.rs` what the database has of all this.
 //! - `commands` tries the services out.
 //!
-//! Three rules hold everywhere here:
+//! Four rules hold everywhere here:
 //! - Nothing is sent to another service than the one that was asked for, and everybody was told about that one.
 //! - No word that was said gets into the log: no line, name, title or term, and nothing that a service says in free text.
 //! - Letters are counted and cut as characters and never as bytes.
+//! - A key that somebody has saved never leaves this server but to its own service: not in an answer, not in the log, not
+//!   in an error.
 
 pub mod asking;
+mod choosing;
 pub mod commands;
 pub mod cutting;
 pub mod file;
+mod keeping;
 pub mod lines;
 mod routes;
 pub mod settings;
+mod sources;
 pub mod speech;
 pub mod summary;
 mod worker;
@@ -31,8 +38,10 @@ use std::time::Duration;
 
 use clowdermeet_protocol::{TextService, TextServices};
 
+pub(crate) use choosing::{routes as choosing_routes, services_gone, services_of};
 pub(crate) use routes::routes;
-pub use settings::TextSettings;
+pub use settings::{Addresses, SummarySettings, TextSettings};
+pub(crate) use sources::{Chosen, Sources};
 pub(crate) use worker::Worker;
 
 use settings::SpeechService;
@@ -41,7 +50,25 @@ use speech::azure::Azure;
 use speech::elevenlabs::ElevenLabs;
 use summary::{Summarizer, Writer};
 
-/// What `Config::texts` describes. Empty on a server without a setting.
+/// The two kinds of services, each of which is set on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Speech,
+    Summary,
+}
+
+impl Kind {
+    /// In the database and in the log.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Speech => "speech",
+            Self::Summary => "summary",
+        }
+    }
+}
+
+/// What makes texts. `Config::texts` and `Config::summaries` describe those of `.env`, and they are empty on a server
+/// without such a setting. Those that count for a meeting come from `Sources`.
 #[derive(Clone, Default)]
 pub struct Services {
     pub speech: Option<Arc<dyn Speech>>,
@@ -50,14 +77,18 @@ pub struct Services {
 
 impl Services {
     pub fn new(settings: &TextSettings) -> anyhow::Result<Self> {
-        let speech: Arc<dyn Speech> = match settings.service {
-            SpeechService::ElevenLabs => Arc::new(ElevenLabs::new(settings)?),
-            SpeechService::Azure => Arc::new(Azure::new(settings, true)?),
-        };
-        let writer = settings.summary.as_ref().map(Writer::new).transpose()?;
+        let summaries = settings.summary.as_ref().map(Self::only_summaries);
         Ok(Self {
-            speech: Some(speech),
-            summarizer: writer.map(|writer| Arc::new(writer) as Arc<dyn Summarizer>),
+            speech: Some(speech_of(settings)?),
+            ..summaries.transpose()?.unwrap_or_default()
+        })
+    }
+
+    /// Without speech there are no texts yet. That kind can come from a page.
+    pub fn only_summaries(settings: &SummarySettings) -> anyhow::Result<Self> {
+        Ok(Self {
+            speech: None,
+            summarizer: Some(Arc::new(Writer::new(settings)?)),
         })
     }
 
@@ -94,13 +125,22 @@ impl Services {
             speech: Some(Service {
                 id: speech.id(),
                 outside: speech.outside(),
+                by_host: false,
             }),
             summary: self.summarizer.as_ref().map(|summarizer| Service {
                 id: summarizer.id(),
                 outside: summarizer.outside(),
+                by_host: false,
             }),
         }
     }
+}
+
+fn speech_of(settings: &TextSettings) -> anyhow::Result<Arc<dyn Speech>> {
+    Ok(match settings.service {
+        SpeechService::ElevenLabs => Arc::new(ElevenLabs::new(settings)?),
+        SpeechService::Azure => Arc::new(Azure::new(settings, true)?),
+    })
 }
 
 /// The services of this moment.
@@ -115,12 +155,32 @@ pub struct Service {
     /// Like `Speech::id`.
     pub id: &'static str,
     pub outside: bool,
+    /// The host has set it, with a key of their own, and not somebody for the whole server.
+    pub by_host: bool,
 }
 
 impl Service {
+    /// Whether what people were told of the one holds for the other. They are not told whose key it is.
+    fn is_told_like(self, other: Self) -> bool {
+        (self.id, self.outside) == (other.id, other.outside)
+    }
+
     /// The id, if people are told about this service. They are if something leaves this server.
     pub fn named(self) -> Option<&'static str> {
         self.outside.then_some(self.id)
+    }
+}
+
+impl Today {
+    /// Those that are the same in both.
+    pub fn also_in(self, other: Self) -> Self {
+        let both = |one: Option<Service>, other: Option<Service>| {
+            one.filter(|one| other.is_some_and(|other| one.is_told_like(other)))
+        };
+        Self {
+            speech: both(self.speech, other.speech),
+            summary: both(self.summary, other.summary),
+        }
     }
 }
 
@@ -201,8 +261,28 @@ mod tests {
         let inside = Service {
             id: "own",
             outside: false,
+            by_host: false,
         };
         assert_eq!(inside.named(), None);
+    }
+
+    #[test]
+    fn whose_key_it_is_changes_nothing_of_what_people_were_told() {
+        let both = [&ELEVENLABS[..], &[CLAUDE]].concat();
+        let before = services(&both).today();
+        let by_host = |service: Option<Service>| {
+            service.map(|service| Service {
+                by_host: true,
+                ..service
+            })
+        };
+        let now = Today {
+            speech: by_host(before.speech),
+            summary: by_host(before.summary),
+        };
+        assert_eq!(before.also_in(now), before);
+        let other = services(&AZURE).today();
+        assert_eq!(before.also_in(other), Today::default());
     }
 
     #[test]

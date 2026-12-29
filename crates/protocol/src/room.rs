@@ -118,7 +118,8 @@ pub struct RoomMetadata {
     #[serde(default)]
     pub guest_entry: GuestEntry,
     /// Where the audio and what is said may go once something is recorded. Clients tell everybody, from the state
-    /// `starting` on. Null on a server that makes no transcripts, and missing in a room that is older than this field.
+    /// `starting` on. Null if no transcripts are made for this meeting, and missing in a room that is older than this
+    /// field. It can change during the call.
     #[serde(default)]
     pub text_services: Option<TextServices>,
 }
@@ -190,6 +191,9 @@ pub struct Meeting {
     pub recording_access: RecordingAccess,
     /// In the call now, to within a few seconds.
     pub people_inside: u32,
+    /// Whether its recordings get texts with what is set now, or some have texts from before.
+    #[serde(default)]
+    pub texts: bool,
     /// Null for somebody who is only invited.
     pub control: Option<MeetingControl>,
 }

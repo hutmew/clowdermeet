@@ -58,7 +58,7 @@ pub fn guest_entry(
 
 pub const RECORDING_ACCESS: &str = "録画を見たり保存したりできる人";
 
-/// `texts` is `LoginOptions.texts`.
+/// `texts` is `Meeting.texts`.
 pub fn recording_access(
     chosen: RecordingAccess,
     texts: bool,

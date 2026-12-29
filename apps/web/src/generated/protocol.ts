@@ -200,6 +200,11 @@ export type Decision = { text: string, start_ms: number | null, };
 export type DeviceMark = string;
 
 /**
+ * The last four characters of a key, by which its owner knows it again.
+ */
+export type Ending = string;
+
+/**
  * The answer to `POST /api/invites/{invite}/requests/check`.
  */
 export type EntryAnswer = { "status": "waiting" } | { "status": "let_in",
@@ -258,7 +263,7 @@ export type EntryRequestList = { requests: Array<EntryRequest>, };
  */
 export type EntryRequestProof = { request: RequestToken, };
 
-export type ErrorCode = "invalid_request" | "weak_password" | "code_wrong" | "unauthorized" | "login_required" | "login_failed" | "forbidden" | "must_ask" | "entry_closed" | "registering_closed" | "link_needed" | "address_not_allowed" | "not_found" | "address_unknown" | "conflict" | "waiting_full" | "address_taken" | "code_over" | "too_many_attempts" | "too_often" | "internal" | "unavailable" | "mail_unavailable";
+export type ErrorCode = "invalid_request" | "weak_password" | "key_of_another" | "code_wrong" | "unauthorized" | "login_required" | "login_failed" | "forbidden" | "must_ask" | "entry_closed" | "registering_closed" | "link_needed" | "address_not_allowed" | "not_found" | "address_unknown" | "conflict" | "waiting_full" | "address_taken" | "code_over" | "too_many_attempts" | "too_often" | "internal" | "unavailable" | "mail_unavailable" | "secret_unreadable";
 
 /**
  * What went wrong with the last recording. If several things did, this is the first of them in
@@ -284,6 +289,22 @@ export type FinishPasswordResetRequest = { proof: ProofToken, password: Password
  * `POST /api/registrations/finish`: makes the account and logs this browser in.
  */
 export type FinishRegistrationRequest = { proof: ProofToken, display_name: string, password: Password, };
+
+export type FixedSpeech = { service: SpeechService,
+/**
+ * Only for administrators.
+ */
+hours_per_day: number | null, };
+
+export type FixedSummary = { service: SummaryService,
+/**
+ * Only for administrators.
+ */
+model: string | null,
+/**
+ * Only for administrators.
+ */
+tokens_per_day: number | null, };
 
 export type Gap = {
 /**
@@ -403,6 +424,14 @@ role: Role,
 logged_in_as: string | null, session_token: SessionToken, livekit_url: string, livekit_token: LivekitToken, recording: RecordingState, recording_access: RecordingAccess, guest_entry: GuestEntry, };
 
 /**
+ * What came of trying a saved key: `POST …/text-services/speech/test` and `POST …/text-services/summary/test`. The
+ * service is asked something that it has no price for.
+ */
+export type KeyTest = { result: KeyTestResult, };
+
+export type KeyTestResult = "works" | "refused" | "used_up" | "unanswered";
+
+/**
  * Somebody whom the asker has invited before. Inviting this address again means the same person, also if they
  * have another one by now.
  */
@@ -475,7 +504,10 @@ mail: boolean,
  */
 contact: string | null,
 /**
- * Whether this server makes transcripts, or has some from before.
+ * Whether speech is set for the whole server, or there are transcripts from before. Only for clients from before
+ * each host could have services of their own. The others ask the meeting, see [`Meeting::texts`].
+ *
+ * [`Meeting::texts`]: crate::Meeting::texts
  */
 texts: boolean, };
 
@@ -558,6 +590,10 @@ role: Role, host: Person, recording_access: RecordingAccess,
  */
 people_inside: number,
 /**
+ * Whether its recordings get texts with what is set now, or some have texts from before.
+ */
+texts: boolean,
+/**
  * Null for somebody who is only invited.
  */
 control: MeetingControl | null, };
@@ -614,6 +650,34 @@ export type NewRegistrationLink = {
  * How many people can register with it: 1, 10 or 100.
  */
 max_uses: number, };
+
+export type NewSpeech = { service: SpeechService,
+/**
+ * The name of the resource, with `azure` and only then: see [`is_resource`].
+ */
+resource: string | null,
+/**
+ * Null keeps the one that is saved, if service and resource stay what they are.
+ */
+key: ServiceKey | null,
+/**
+ * Only for the whole server. Null: the usual number.
+ */
+hours_per_day: number | null, };
+
+export type NewSummary = { service: SummaryService,
+/**
+ * Null: the usual one of the service.
+ */
+model: string | null,
+/**
+ * Null keeps the one that is saved, if the service stays what it is.
+ */
+key: ServiceKey | null,
+/**
+ * Only for the whole server. Null: the usual number.
+ */
+tokens_per_day: number | null, };
 
 /**
  * What somebody has said they will do.
@@ -747,7 +811,8 @@ export type RecordingId = string;
  */
 export type RecordingList = { recordings: Array<RecordingSummary>,
 /**
- * Null on a server that makes no transcripts. Some from before can be there all the same.
+ * Those of the meeting's host at this moment. Null: no transcripts are made for it now. Some from before can be
+ * there all the same.
  */
 text_services: TextServices | null, };
 
@@ -817,7 +882,17 @@ told_speech: boolean,
 /**
  * The same for the lines and the summary service of today.
  */
-told_summary: boolean, transcript: TranscriptState, summary: SummaryState,
+told_summary: boolean,
+/**
+ * Whether the speech service of today is one that the host has set, with a key of their own. Then only the host can
+ * put right what is wrong with the key. False if it is set for the whole server, and for everybody but the host and
+ * the co-hosts.
+ */
+speech_by_host: boolean,
+/**
+ * The same for the summary service of today.
+ */
+summary_by_host: boolean, transcript: TranscriptState, summary: SummaryState,
 /**
  * Another one whenever there are other lines or another summary. A client then asks for the transcript again. Empty
  * if there is nothing to read.
@@ -933,9 +1008,61 @@ export type RoomMetadata = { recording: RecordingState, recording_access: Record
 guest_entry: GuestEntry,
 /**
  * Where the audio and what is said may go once something is recorded. Clients tell everybody, from the state
- * `starting` on. Null on a server that makes no transcripts, and missing in a room that is older than this field.
+ * `starting` on. Null if no transcripts are made for this meeting, and missing in a room that is older than this
+ * field. It can change during the call.
  */
 text_services: TextServices | null, };
+
+export type SavedSpeech = { service: SpeechService,
+/**
+ * Only with `azure`.
+ */
+resource: string | null,
+/**
+ * Null: the server cannot open the key any more, so somebody has to type it again.
+ */
+ending: Ending | null,
+/**
+ * Null for an account, whose own key has no limit here.
+ */
+hours_per_day: number | null, };
+
+export type SavedSummary = { service: SummaryService,
+/**
+ * The one that is asked, also if nobody has chosen one.
+ */
+model: string,
+/**
+ * Nobody has chosen one, so it is the one that this server usually asks there.
+ */
+usual_model: boolean,
+/**
+ * The model is called like those of this other service. It can hardly work then.
+ */
+model_of: SummaryService | null,
+/**
+ * As in [`SavedSpeech`].
+ */
+ending: Ending | null,
+/**
+ * As in [`SavedSpeech`].
+ */
+tokens_per_day: number | null, };
+
+/**
+ * Of an account with a speech service or with whoever has a model. It goes to the server and never comes back.
+ */
+export type ServiceKey = string;
+
+/**
+ * What is set, as whoever may change it sees it: `GET /api/account/text-services` for the own meetings, and
+ * `GET /api/text-services` for the whole server. Every change answers with it too.
+ */
+export type ServiceSettings = { speech: SpeechSetting, summary: SummarySetting,
+/**
+ * Whether recordings get texts with what is set now: those of the own meetings, or those of everybody.
+ */
+ready: boolean, };
 
 /**
  * What joining gives. It says which participant somebody is, and gives a guest's rights in this one room
@@ -955,6 +1082,35 @@ export type Speaker = { participant_id: ParticipantId,
 display_name: string, };
 
 /**
+ * `PUT /api/account/text-services/speech` and `PUT /api/text-services/speech`
+ */
+export type SpeechChange = {
+/**
+ * Null removes what is saved, with its key.
+ */
+setting: NewSpeech | null,
+/**
+ * Of whoever asks.
+ */
+current_password: Password,
+/**
+ * From the app, if it has one. A browser has its cookie.
+ */
+mark: DeviceMark | null, };
+
+/**
+ * Who writes down what was said.
+ */
+export type SpeechService = "elevenlabs" | "azure";
+
+export type SpeechSetting = {
+/**
+ * What counts in place of `saved`, which is not used as long as this is there. For an account it is what is set for
+ * the whole server, and for administrators what `.env` says.
+ */
+fixed: FixedSpeech | null, saved: SavedSpeech | null, };
+
+/**
  * `PUT /api/rooms/{room_id}/recording`. The answer to PUT and DELETE is the new `RecordingState`.
  */
 export type StartRecordingRequest = { mode: RecordingMode, };
@@ -967,6 +1123,26 @@ export type Summary = { made_at: UnixMillis,
  * The lines are not those any more that it was made of.
  */
 outdated: boolean, overview: string, topics: Array<Topic>, mentions: Array<Mention>, decisions: Array<Decision>, actions: Array<NextAction>, };
+
+/**
+ * `PUT /api/account/text-services/summary` and `PUT /api/text-services/summary`
+ */
+export type SummaryChange = {
+/**
+ * As in [`SpeechChange`].
+ */
+setting: NewSummary | null, current_password: Password, mark: DeviceMark | null, };
+
+/**
+ * Whose model writes the summaries.
+ */
+export type SummaryService = "anthropic" | "openai" | "google";
+
+export type SummarySetting = {
+/**
+ * As in [`SpeechSetting`].
+ */
+fixed: FixedSummary | null, saved: SavedSummary | null, };
 
 export type SummaryState = { "status": "none" } | { "status": "working" } | { "status": "complete" } | { "status": "failed", reason: TextFailure, again_at: UnixMillis | null, };
 
@@ -996,7 +1172,7 @@ name: string,
 outside: boolean, };
 
 /**
- * What makes texts on this server.
+ * What makes the texts of a meeting.
  */
 export type TextServices = {
 /**
@@ -1004,7 +1180,7 @@ export type TextServices = {
  */
 speech: TextService,
 /**
- * Gets the lines with the names, the title and the terms. Null: this server makes no summaries.
+ * Gets the lines with the names, the title and the terms. Null: no summaries are made.
  */
 summary: TextService | null, };
 
@@ -1022,7 +1198,7 @@ export type Transcript = { room_title: string,
  */
 recording: RecordingSummary,
 /**
- * Null on a server that makes no transcripts.
+ * As in `RecordingList`.
  */
 text_services: TextServices | null,
 /**

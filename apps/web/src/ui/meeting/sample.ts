@@ -87,6 +87,7 @@ export const meeting = (more: Partial<Meeting> = {}): Meeting => ({
   role: "host",
   host: person(people.A),
   recording_access: "hosts",
+  texts: false,
   people_inside: 0,
   control: control(),
   ...more,

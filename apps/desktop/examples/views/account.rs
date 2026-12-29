@@ -300,7 +300,7 @@ fn type_passwords(view: &mut View, current: &'static str) {
 }
 
 /// Of 参加者A, who is logged in at three places.
-fn settings(view: &mut View) {
+pub fn settings(view: &mut View) {
     view.server.is_logged_in.set(true);
     view.server.logins.replace(vec![
         LoginEntry {

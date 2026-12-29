@@ -388,11 +388,23 @@ pub enum Kind {
     Summary,
 }
 
-/// Why it was not made. `services` are those of today, and `again` is when it can be tried again, as `again_text` has it.
+impl Kind {
+    /// Whether the service of today is one that the host has set, with a key of their own.
+    pub fn is_by_host(self, texts: &RecordingTexts) -> bool {
+        match self {
+            Kind::Transcript => texts.speech_by_host,
+            Kind::Summary => texts.summary_by_host,
+        }
+    }
+}
+
+/// Why it was not made, and who can do something about it: see `Kind::is_by_host`. `services` are those of today, and
+/// `again` is when it can be tried again, as `again_text` has it.
 pub fn reason_text(
     kind: Kind,
     reason: TextFailure,
     services: Option<&TextServices>,
+    by_host: bool,
     again: Option<&str>,
 ) -> String {
     let service = services.and_then(|services| match kind {
@@ -400,13 +412,26 @@ pub fn reason_text(
         Kind::Summary => services.summary.as_ref(),
     });
     let no_service = match kind {
-        Kind::Transcript => "このサーバーでは、今は発言録を作れません。",
-        Kind::Summary => "このサーバーでは、今は要約を作れません。",
+        Kind::Transcript => "このミーティングでは、今は発言録を作れません。",
+        Kind::Summary => "このミーティングでは、今は要約を作れません。",
     };
     let Some(TextService { name, .. }) = service else {
         return no_service.to_owned();
     };
     let text = match reason {
+        TextFailure::ServiceRefused if by_host => {
+            return format!(
+                "{name}が、ホストの保存した API キーを受け付けませんでした。ホストが「設定」で確認してください。"
+            );
+        }
+        TextFailure::ServiceLimit if by_host => {
+            return format!(
+                "{name}の残高か利用枠が足りません。API キーを保存したホストが、{name}で確認してください。"
+            );
+        }
+        TextFailure::ServiceChanged if by_host => {
+            "ホストが使うサービスが変わったため、続きを作れません。新しく作ることはできます。"
+        }
         TextFailure::ServiceRefused => {
             return format!(
                 "{name}が、このサーバーの設定を受け付けませんでした。サーバーの管理者に連絡してください。"
@@ -940,7 +965,10 @@ mod tests {
     fn every_reason_says_what_to_do() {
         use TextFailure::*;
         let both = services(service("話す"), Some(service("まとめる")));
-        let say = |kind, reason| reason_text(kind, reason, Some(&both), Some("12月29日　9:00"));
+        let say = |kind, reason| {
+            let again = Some("12月29日　9:00");
+            reason_text(kind, reason, Some(&both), false, again)
+        };
         for (reason, of_transcript, of_summary) in [
             (
                 ServiceRefused,
@@ -964,8 +992,8 @@ mod tests {
             ),
             (
                 NoService,
-                "このサーバーでは、今は発言録を作れません。",
-                "このサーバーでは、今は要約を作れません。",
+                "このミーティングでは、今は発言録を作れません。",
+                "このミーティングでは、今は要約を作れません。",
             ),
             (
                 DailyLimit,
@@ -998,19 +1026,47 @@ mod tests {
         }
         // A new day has begun.
         assert_eq!(
-            reason_text(Kind::Transcript, DailyLimit, Some(&both), None),
+            reason_text(Kind::Transcript, DailyLimit, Some(&both), false, None),
             "このサーバーで1日に作れる量に達したため、途中で止まりました。もう一度お試しください。"
         );
         // There is none to name on a server that has none today.
         assert_eq!(
-            reason_text(Kind::Transcript, ServiceLimit, None, None),
-            "このサーバーでは、今は発言録を作れません。"
+            reason_text(Kind::Transcript, ServiceLimit, None, false, None),
+            "このミーティングでは、今は発言録を作れません。"
         );
         let only_speech = services(service("話す"), None);
         assert_eq!(
-            reason_text(Kind::Summary, ServiceLimit, Some(&only_speech), None),
-            "このサーバーでは、今は要約を作れません。"
+            reason_text(Kind::Summary, ServiceLimit, Some(&only_speech), false, None),
+            "このミーティングでは、今は要約を作れません。"
         );
+    }
+
+    #[test]
+    fn with_a_key_of_the_host_only_the_host_can_do_something() {
+        use TextFailure::*;
+        let both = services(service("話す"), Some(service("まとめる")));
+        let texts = RecordingTexts {
+            speech_by_host: true,
+            ..Default::default()
+        };
+        assert!(Kind::Transcript.is_by_host(&texts) && !Kind::Summary.is_by_host(&texts));
+        let own = |kind, reason| reason_text(kind, reason, Some(&both), true, None);
+        assert_eq!(
+            own(Kind::Transcript, ServiceRefused),
+            "話すが、ホストの保存した API キーを受け付けませんでした。ホストが「設定」で確認してください。"
+        );
+        assert_eq!(
+            own(Kind::Summary, ServiceLimit),
+            "まとめるの残高か利用枠が足りません。API キーを保存したホストが、まとめるで確認してください。"
+        );
+        assert_eq!(
+            own(Kind::Summary, ServiceChanged),
+            "ホストが使うサービスが変わったため、続きを作れません。新しく作ることはできます。"
+        );
+        for reason in [ServiceUnavailable, NoService, Internal] {
+            let of_server = reason_text(Kind::Transcript, reason, Some(&both), false, None);
+            assert_eq!(own(Kind::Transcript, reason), of_server);
+        }
     }
 
     #[test]

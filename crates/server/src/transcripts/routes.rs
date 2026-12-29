@@ -25,7 +25,7 @@ use crate::http::{Credentials, Failure, Path, body};
 use crate::media::{require_control, require_file_of, require_recordings};
 use crate::store::TextView;
 use crate::store::transcripts::{NotNow, TranscriptOrder};
-use crate::transcripts::file;
+use crate::transcripts::{Today, file};
 
 pub fn routes() -> Router<Arc<App>> {
     let transcript = "/api/rooms/{room_id}/recordings/{recording_id}/transcript";
@@ -70,19 +70,11 @@ async fn controlled(
     let room = RoomId(room);
     require_control(app, who, &room).await?;
     let recording = RecordingId(recording);
-    let found = app.store.recording(&recording, for_hosts(app)).await?;
+    let found = app.store.recording(&recording, TextView::default()).await?;
     // One that is still running, or that belongs to another room, is not there.
     match found.filter(|found| found.room_id == room) {
         Some(_) => Ok((room, recording)),
         None => Err(Failure::new(ErrorCode::NotFound, NO_RECORDING)),
-    }
-}
-
-/// What the host and the co-hosts hear.
-fn for_hosts(app: &App) -> TextView {
-    TextView {
-        today: app.services.today(),
-        controls: true,
     }
 }
 
@@ -91,9 +83,15 @@ fn for_hosts(app: &App) -> TextView {
 async fn ordered(
     app: &App,
     recording: &RecordingId,
+    today: Today,
 ) -> Result<(StatusCode, Json<RecordingTexts>), Failure> {
     app.worker.look();
-    let found = app.store.recording(recording, for_hosts(app)).await?;
+    // Only the host and the co-hosts can order something.
+    let for_hosts = TextView {
+        today,
+        controls: true,
+    };
+    let found = app.store.recording(recording, for_hosts).await?;
     let found = found.ok_or_else(|| Failure::new(ErrorCode::NotFound, NO_RECORDING))?;
     Ok((StatusCode::ACCEPTED, Json(found.summary.texts)))
 }
@@ -116,11 +114,11 @@ async fn read_transcript(
     Path((room, recording)): InAddress,
 ) -> Result<Response, Failure> {
     let room = RoomId(room);
-    let view = require_recordings(&app, &who, &room).await?;
+    let (view, chosen) = require_recordings(&app, &who, &room).await?;
     let recording = RecordingId(recording);
     let found = app.store.transcript(&room, &recording, view).await?;
     let mut transcript = found.ok_or_else(|| Failure::new(ErrorCode::NotFound, NO_RECORDING))?;
-    transcript.text_services = app.services.offered();
+    transcript.text_services = chosen.offered();
     Ok(([NO_COPY], Json(transcript)).into_response())
 }
 
@@ -135,11 +133,13 @@ async fn make_transcript(
     let terms = clean_terms(&request.terms);
     let terms = terms.map_err(|problem| Failure::invalid(problem.to_string()))?;
     let account = count_order(&app, &who).await?;
-    if !app.services.are_shown(&request.shown, request.summary) {
+    let chosen = app.sources.of_room(&room).await?;
+    if !chosen.are_shown(&request.shown, request.summary) {
         return Err(NOT_TODAYS.into());
     }
-    if request.summary && app.services.today().summary.is_none() {
-        return Err(NotNow("this server makes no summaries").into());
+    let today = chosen.today();
+    if request.summary && today.summary.is_none() {
+        return Err(NotNow("no summaries are made here").into());
     }
     let order = TranscriptOrder {
         room: &room,
@@ -148,10 +148,10 @@ async fn make_transcript(
         summary: request.summary,
         replace: request.replace,
         asked_by: &account,
-        today: app.services.today(),
+        today,
     };
     app.store.order_transcript(order).await??;
-    ordered(&app, &recording).await
+    ordered(&app, &recording, today).await
 }
 
 async fn retry_transcript(
@@ -160,17 +160,18 @@ async fn retry_transcript(
     Path(address): InAddress,
     request: Body<TextOrder>,
 ) -> Result<(StatusCode, Json<RecordingTexts>), Failure> {
-    let (_, recording) = controlled(&app, &who, address).await?;
+    let (room, recording) = controlled(&app, &who, address).await?;
     let TextOrder { shown } = body(request)?;
     let account = count_order(&app, &who).await?;
+    let chosen = app.sources.of_room(&room).await?;
     // The lines may go to the summary service afterwards, so that one counts too.
-    if !app.services.are_shown(&shown, true) {
+    if !chosen.are_shown(&shown, true) {
         return Err(NOT_TODAYS.into());
     }
-    let today = app.services.today();
+    let today = chosen.today();
     let retried = app.store.retry_transcript(&recording, &account, today);
     retried.await??;
-    ordered(&app, &recording).await
+    ordered(&app, &recording, today).await
 }
 
 async fn stop_transcript(
@@ -234,16 +235,17 @@ async fn make_summary(
     Path(address): InAddress,
     request: Body<TextOrder>,
 ) -> Result<(StatusCode, Json<RecordingTexts>), Failure> {
-    let (_, recording) = controlled(&app, &who, address).await?;
+    let (room, recording) = controlled(&app, &who, address).await?;
     let TextOrder { shown } = body(request)?;
     let account = count_order(&app, &who).await?;
-    if !app.services.are_shown(&shown, true) {
+    let chosen = app.sources.of_room(&room).await?;
+    if !chosen.are_shown(&shown, true) {
         return Err(NOT_TODAYS.into());
     }
-    let today = app.services.today();
+    let today = chosen.today();
     let ordering = app.store.order_summary(&recording, &account, today);
     ordering.await??;
-    ordered(&app, &recording).await
+    ordered(&app, &recording, today).await
 }
 
 async fn stop_summary(

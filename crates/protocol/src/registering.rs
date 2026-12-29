@@ -28,7 +28,10 @@ pub struct LoginOptions {
     pub mail: bool,
     /// One line that whoever runs the server has set for people who need help.
     pub contact: Option<String>,
-    /// Whether this server makes transcripts, or has some from before.
+    /// Whether speech is set for the whole server, or there are transcripts from before. Only for clients from before
+    /// each host could have services of their own. The others ask the meeting, see [`Meeting::texts`].
+    ///
+    /// [`Meeting::texts`]: crate::Meeting::texts
     pub texts: bool,
 }
 

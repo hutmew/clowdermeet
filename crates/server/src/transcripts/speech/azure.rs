@@ -11,7 +11,7 @@ use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Sound, Speech, Word, Written};
+use super::{KeyMark, Sound, Speech, Word, Written, mark_of};
 use crate::transcripts::asking::{Errors, ServiceFailure, client};
 use crate::transcripts::settings::{Key, TextSettings};
 
@@ -67,6 +67,18 @@ impl Azure {
             words: words(answer.phrases),
             kept: None,
         })
+    }
+
+    /// Asks for the list of what was transcribed as a file, which this server never does. What stands in it is nobody's
+    /// business here.
+    async fn key_works(&self) -> Result<(), ServiceFailure> {
+        let url = format!(
+            "{}/speechtotext/transcriptions?top=1&api-version=2025-10-15",
+            self.url
+        );
+        let request = self.client.get(url).timeout(self.patience);
+        let request = request.header("Ocp-Apim-Subscription-Key", self.key.expose());
+        ERRORS.body(ERRORS.sent(request).await?).map(drop)
     }
 
     fn definition(&self, terms: &[String]) -> Value {
@@ -285,6 +297,14 @@ impl Speech for Azure {
 
     fn forget<'a>(&'a self, _kept: &'a str) -> BoxFuture<'a, Result<(), ServiceFailure>> {
         async { Ok(()) }.boxed()
+    }
+
+    fn try_key(&self) -> BoxFuture<'_, Result<(), ServiceFailure>> {
+        self.key_works().boxed()
+    }
+
+    fn mark(&self, kept: &str) -> KeyMark {
+        mark_of(&self.key, kept)
     }
 }
 

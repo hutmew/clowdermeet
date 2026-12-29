@@ -12,14 +12,15 @@ use crate::{
     CorrectionRequest, CreateRoomRequest, EntryAnswer, EntryDecision, EntryRequestCreated,
     EntryRequestForm, EntryRequestList, EntryRequestProof, FinishNewEmailRequest,
     FinishPasswordResetRequest, FinishRegistrationRequest, GuestEntrySetting, InviteInfo,
-    InvitedSetting, JoinRequest, JoinResponse, LoginList, LoginOptions, LoginRequest,
+    InvitedSetting, JoinRequest, JoinResponse, KeyTest, LoginList, LoginOptions, LoginRequest,
     MakeTranscriptRequest, MeetingList, NewEmailRequest, NewRegistrationLink,
     ParticipantAttributes, PasswordLinkInfo, PasswordLinkRequest, PasswordResetRequest, PeopleList,
     ProofRequest, ProofStarted, RecordingAccessSetting, RecordingClock, RecordingList,
     RecordingManifest, RegisteringChange, RegisteringSettings, RegistrationLinkCreated,
     RegistrationLinkList, RegistrationLinkRequest, RegistrationRequest, RejoinRequest,
-    RemovalRequest, RoomMetadata, SetPasswordRequest, StartRecordingRequest, TextOrder, Transcript,
-    UpdateAccountRequest, UpdateOwnAccountRequest, WebAddress,
+    RemovalRequest, RoomMetadata, ServiceSettings, SetPasswordRequest, SpeechChange,
+    StartRecordingRequest, SummaryChange, TextOrder, Transcript, UpdateAccountRequest,
+    UpdateOwnAccountRequest, WebAddress,
 };
 
 /// Creates `protocol.ts` in `directory` with the types below and all types they use.
@@ -58,6 +59,10 @@ pub fn export(directory: &Path) -> Result<(), ExportError> {
     RegistrationLinkList::export_all(&config)?;
     RegistrationLinkCreated::export_all(&config)?;
     PeopleList::export_all(&config)?;
+    ServiceSettings::export_all(&config)?;
+    SpeechChange::export_all(&config)?;
+    SummaryChange::export_all(&config)?;
+    KeyTest::export_all(&config)?;
     WebAddress::export_all(&config)?;
     AppLoginRequest::export_all(&config)?;
     AppLoginApproval::export_all(&config)?;

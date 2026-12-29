@@ -33,7 +33,7 @@ use super::rules::{Absence, Video, VideoJob, VideoStep, video_step};
 use crate::Config;
 use crate::mail::MailTiming;
 use crate::store::{Store, Unfinished, new_id};
-use crate::transcripts::{Services, TextTiming, Today};
+use crate::transcripts::{Sources, TextTiming, Today};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -106,6 +106,11 @@ struct View {
     /// As the database had them last.
     recording_access: RecordingAccess,
     guest_entry: GuestEntry,
+    /// The same with the services for texts.
+    text_services: Option<TextServices>,
+    /// Those that everybody in the recording that runs was told about from its beginning on. None while nothing is
+    /// recorded.
+    told: Option<Today>,
     stops_asked: u64,
     stops_done: u64,
     /// Sample 0 of the last recording.
@@ -206,10 +211,8 @@ pub struct Control {
     audio: Arc<dyn AudioRecorder>,
     video: Arc<dyn VideoRecorder>,
     store: Store,
-    /// Everybody in a room is told to whom their voice may go. The services do not change while this program runs.
-    text_services: Option<TextServices>,
-    /// The same ones, for the row of a recording.
-    services: Today,
+    /// Everybody in a room is told to whom their voice may go. That can change at any time.
+    sources: Arc<Sources>,
     livekit_url: String,
     recordings_dir: PathBuf,
     timing: Timing,
@@ -225,15 +228,14 @@ impl Control {
         media: Arc<dyn MediaServer>,
         (audio, video): (Arc<dyn AudioRecorder>, Arc<dyn VideoRecorder>),
         store: Store,
-        services: &Services,
+        sources: Arc<Sources>,
     ) -> Arc<Self> {
         Arc::new(Self {
             media,
             audio,
             video,
             store,
-            text_services: services.offered(),
-            services: services.today(),
+            sources,
             livekit_url: config.livekit_url.clone(),
             recordings_dir: config.recordings_dir.clone(),
             timing: config.timing,
@@ -431,6 +433,27 @@ impl Control {
         });
     }
 
+    /// After somebody has set or removed a service: the people in every call hear the names that count for it now. Who
+    /// has done that does not wait for it, and it is tried again until the media server answers.
+    pub(crate) fn tell_new_names(self: &Arc<Self>) {
+        let control = self.clone();
+        tokio::spawn(async move {
+            while let Err(error) = control.compare_names().await {
+                warn!(%error, "cannot tell the rooms which services count now");
+                tokio::time::sleep(control.timing.poll).await;
+            }
+        });
+    }
+
+    async fn compare_names(self: &Arc<Self>) -> anyhow::Result<()> {
+        for (room, told) in self.media.rooms().await? {
+            if self.sources.of_room(&room).await?.offered() != told.text_services {
+                self.announce_in_any_case(&room).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Where the audio files of the room are. The page of a video job asks for it, which also shows that
     /// the job is alive.
     pub(crate) fn clock(&self, room: &RoomId, job: String) -> Option<RecordingClock> {
@@ -482,13 +505,37 @@ impl Control {
                 (view.recording_access, view.guest_entry)
             }
         };
+        let recording = room.state();
+        match self.sources.of_room(&room.id).await {
+            Ok(chosen) => {
+                self.note_told(room, recording.is_active(), chosen.today())
+                    .await?;
+                room.view().text_services = chosen.offered();
+            }
+            Err(error) => warn!(%error, "cannot read which services the room has"),
+        }
         let metadata = RoomMetadata {
-            recording: room.state(),
+            recording,
             recording_access,
             guest_entry,
-            text_services: self.text_services.clone(),
+            text_services: room.view().text_services.clone(),
         };
         self.media.set_metadata(&room.id, &metadata.to_json()).await
+    }
+
+    /// Before the room hears names while something is recorded: whoever has left did not hear them, and whoever comes
+    /// from now on does not hear those from before. So where they are others, nobody was told in the end.
+    async fn note_told(&self, room: &Room, is_active: bool, now: Today) -> sqlx::Result<()> {
+        let before = room.view().told;
+        let told = match before.filter(|_| is_active) {
+            Some(before) => before.also_in(now),
+            None => now,
+        };
+        if is_active && before.is_some_and(|before| before != told) {
+            self.store.was_told_only(&room.id, told).await?;
+        }
+        room.view().told = is_active.then_some(told);
+        Ok(())
     }
 
     /// Starts a recording or adds video to a running one. Asking for what is already being
@@ -555,6 +602,7 @@ impl Control {
         }
 
         room.set(RecordingState::Starting);
+        room.view().told = None;
         if self.publish(room).await.is_err() {
             return self
                 .could_not_start(room, "the room could not be told about it")
@@ -626,8 +674,16 @@ impl Control {
             .context("the recorder took too long")??;
         // A crash would leave a recording that the database does not know out of the list for ever.
         let began = audio.started_at();
-        let known = (self.store).begin_recording(room, id, began, self.services);
-        if let Err(error) = known.await {
+        let known = {
+            // Names that the room hears at this moment count before the row is there, or find it.
+            let room = self.room(room);
+            let _in_order = room.publishing.lock().await;
+            let told = room.view().told.unwrap_or_default();
+            (self.store)
+                .begin_recording(&room.id, id, began, told)
+                .await
+        };
+        if let Err(error) = known {
             let _ = audio.stop().await;
             return Err(error.into());
         }

@@ -60,10 +60,14 @@ fn what_has_changed(now: Transcript, shown: &TextServices, wanted: Wanted) -> Re
     let is_begun = is_begun(&now, wanted);
     let text = match &now.text_services {
         _ if is_begun => ask::TOO_LATE.to_owned(),
-        None => reason_text(Kind::Transcript, TextFailure::NoService, None, None),
-        Some(services) if wanted == Wanted::Summary && services.summary.is_none() => {
-            reason_text(Kind::Summary, TextFailure::NoService, Some(services), None)
-        }
+        None => reason_text(Kind::Transcript, TextFailure::NoService, None, false, None),
+        Some(services) if wanted == Wanted::Summary && services.summary.is_none() => reason_text(
+            Kind::Summary,
+            TextFailure::NoService,
+            Some(services),
+            false,
+            None,
+        ),
         Some(services) if services != shown => ask::OTHER_SERVICES.to_owned(),
         Some(_) => Failure::Refused(ErrorCode::Conflict).to_string(),
     };

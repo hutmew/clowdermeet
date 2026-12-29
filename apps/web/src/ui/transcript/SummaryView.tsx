@@ -24,7 +24,7 @@ export type SummaryActions = {
 type Props = {
   /** The one that can be read. */
   summary: Summary | null;
-  texts: Pick<RecordingTexts, "summary"> & Told;
+  texts: Pick<RecordingTexts, "summary" | "speech_by_host" | "summary_by_host"> & Told;
   services: TextServices | null;
   /** For the host and the co-hosts. */
   controls: boolean;
@@ -84,7 +84,7 @@ export function SummaryView(props: Props) {
         )}
         {failed && (
           <>
-            <Offer problem text={summaryText.failed + reasonText(failed, "summary", services)}>
+            <Offer problem text={summaryText.failed + reasonText(failed, "summary", services, texts)}>
               {way && button(way === "again" ? transcriptText.tryAgain : summaryText.make, actions.onMake)}
               {button(transcriptText.close, actions.onStop)}
             </Offer>

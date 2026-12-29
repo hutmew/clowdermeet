@@ -783,6 +783,122 @@ impl Show {
     }
 }
 
+/// The keys that people save on a page, on every way that they go: in, into the database, and out to their service.
+#[tokio::test]
+async fn no_key_that_somebody_saves_is_in_the_log_of_the_program() {
+    let _alone = ALONE.lock().await;
+    let services = PretendServices::start().await;
+    let mut show = Show::begin().await;
+    let admin = administrator(&show.server).await;
+    let (with, _) = with_password(&show.server, "sanka.f@example.com", "参加者F").await;
+    let change = format!(
+        "update accounts set password_hash = (select password_hash from accounts where id = '{with}')"
+    );
+    show.server.sql(&change).await;
+    let variables = [
+        ("RUST_LOG", "trace"),
+        ("NO_COLOR", "1"),
+        ("SPEECH_SERVICE", ""),
+        ("SPEECH_KEY", ""),
+        ("SUMMARY_KEY", ""),
+        ("SPEECH_URL_ELEVENLABS", &*services.url),
+        ("SPEECH_URL_AZURE", &services.url),
+        ("SUMMARY_URL_ANTHROPIC", &services.url),
+        ("SUMMARY_URL_OPENAI", &services.url),
+        ("SUMMARY_URL_GOOGLE", &services.url),
+    ];
+    let running = InItsPlace::of(&mut show.server, &services, &variables).await;
+    let host = show.room.host.login();
+    let (own, all) = ("/api/account/text-services", "/api/text-services");
+    let put = async |who: Caller, path: String, password: &str, setting: serde_json::Value| {
+        let body = json!({"setting": setting, "current_password": password});
+        let answer = (show.server)
+            .call(Method::PUT, &path, who, Some(body))
+            .await;
+        answer.0
+    };
+    let speech = |service: &str, resource: Option<&str>, key: &str| json!({"service": service, "resource": resource, "key": key, "hours_per_day": null});
+    let summary = |service: &str, key: &str| json!({"service": service, "model": null, "key": key, "tokens_per_day": null});
+    for service in ["anthropic", "openai", "google"] {
+        let new = summary(service, "letmein-key-summary");
+        assert_eq!(
+            put(host.clone(), format!("{own}/summary"), PASSWORD, new).await,
+            200
+        );
+        services.misbehave_at(Wanted::CountingTokens, [Misbehaviour::OutOfMoney]);
+        let test = format!("{own}/summary/test");
+        let tried = show.server.call(Method::POST, &test, &host, None).await;
+        assert_eq!(tried.1, json!({"result": "used_up"}));
+    }
+    for (new, password, expected) in [
+        (
+            speech("azure", Some("letmein"), "letmein-key-azure"),
+            PASSWORD,
+            200,
+        ),
+        (speech("elevenlabs", None, "letmein-key-eleven"), WRONG, 401),
+        (
+            speech("elevenlabs", None, "sk-ant-letmein-key-of-another"),
+            PASSWORD,
+            400,
+        ),
+        (json!({"service": "letmein-key-as-service"}), PASSWORD, 400),
+        (json!("letmein-key-as-setting"), PASSWORD, 400),
+        (
+            speech("elevenlabs", None, "letmein-key-eleven"),
+            PASSWORD,
+            200,
+        ),
+    ] {
+        let answer = put(host.clone(), format!("{own}/speech"), password, new).await;
+        assert_eq!(answer, expected);
+    }
+    services.misbehave_at(Wanted::Trying, [Misbehaviour::OutOfMoney]);
+    let test = format!("{own}/speech/test");
+    show.server.call(Method::POST, &test, &host, None).await;
+    assert_eq!(show.order("transcript").await, [None, None]);
+    services.misbehave_at(Wanted::Transcript, [Misbehaviour::OutOfMoney]);
+    show.order("transcript").await;
+
+    let whole = speech("elevenlabs", None, "letmein-key-of-all");
+    let speech_of_all = format!("{all}/speech");
+    assert_eq!(
+        put((&admin).into(), speech_of_all.clone(), PASSWORD, whole).await,
+        200
+    );
+    // Something that nobody has thought of, at the moment at which the key is written down.
+    let broken = "alter table service_settings add constraint broken check (false) not valid";
+    show.server.sql(broken).await;
+    let whole = speech("elevenlabs", None, "letmein-key-of-all-2");
+    assert_eq!(
+        put((&admin).into(), speech_of_all.clone(), PASSWORD, whole).await,
+        500
+    );
+    assert_eq!(
+        put((&admin).into(), speech_of_all, PASSWORD, json!(null)).await,
+        200
+    );
+    let log = running.kill().await;
+    let somebody = show.room.host.somebody().id();
+    for expected in [
+        format!(
+            "somebody has set a service for texts account={somebody} kind=\"summary\" service=\"google\""
+        ),
+        format!(
+            "somebody has set a service for texts account={somebody} kind=\"speech\" service=\"azure\""
+        ),
+        format!(
+            "somebody has removed a service for texts account={}",
+            admin.id()
+        ),
+        "somebody has tried a key".to_owned(),
+        "whole_server=true".to_owned(),
+    ] {
+        assert!(log.contains(&expected), "{expected}: {log}");
+    }
+    assert!(!log.contains("letmein"), "{log}");
+}
+
 /// The whole program, with everything turned on, and the one setting that is meant for the crate for Claude. The
 /// services repeat in their messages what they were sent.
 #[tokio::test]

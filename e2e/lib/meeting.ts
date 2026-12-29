@@ -12,7 +12,7 @@ import type {
 } from "../../apps/web/src/generated/protocol.ts";
 import { Cable } from "./cable.ts";
 import { desktopHertz, DesktopPerson, newLogin, WebPerson } from "./people.ts";
-import type { SummaryService } from "./services.ts";
+import type { Services } from "./services.ts";
 import { Sound } from "./sound.ts";
 import { until, type Stack } from "./stack.ts";
 
@@ -69,16 +69,18 @@ export async function createMeeting({ page }: WebPerson, plan: Plan): Promise<st
 /**
  * The show: a host and a co-host in browsers, who have accounts, and a guest in the desktop app, whom the co-host lets
  * in, all with cameras. The cable is that of the co-host, who was invited before they had an account. Somebody else is
- * invited too and can come later: `invitation` is the link with which they register.
+ * invited too and can come later: `invitation` is the link with which they register. The services for transcripts are in
+ * the .env of the server, or the host, who is its administrator, sets `onPage` for everybody.
  */
-export async function gather(stack: Stack, summary?: SummaryService) {
-  await stack.start("elevenlabs", summary);
+export async function gather(stack: Stack, onPage?: Services) {
+  await stack.start(onPage ? null : { speech: "elevenlabs", summary: "anthropic" });
   const [host, coHost] = await Promise.all([
     WebPerson.open(stack, "司会", { hertz: tones.司会, colour: "red" }),
     WebPerson.open(stack, "相方", { hertz: tones.相方, colour: "blue" }),
   ]);
   await host.setPassword(await stack.command("admin-link", logins.司会.email), logins.司会);
   await host.nameAccount();
+  if (onPage) for (const service of Object.values(onPage)) await host.setService("/server", service, logins.司会);
   const [coHosts, invited] = [[logins.相方.email], [logins.招待.email]];
   const link = await createMeeting(host, { title: "通し確認", coHosts, invited });
   await coHost.register(await host.makeRegistrationLink(), logins.相方);

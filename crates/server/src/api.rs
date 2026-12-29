@@ -1,6 +1,7 @@
 //! The HTTP routes about rooms and the people in them. Those about recordings are in `media` and `transcripts`, those
 //! about accounts in `accounts` and `registering`, and those for guests who ask to come in in `entry`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,9 +12,10 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use clowdermeet_protocol::{
-    CreateRoomRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedAddress, InvitedId,
-    InvitedSetting, JoinRequest, JoinResponse, Meeting, MeetingList, ParticipantAttributes,
-    PeopleList, RecordingAccessSetting, RejoinRequest, RemovalRequest, Role, RoomId,
+    AccountId, CreateRoomRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedAddress,
+    InvitedId, InvitedSetting, JoinRequest, JoinResponse, Meeting, MeetingList,
+    ParticipantAttributes, PeopleList, RecordingAccessSetting, RejoinRequest, RemovalRequest, Role,
+    RoomId,
 };
 use serde::Deserialize;
 use tower_http::csrf::{CsrfLayer, ProtectionError};
@@ -63,6 +65,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(entry::routes())
         .merge(media::routes())
         .merge(transcripts::routes())
+        .merge(transcripts::choosing_routes())
         .route("/api/{*unknown}", unknown)
         .method_not_allowed_fallback(wrong_method)
         .layer(only_our_pages(&app));
@@ -113,10 +116,13 @@ async fn require_host(app: &App, who: &LoggedIn, room: &RoomId) -> Result<(), Fa
 /// A meeting as whoever asks sees it now. Refused if they have no place in it.
 pub async fn meeting(app: &App, who: &LoggedIn, room: &RoomId) -> Result<Meeting, Failure> {
     let row = app.store.meeting(&who.account.id, room).await?;
-    Ok(with_link(app, row.ok_or_else(Failure::not_your_room)?))
+    let row = row.ok_or_else(Failure::not_your_room)?;
+    let chosen = app.sources.of_host(&row.host.id).await?;
+    Ok(with_link(app, row, chosen.speech.is_some()))
 }
 
-fn with_link(app: &App, row: MeetingRow) -> Meeting {
+/// `makes_texts`: whether its host has services for that now.
+fn with_link(app: &App, row: MeetingRow, makes_texts: bool) -> Meeting {
     let people_inside = app.inside().get(&row.room.id).copied().unwrap_or_default();
     Meeting {
         url: format!("{}/join/{}", app.config.web_origin, row.room.invite.0),
@@ -128,6 +134,7 @@ fn with_link(app: &App, row: MeetingRow) -> Meeting {
         host: row.host,
         recording_access: row.room.recording_access,
         people_inside: people_inside as u32,
+        texts: makes_texts || row.has_texts,
         control: row.control,
     }
 }
@@ -150,7 +157,17 @@ async fn meetings(
     let mut rows = app.store.meetings(&who.account.id, count + 1).await?;
     let more = rows.len() > count;
     rows.truncate(count);
-    let meetings = rows.into_iter().map(|row| with_link(&app, row)).collect();
+    // Most of them have the same host.
+    let mut hosts: HashMap<AccountId, bool> = HashMap::new();
+    let mut meetings = Vec::with_capacity(rows.len());
+    for row in rows {
+        let makes_texts = match hosts.get(&row.host.id) {
+            Some(makes_texts) => *makes_texts,
+            None => app.sources.of_host(&row.host.id).await?.speech.is_some(),
+        };
+        hosts.insert(row.host.id.clone(), makes_texts);
+        meetings.push(with_link(&app, row, makes_texts));
+    }
     Ok(Json(MeetingList { meetings, more }))
 }
 
@@ -377,6 +394,7 @@ async fn invite_info(
     // Whoever cannot come in does not learn whether something is going on.
     let recording_active =
         (entry == GuestEntry::Open).then(|| app.control.state(&invitation.room.id).is_active());
+    let chosen = app.sources.of_room(&invitation.room.id).await?;
     Ok(Json(InviteInfo {
         room_title: invitation.room.title,
         role: invitation.role,
@@ -384,7 +402,7 @@ async fn invite_info(
         recording_active,
         logged_in_as: invitation.logged_in_as,
         // Also for whoever has to ask first: they decide by it whether they want to come in.
-        text_services: app.services.offered(),
+        text_services: chosen.offered(),
     }))
 }
 

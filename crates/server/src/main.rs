@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use clowdermeet_server::logging::{hide_messages_of_panics, subscriber};
 use clowdermeet_server::mail::smtp::Smtp;
 use clowdermeet_server::mail::{self, MailSettings, Mailer, mail_test};
@@ -13,7 +13,7 @@ use clowdermeet_server::media::backends::Recorder;
 use clowdermeet_server::media::egress::Egress;
 use clowdermeet_server::media::livekit::LiveKit;
 use clowdermeet_server::transcripts::commands::{SpeechTest, SummaryTest};
-use clowdermeet_server::transcripts::{Services, TextSettings};
+use clowdermeet_server::transcripts::{Addresses, Services, SummarySettings, TextSettings};
 use clowdermeet_server::{
     App, Config, Store, Timing, admin_link, password_link, serve, set_address, trusted_proxies,
     web_origin,
@@ -31,6 +31,8 @@ const LAST_BREATH: Duration = Duration::from_secs(5);
 /// What is logged if RUST_LOG does not say it. PostgreSQL has a notice for every table that is there already.
 const LOG: &str = "info,sqlx::postgres::notice=warn";
 const AGAIN: Duration = Duration::from_millis(100);
+/// Where the secret is that seals the keys which people save, if `.env` does not say it.
+const KEYS_SECRET_FILE: &str = "keys.secret";
 const HELP: &str = "\
 usage: clowdermeet-server [COMMAND]
 
@@ -114,15 +116,23 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let texts = TextSettings::read(optional)?;
-    let services = match &texts {
-        Some(settings) => {
-            tracing::info!("{settings}");
-            Services::new(settings)?
+    let summaries = SummarySettings::alone(optional)?;
+    let addresses = Addresses::read(optional)?;
+    if let Some(settings) = &texts {
+        tracing::info!("{settings}");
+    } else {
+        tracing::info!(
+            "by .env alone this server makes no transcripts, because SPEECH_SERVICE is not set. An administrator can \
+             set a service on the page /server (サーバーの設定), and else everybody with an account on /settings"
+        );
+    }
+    let services = match (&texts, &summaries) {
+        (Some(settings), _) => Services::new(settings)?,
+        (None, Some(settings)) => {
+            tracing::info!("{settings}, for everybody who has transcripts");
+            Services::only_summaries(settings)?
         }
-        None => {
-            tracing::info!("this server makes no transcripts, because SPEECH_SERVICE is not set");
-            Services::default()
-        }
+        (None, None) => Services::default(),
     };
     let contact = mail::contact(optional("CONTACT"))?;
     let proxies = optional("TRUSTED_PROXIES").unwrap_or_default();
@@ -138,6 +148,15 @@ async fn main() -> anyhow::Result<()> {
     let _lock = tokio::time::timeout(LAST_BREATH, lock(&recordings_dir))
         .await
         .context("another clowdermeet-server is running with this recordings folder")??;
+
+    let web_dir = root.join(var("WEB_DIR")?);
+    let keys_secret = optional("KEYS_SECRET_FILE").unwrap_or_else(|| KEYS_SECRET_FILE.to_owned());
+    let keys_secret = root.join(keys_secret);
+    ensure!(
+        !(is_below(&keys_secret, &recordings_dir) || is_below(&keys_secret, &web_dir)),
+        "KEYS_SECRET_FILE cannot be in RECORDINGS_DIR, which the program that records the pictures sees too, nor in \
+         WEB_DIR, which everybody can load"
+    );
 
     let livekit_url = var("LIVEKIT_URL")?;
     let (key, secret) = (var("LIVEKIT_API_KEY")?, var("LIVEKIT_API_SECRET")?);
@@ -163,11 +182,14 @@ async fn main() -> anyhow::Result<()> {
         web_origin,
         livekit_url,
         recordings_dir,
-        web_dir: root.join(var("WEB_DIR")?),
+        web_dir,
         login_ttl: LOGIN_TTL,
         session_ttl: SESSION_TTL,
         mail,
         texts,
+        summaries,
+        keys_secret,
+        addresses,
         trusted_proxies,
         contact,
         timing: Timing::default(),
@@ -227,6 +249,13 @@ fn first_wrong_line(text: &str) -> usize {
         dotenvy::from_read_iter(beginning.as_bytes()).all(|variable| variable.is_ok())
     };
     (0..lines.len()).rfind(can_be_read).unwrap_or_default() + 1
+}
+
+/// Whether the file is in this folder, or would be if somebody made it. Also by another way there.
+fn is_below(file: &Path, folder: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let of_file = file.parent().map(real).unwrap_or_default();
+    of_file.starts_with(real(folder))
 }
 
 /// Waits until no other server uses the folder. Others are kept out until the answer is dropped.

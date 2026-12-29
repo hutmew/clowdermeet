@@ -46,5 +46,6 @@ export function useAccess({ room_id }: JoinResponse, role: Role, access: Recordi
     }
   }
 
-  return { value: chosen ?? access, onChange: role === "host" ? (next) => void choose(next) : undefined };
+  const onChange = role === "host" ? (next: RecordingAccess) => void choose(next) : undefined;
+  return { room: room_id, value: chosen ?? access, onChange };
 }

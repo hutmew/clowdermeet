@@ -547,6 +547,7 @@ fn meetings() {
         host: person("a1", "参加者A"),
         recording_access: RecordingAccess::Hosts,
         people_inside: 3,
+        texts: true,
         control,
     };
     let control = |link_replaced| MeetingControl {
@@ -583,6 +584,7 @@ fn meetings() {
             "host": { "id": "a1", "display_name": "参加者A" },
             "recording_access": "hosts",
             "people_inside": 3,
+            "texts": true,
             "control": control,
         })
     };
@@ -925,6 +927,8 @@ fn recording_list() {
                 "texts": {
                     "told_speech": false,
                     "told_summary": false,
+                    "speech_by_host": false,
+                    "summary_by_host": false,
                     "transcript": { "status": "none" },
                     "summary": { "status": "none" },
                     "version": "",
@@ -976,6 +980,8 @@ fn texts_of_a_recording() {
         json!({
             "told_speech": false,
             "told_summary": false,
+            "speech_by_host": false,
+            "summary_by_host": false,
             "transcript": { "status": "none" },
             "summary": { "status": "none" },
             "version": "",
@@ -985,6 +991,8 @@ fn texts_of_a_recording() {
         RecordingTexts {
             told_speech: true,
             told_summary: false,
+            speech_by_host: false,
+            summary_by_host: true,
             transcript: TranscriptState::Complete {
                 lines: 132,
                 has_holes: true,
@@ -1000,6 +1008,8 @@ fn texts_of_a_recording() {
         json!({
             "told_speech": true,
             "told_summary": false,
+            "speech_by_host": false,
+            "summary_by_host": true,
             "transcript": {
                 "status": "complete",
                 "lines": 132,
@@ -1131,6 +1141,8 @@ fn transcript() {
                 "texts": {
                     "told_speech": false,
                     "told_summary": false,
+                    "speech_by_host": false,
+                    "summary_by_host": false,
                     "transcript": { "status": "none" },
                     "summary": { "status": "none" },
                     "version": "",
@@ -1222,6 +1234,124 @@ fn ordering_and_correcting_texts() {
 }
 
 /// An app from before cannot show to whom something may go, and does not say so either.
+#[test]
+fn what_is_set_for_texts() {
+    round_trip(
+        ServiceSettings {
+            speech: SpeechSetting {
+                fixed: Some(FixedSpeech {
+                    service: SpeechService::ElevenLabs,
+                    hours_per_day: Some(20),
+                }),
+                saved: Some(SavedSpeech {
+                    service: SpeechService::Azure,
+                    resource: Some("my-resource".into()),
+                    ending: Some(Ending("wxyz".into())),
+                    hours_per_day: None,
+                }),
+            },
+            summary: SummarySetting {
+                fixed: Some(FixedSummary {
+                    service: SummaryService::Google,
+                    model: None,
+                    tokens_per_day: Some(TOKENS_PER_DAY),
+                }),
+                saved: Some(SavedSummary {
+                    service: SummaryService::OpenAi,
+                    model: "gpt-5".into(),
+                    usual_model: false,
+                    model_of: Some(SummaryService::Anthropic),
+                    ending: None,
+                    tokens_per_day: None,
+                }),
+            },
+            ready: true,
+        },
+        json!({
+            "speech": {
+                "fixed": { "service": "elevenlabs", "hours_per_day": 20 },
+                "saved": {
+                    "service": "azure",
+                    "resource": "my-resource",
+                    "ending": "wxyz",
+                    "hours_per_day": null,
+                },
+            },
+            "summary": {
+                "fixed": { "service": "google", "model": null, "tokens_per_day": 2_500_000 },
+                "saved": {
+                    "service": "openai",
+                    "model": "gpt-5",
+                    "usual_model": false,
+                    "model_of": "anthropic",
+                    "ending": null,
+                    "tokens_per_day": null,
+                },
+            },
+            "ready": true,
+        }),
+    );
+}
+
+#[test]
+fn setting_a_service() {
+    round_trip(
+        SpeechChange {
+            setting: Some(NewSpeech {
+                service: SpeechService::Azure,
+                resource: Some("my-resource".into()),
+                key: Some(ServiceKey("a key of the tests".into())),
+                hours_per_day: Some(5),
+            }),
+            current_password: Password("secret".into()),
+            mark: Some(DeviceMark("m".into())),
+        },
+        json!({
+            "setting": {
+                "service": "azure",
+                "resource": "my-resource",
+                "key": "a key of the tests",
+                "hours_per_day": 5,
+            },
+            "current_password": "secret",
+            "mark": "m",
+        }),
+    );
+    round_trip(
+        SummaryChange {
+            setting: Some(NewSummary {
+                service: SummaryService::Anthropic,
+                model: Some("claude-opus-5".into()),
+                key: None,
+                tokens_per_day: Some(MIN_TOKENS_PER_DAY),
+            }),
+            current_password: Password("secret".into()),
+            mark: None,
+        },
+        json!({
+            "setting": {
+                "service": "anthropic",
+                "model": "claude-opus-5",
+                "key": null,
+                "tokens_per_day": 1_000_000,
+            },
+            "current_password": "secret",
+            "mark": null,
+        }),
+    );
+    let removing = json!({ "setting": null, "current_password": "secret" });
+    let removing: SpeechChange = serde_json::from_value(removing).unwrap();
+    assert_eq!((removing.setting, removing.mark), (None, None));
+    for (result, name) in [
+        (KeyTestResult::Works, "works"),
+        (KeyTestResult::Refused, "refused"),
+        (KeyTestResult::UsedUp, "used_up"),
+        (KeyTestResult::Unanswered, "unanswered"),
+    ] {
+        round_trip(KeyTest { result }, json!({ "result": name }));
+    }
+}
+
 #[test]
 fn whoever_does_not_name_the_services_counts_as_not_naming_them() {
     let join = json!({ "display_name": "参加者A", "request": null });
@@ -1323,6 +1453,7 @@ fn errors() {
     for (code, name) in [
         (ErrorCode::InvalidRequest, "invalid_request"),
         (ErrorCode::WeakPassword, "weak_password"),
+        (ErrorCode::KeyOfAnother, "key_of_another"),
         (ErrorCode::CodeWrong, "code_wrong"),
         (ErrorCode::Unauthorized, "unauthorized"),
         (ErrorCode::LoginRequired, "login_required"),
@@ -1344,6 +1475,7 @@ fn errors() {
         (ErrorCode::Internal, "internal"),
         (ErrorCode::Unavailable, "unavailable"),
         (ErrorCode::MailUnavailable, "mail_unavailable"),
+        (ErrorCode::SecretUnreadable, "secret_unreadable"),
     ] {
         round_trip(code, json!(name));
     }
@@ -1454,6 +1586,7 @@ fn secrets_stay_out_of_debug_output() {
         format!("{:?}", RegistrationLinkToken(secret())),
         format!("{:?}", ProofToken(secret())),
         format!("{:?}", MailCode(secret())),
+        format!("{:?}", ServiceKey(secret())),
         format!(
             "{:?}",
             RegistrationLinkCreated {

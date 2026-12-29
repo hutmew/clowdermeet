@@ -13,21 +13,24 @@ use axum::{Json, Router};
 use clowdermeet_desktop::api::{Api, Failure};
 use clowdermeet_desktop::backend::{
     AccountChange, Backend as _, By, FileOf, FileStream, LostCall, MeetingChange, NewLogin,
-    NotJoined, Online, RecordingsOf, RoomAccess, TextFile, TextsOf,
+    NotJoined, Online, RecordingsOf, RoomAccess, ServiceChange, ServiceKind, ServicesOf, TextFile,
+    TextsOf,
 };
 use clowdermeet_desktop::call::{CallError, Choices, Colour, Equipment};
 use clowdermeet_protocol::{
     Account, AccountId, AccountList, ApiError, AppLoginCode, AppLoginResponse, AppLoginVerifier,
     Corrected, Correction, CorrectionRequest, CreateRoomRequest, DeviceMark, EntryAnswer,
     EntryDecision, EntryRequest, EntryRequestCreated, EntryRequestId, EntryRequestList, ErrorCode,
-    GuestEntry, InviteInfo, InviteToken, InvitedAddress, InvitedId, JoinResponse, LineId,
-    LivekitToken, LoginId, LoginKind, LoginList, LoginOptions, LoginToken, MailCode,
-    MakeTranscriptRequest, MeetingList, ParticipantId, Password, PeopleList, ProofStarted,
-    ProofToken, RecordingAccess, RecordingAccessSetting, RecordingId, RecordingList, RecordingMode,
-    RecordingState, RecordingTexts, RegisteringChange, RegisteringOffer, RegisteringSettings,
-    RegistrationLinkCreated, RegistrationLinkId, RegistrationLinkList, RegistrationLinkToken,
-    RemovalRequest, RequestToken, Role, RoomId, SessionToken, StartRecordingRequest, TextOrder,
-    Transcript, UnixMillis, UpdateAccountRequest, WebAddress, WhoMayRegister,
+    GuestEntry, InviteInfo, InviteToken, InvitedAddress, InvitedId, JoinResponse, KeyTest,
+    KeyTestResult, LineId, LivekitToken, LoginId, LoginKind, LoginList, LoginOptions, LoginToken,
+    MailCode, MakeTranscriptRequest, MeetingList, NewSpeech, ParticipantId, Password, PeopleList,
+    ProofStarted, ProofToken, RecordingAccess, RecordingAccessSetting, RecordingId, RecordingList,
+    RecordingMode, RecordingState, RecordingTexts, RegisteringChange, RegisteringOffer,
+    RegisteringSettings, RegistrationLinkCreated, RegistrationLinkId, RegistrationLinkList,
+    RegistrationLinkToken, RemovalRequest, RequestToken, Role, RoomId, ServiceKey, ServiceSettings,
+    SessionToken, SpeechChange, SpeechService, SpeechSetting, StartRecordingRequest, SummaryChange,
+    SummarySetting, TextOrder, Transcript, UnixMillis, UpdateAccountRequest, WebAddress,
+    WhoMayRegister,
 };
 use futures_util::stream;
 use serde::Serialize;
@@ -39,6 +42,7 @@ use tokio::time::timeout;
 
 mod support;
 use support::fake::registering::{registration_link, registration_link_entry};
+use support::fake::services::{anthropic, azure};
 use support::fake::transcripts::{line, services};
 use support::fake::{known, login_entry, managed, meeting, person, recorded};
 
@@ -1234,8 +1238,81 @@ fn link_id() -> RegistrationLinkId {
     RegistrationLinkId("one".into())
 }
 
+fn new_speech(mark: Option<&str>) -> SpeechChange {
+    SpeechChange {
+        setting: Some(NewSpeech {
+            service: SpeechService::Azure,
+            resource: Some("meetings-speech".into()),
+            key: Some(ServiceKey("0123456789abcdef".into())),
+            hours_per_day: Some(20),
+        }),
+        current_password: password(),
+        mark: mark.map(|mark| DeviceMark(mark.into())),
+    }
+}
+
+fn no_summary(mark: Option<&str>) -> SummaryChange {
+    SummaryChange {
+        setting: None,
+        current_password: password(),
+        mark: mark.map(|mark| DeviceMark(mark.into())),
+    }
+}
+
+/// The own ones, and those of the whole server. Both changes name this Mac by its mark.
+#[tokio::test]
+async fn every_question_about_the_services_goes_to_its_own_route() {
+    let server = Recorder::start().await;
+    let api = server.api.clone();
+    api.resume_mark(DeviceMark("mark-of-the-last-time".into()));
+    let backend = online(api);
+    let settings = ServiceSettings {
+        speech: SpeechSetting {
+            fixed: None,
+            saved: Some(azure()),
+        },
+        summary: SummarySetting {
+            fixed: None,
+            saved: Some(anthropic()),
+        },
+        ready: true,
+    };
+    for (of, route) in [
+        (ServicesOf::Own, "/api/account/text-services"),
+        (ServicesOf::Everybody, "/api/text-services"),
+    ] {
+        server.answers(settings.clone());
+        assert_eq!(backend.services(of).await, Ok(settings.clone()));
+        server.expect(&format!("GET {route}"), Value::Null);
+
+        let speech = ServiceChange::Speech(new_speech(None).setting);
+        let set = backend.set_service(of, speech, password()).await;
+        assert_eq!(set, Ok(settings.clone()));
+        server.expect(
+            &format!("PUT {route}/speech"),
+            json!(new_speech(Some("mark-of-the-last-time"))),
+        );
+        let removed = backend.set_service(of, ServiceChange::Summary(None), password());
+        assert_eq!(removed.await, Ok(settings.clone()));
+        server.expect(
+            &format!("PUT {route}/summary"),
+            json!(no_summary(Some("mark-of-the-last-time"))),
+        );
+
+        let result = KeyTestResult::UsedUp;
+        server.answers(KeyTest { result });
+        for (kind, name) in [
+            (ServiceKind::Speech, "speech"),
+            (ServiceKind::Summary, "summary"),
+        ] {
+            assert_eq!(backend.try_key(of, kind).await, Ok(result));
+            server.expect(&format!("POST {route}/{name}/test"), Value::Null);
+        }
+    }
+}
+
 /// Without the change of the password, for which there has to be a login.
-const QUESTIONS: usize = 57;
+const QUESTIONS: usize = 67;
 
 /// What comes back does not matter here.
 async fn ask_everything(api: &Api) {
@@ -1271,6 +1348,16 @@ async fn ask_everything(api: &Api) {
     let _ = api.registration_links().await;
     let _ = api.make_registration_link(1).await;
     let _ = api.end_registration_link(&link_id()).await;
+    let _ = api.own_services().await;
+    let _ = api.set_own_speech(new_speech(None)).await;
+    let _ = api.set_own_summary(no_summary(None)).await;
+    let _ = api.try_own_speech().await;
+    let _ = api.try_own_summary().await;
+    let _ = api.services().await;
+    let _ = api.set_speech(new_speech(None)).await;
+    let _ = api.set_summary(no_summary(None)).await;
+    let _ = api.try_speech().await;
+    let _ = api.try_summary().await;
     let of = RecordingsOf {
         room: room(),
         session: None,
@@ -1436,6 +1523,15 @@ async fn no_password_and_no_proof_is_sent_in_the_clear() {
     let change = AccountChange::MakeAdministrator;
     let changed = backend.change_account(account_b(), change, Some(password()));
     assert_eq!(changed.await, Err(Failure::NotEncrypted));
+    for of in [ServicesOf::Own, ServicesOf::Everybody] {
+        for change in [
+            ServiceChange::Speech(new_speech(None).setting),
+            ServiceChange::Summary(None),
+        ] {
+            let set = backend.set_service(of, change, password()).await;
+            assert_eq!(set, Err(Failure::NotEncrypted));
+        }
+    }
     assert_eq!(server.take(), []);
 
     let _ = backend.people().await;

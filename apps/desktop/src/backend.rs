@@ -9,12 +9,13 @@ use std::time::{Duration, SystemTime};
 use clowdermeet_protocol::{
     Account, AccountId, Corrected, CorrectionRequest, CreateRoomRequest, DeviceMark, EntryAnswer,
     EntryDecision, EntryRequest, ErrorCode, GuestEntry, InviteInfo, InviteToken, InvitedAddress,
-    InvitedId, JoinResponse, KnownPerson, LoginEntry, LoginId, LoginOptions, LoginToken, MailCode,
-    MakeTranscriptRequest, ManagedAccount, Meeting, MeetingList, Password, ProofStarted,
-    ProofToken, RecordingAccess, RecordingList, RecordingMode, RecordingState, RecordingTexts,
-    RegisteringChange, RegisteringSettings, RegistrationLinkCreated, RegistrationLinkEntry,
-    RegistrationLinkId, RegistrationLinkToken, RemovalRequest, RequestToken, Role, RoomId,
-    SessionToken, TextOrder, Transcript, UpdateAccountRequest,
+    InvitedId, JoinResponse, KeyTestResult, KnownPerson, LoginEntry, LoginId, LoginOptions,
+    LoginToken, MailCode, MakeTranscriptRequest, ManagedAccount, Meeting, MeetingList, NewSpeech,
+    NewSummary, Password, ProofStarted, ProofToken, RecordingAccess, RecordingList, RecordingMode,
+    RecordingState, RecordingTexts, RegisteringChange, RegisteringSettings,
+    RegistrationLinkCreated, RegistrationLinkEntry, RegistrationLinkId, RegistrationLinkToken,
+    RemovalRequest, RequestToken, Role, RoomId, ServiceSettings, SessionToken, SpeechChange,
+    SummaryChange, TextOrder, Transcript, UpdateAccountRequest,
 };
 use futures_util::future::LocalBoxFuture;
 use reqwest::Url;
@@ -98,6 +99,21 @@ pub trait Backend {
     fn start_new_email(&self, email: String, current: Option<Password>) -> Reply<ProofStarted>;
     /// `code` is missing only if `start_new_email` has said that none is needed.
     fn finish_new_email(&self, proof: ProofToken, code: Option<MailCode>) -> Reply<Account>;
+
+    /// Which services make the texts of recordings. The next three are `forbidden` with `ServicesOf::Everybody` for
+    /// whoever is no administrator.
+    fn services(&self, of: ServicesOf) -> Reply<ServiceSettings>;
+    /// `by` is the present password of whoever asks, and refused with `login_failed` if it is wrong. A new setting is
+    /// refused with `conflict` if what counts is set elsewhere, and with `key_of_another` if its key cannot be one of
+    /// this service.
+    fn set_service(
+        &self,
+        of: ServicesOf,
+        change: ServiceChange,
+        by: Password,
+    ) -> Reply<ServiceSettings>;
+    /// What the service says to the key that is saved. Refused with `not_found` if there is none that can be opened.
+    fn try_key(&self, of: ServicesOf, kind: ServiceKind) -> Reply<KeyTestResult>;
 
     /// All accounts. This and the next six are for administrators, and `forbidden` for everybody else.
     fn accounts(&self) -> Reply<Vec<ManagedAccount>>;
@@ -198,6 +214,42 @@ pub struct LoginAttempt {
     /// Ends when the browser comes back, or after five minutes with `Failure::LoginTooLate`. Dropping it gives up and
     /// closes the port. If the browser has just come back, it can still lead to a login: see `Backend::new_logins`.
     pub login: Reply<Account>,
+}
+
+/// Whose meetings a service is set for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServicesOf {
+    /// Those that the account hosts.
+    Own,
+    /// All meetings here.
+    Everybody,
+}
+
+/// The two that it takes to get texts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ServiceKind {
+    Speech,
+    Summary,
+}
+
+/// Another setting for one of them. None removes what is saved, with its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceChange {
+    Speech(Option<NewSpeech>),
+    Summary(Option<NewSummary>),
+}
+
+impl ServiceChange {
+    pub fn kind(&self) -> ServiceKind {
+        match self {
+            Self::Speech(_) => ServiceKind::Speech,
+            Self::Summary(_) => ServiceKind::Summary,
+        }
+    }
+
+    pub fn removes(&self) -> bool {
+        matches!(self, Self::Speech(None) | Self::Summary(None))
+    }
 }
 
 /// One change of an account of somebody else. Each is saved by itself.
@@ -618,6 +670,64 @@ impl Backend for Online {
     fn web_address(&self) -> Reply<Url> {
         let api = self.api.as_of_now();
         self.run(async move { api.web_address().await })
+    }
+
+    fn services(&self, of: ServicesOf) -> Reply<ServiceSettings> {
+        let api = self.api.as_of_now();
+        self.run(async move {
+            match of {
+                ServicesOf::Own => api.own_services().await,
+                ServicesOf::Everybody => api.services().await,
+            }
+        })
+    }
+
+    fn set_service(
+        &self,
+        of: ServicesOf,
+        change: ServiceChange,
+        by: Password,
+    ) -> Reply<ServiceSettings> {
+        let api = self.api.as_of_now();
+        self.run(async move {
+            match change {
+                ServiceChange::Speech(setting) => {
+                    let change = SpeechChange {
+                        setting,
+                        current_password: by,
+                        mark: None,
+                    };
+                    match of {
+                        ServicesOf::Own => api.set_own_speech(change).await,
+                        ServicesOf::Everybody => api.set_speech(change).await,
+                    }
+                }
+                ServiceChange::Summary(setting) => {
+                    let change = SummaryChange {
+                        setting,
+                        current_password: by,
+                        mark: None,
+                    };
+                    match of {
+                        ServicesOf::Own => api.set_own_summary(change).await,
+                        ServicesOf::Everybody => api.set_summary(change).await,
+                    }
+                }
+            }
+        })
+    }
+
+    fn try_key(&self, of: ServicesOf, kind: ServiceKind) -> Reply<KeyTestResult> {
+        let api = self.api.as_of_now();
+        self.run(async move {
+            let answer = match (of, kind) {
+                (ServicesOf::Own, ServiceKind::Speech) => api.try_own_speech().await,
+                (ServicesOf::Own, ServiceKind::Summary) => api.try_own_summary().await,
+                (ServicesOf::Everybody, ServiceKind::Speech) => api.try_speech().await,
+                (ServicesOf::Everybody, ServiceKind::Summary) => api.try_summary().await,
+            };
+            Ok(answer?.result)
+        })
     }
 
     fn accounts(&self) -> Reply<Vec<ManagedAccount>> {
